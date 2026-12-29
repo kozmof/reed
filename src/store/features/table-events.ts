@@ -176,24 +176,49 @@ export function tableChanges(
   return Object.freeze(changes.filter((change) => change !== null));
 }
 
-/** Where the rows of `range` are in the text of `state`, hidden ones as empty ranges. */
+/**
+ * Where `rows` are in the text of `state`, hidden ones as empty ranges. The ranges can
+ * overlap. Reads each block once, however many of its rows are asked for.
+ */
 function* rangesOfRows(
   state: DocumentState,
-  { first, count }: RowRange,
+  rows: readonly RowRange[],
 ): Generator<readonly [number, number]> {
-  const block = blockOfRow(state, first)!;
-  let line = firstLineOfBlock(state, block);
-  for (const segment of rowsOfBlock(state, block)) {
-    const [source, index] = segment.first;
-    const shown =
-      isResident(state, segment) && isVisible(tableOf(state), segment.first, segment.deletedBy)
-        ? segment.count
-        : 0;
-    // An operation splits segments at its ends, so each is all of it or none.
-    if (source === first[0] && index >= first[1] && index < first[1] + count) {
-      yield [lineStart(state, line), lineStart(state, line + shown)];
+  const table = tableOf(state);
+  // By block, and by where the rows come from.
+  const wanted = new Map<number, Map<string | number, RowRange[]>>();
+  for (const range of rows) {
+    const block = blockOfRow(state, range.first)!;
+    const [source] = range.first;
+    const bySource = wanted.get(block) ?? new Map<string | number, RowRange[]>();
+    wanted.set(block, bySource);
+    const ranges = bySource.get(source);
+    if (ranges === undefined) bySource.set(source, [range]);
+    else ranges.push(range);
+  }
+  for (const [block, bySource] of wanted) {
+    for (const ranges of bySource.values()) ranges.sort((a, b) => a.first[1] - b.first[1]);
+    // The ranges of a source that start at or before the current segment, and where the
+    // last of them ends. Segments of one source are in the order of their rows.
+    const reached = new Map<string | number, { next: number; end: number }>();
+    let line = firstLineOfBlock(state, block);
+    for (const segment of rowsOfBlock(state, block)) {
+      const { first, count, deletedBy } = segment;
+      const [source, index] = first;
+      const shown = isResident(state, segment) && isVisible(table, first, deletedBy) ? count : 0;
+      const ranges = bySource.get(source);
+      if (ranges !== undefined) {
+        let at = reached.get(source);
+        if (at === undefined) reached.set(source, (at = { next: 0, end: 0 }));
+        for (; at.next < ranges.length && ranges[at.next]!.first[1] <= index; at.next++) {
+          const range = ranges[at.next]!;
+          at.end = Math.max(at.end, range.first[1] + range.count);
+        }
+        // An operation splits segments at its ends, so each is all of it or none.
+        if (index < at.end) yield [lineStart(state, line), lineStart(state, line + shown)];
+      }
+      line += shown;
     }
-    line += shown;
   }
 }
 
@@ -204,6 +229,7 @@ export function tableAffectedRanges(
 ): readonly (readonly [ByteOffset, ByteOffset])[] {
   const { visibleColumns, operations } = tableOf(state);
   const ranges: (readonly [number, number])[] = [];
+  const rows: RowRange[] = [];
   for (const change of changes) {
     if (change.type === "cell-set") {
       const line = lineOfRow(state, change.row);
@@ -215,12 +241,13 @@ export function tableAffectedRanges(
         column === delimiters.length ? end : start + delimiters[column]!,
       ]);
     } else if (change.type === "row-insert" || change.type === "row-delete") {
-      for (const rows of operations.get(change.id)!.rows) ranges.push(...rangesOfRows(state, rows));
+      for (const range of operations.get(change.id)!.rows) rows.push(range);
     } else {
       // A column has a cell in every row.
       return [[byteOffset(0), byteOffset(state.pieceTable.totalLength)]];
     }
   }
+  for (const range of rangesOfRows(state, rows)) ranges.push(range);
   const merged: [ByteOffset, ByteOffset][] = [];
   for (const [start, end] of ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
     const last = merged.at(-1);

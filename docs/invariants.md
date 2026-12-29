@@ -99,6 +99,8 @@ and the last offset equals `totalFileSize`. It is set by the declaration that
 completes it, and does not change after that. No chunk past its end has ever loaded, so
 `nextExpectedChunk` is at most the number of chunks.
 
+A chunked table with a `totalFileSize` of 0 is an empty file. Its layout is `[0]` from the start.
+
 The length of a loaded chunk equals its declared `byteLength`, if it has one. Declared lengths
 never add up to more than a known `totalFileSize`.
 

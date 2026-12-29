@@ -5,12 +5,12 @@
 
 import { describe, expect, it } from "vitest";
 import { query } from "../../api/query.js";
-import type { DocumentAction } from "../../types/actions.js";
+import { validateAction, type DocumentAction } from "../../types/actions.js";
 import { byteLength, byteOffset } from "../../types/branded.js";
 import type { DocumentStoreConfig } from "../../types/state.js";
 import { TableFormatError } from "../core/cell-format.js";
 import { getValue } from "../core/piece-table.js";
-import { DocumentActions } from "./actions.js";
+import { deserializeAction, DocumentActions, serializeAction } from "./actions.js";
 import { documentReducer } from "./reducer.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
 import { createDocumentStore } from "./store.js";
@@ -188,6 +188,62 @@ describe("chunks of a table", () => {
       const entries = [metadata[0]!, { ...metadata[1]!, lineCount: lineCount! }, metadata[2]!];
       expect(declare(entries, 2)).toContain("chunk 1 of a table needs its number of rows");
     }
+  });
+
+  it("opens an empty file", () => {
+    const { store, warnings } = openChunks([], 0);
+    const whole = open("");
+    const check = () => {
+      const [state, expected] = [store.getSnapshot(), whole.getSnapshot()];
+      expect(getValue(state.pieceTable)).toBe(getValue(expected.pieceTable));
+      expect(query.getRowCount(state)).toEqual(query.getRowCount(expected));
+      expect(query.getColumnCount(state)).toBe(query.getColumnCount(expected));
+    };
+    check();
+    expect(store.getSnapshot().pieceTable.chunkOffsets).toEqual([0]);
+    expect(query.toFileLine(store.getSnapshot(), 0)).toEqual(
+      query.toFileLine(whole.getSnapshot(), 0),
+    );
+    for (const { table: api } of [store, whole]) {
+      api.insertColumn(0, { count: 2, value: "v" });
+      api.insertRow(0, ["a"]);
+      api.insertRow(0, ["b"], { side: "after" });
+      api.setCell(1, 1, "x");
+      api.deleteRow(0);
+    }
+    check();
+    expect(show(getValue(store.getSnapshot().pieceTable))).toBe("b|x\n");
+    for (let i = 0; i < 5; i++) {
+      for (const { dispatch } of [store, whole]) dispatch(DocumentActions.undo());
+      check();
+    }
+    expect(store.getSnapshot().pieceTable.totalLength).toBe(0);
+    expect(warnings).toEqual([]);
+    // The file has no chunks and no columns, whatever is declared later.
+    store.dispatch(DocumentActions.loadChunk(0, encode("a\n")));
+    expect(warnings.pop()).toContain("chunk 0");
+    store.dispatch(
+      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 2, lineCount: 1 }], 1),
+    );
+    expect(warnings.pop()).toContain("out of range for 0 chunks");
+    store.dispatch(DocumentActions.declareChunkMetadata([], 1));
+    expect(warnings.pop()).toContain("already declared with 0 columns");
+    expect(store.getSnapshot().pieceTable.totalLength).toBe(0);
+  });
+
+  it("opens an empty file with a loader", () => {
+    const { store, warnings } = openChunks([], 0);
+    const loadChunk = () => Promise.reject(new Error("there is no chunk"));
+    createStreamingDocumentLoader(store, { loadChunk }, [], { columns: 0 }).dispose();
+    expect(warnings).toEqual([]);
+  });
+
+  it("takes 0 columns only without chunks", () => {
+    const action = DocumentActions.declareChunkMetadata([], 0);
+    expect(validateAction(action)).toEqual({ valid: true, errors: [] });
+    expect(deserializeAction(serializeAction(action))).toEqual(action);
+    const chunk = { chunkIndex: 0, byteLength: 2, lineCount: 1 };
+    expect(validateAction({ ...action, metadata: [chunk] }).valid).toBe(false);
   });
 
   it("does not change its columns", () => {

@@ -94,6 +94,7 @@ Pass `table: {}` to a function that creates a store to edit the document as a ta
 
 - `content` must end with LF, or be empty. It cannot hold a CR. The first row sets the number of columns
 - With `chunked: true`, pass `totalFileSize`. Declare every chunk with its line count, and the number of columns, in one `DECLARE_CHUNK_METADATA` before the first load. `createStreamingDocumentLoader` does this when its config has `columns`
+- With `chunked: true` and a `totalFileSize` of 0, the table is an empty file. It has no chunks and no columns, and needs no declaration. `setViewport` of a loader still throws a `RangeError`, since there is no chunk to show
 - `normalizeInsertedLineEndings: true` is rejected
 - `table.validateOnLoad` says when loaded text is checked. `"lazy"`, the default, checks a row when it is first read or changed by a table operation, which throws `TableFormatError` for a row that is not in the canonical form. Such a row cannot be deleted either. `"eager"` checks everything on load. Use it for text that did not come from `planRowAlignedChunks`
 
@@ -198,4 +199,4 @@ A store created with `createDocumentStoreWithEvents` emits `table-change` when a
 - `loadChunk(chunkIndex)` returns the bytes of a chunk that is not loaded, as a loader for `createStreamingDocumentLoader` does. Chunks are read one at a time, get the current columns and are not kept. Without it, a missing chunk is an error
 - `formatCell(value, { row, column })` returns what to write for a value
 
-Rows end with LF. A cell is quoted when it holds the delimiter, a quote or a line break, or starts with a byte order mark. The export writes the given state, so later edits do not affect it.
+Rows end with LF. A cell is quoted when it holds the delimiter, a quote or a line break, or starts with a byte order mark. In a table of one column, an empty cell or one of only white space is quoted too, because many readers skip blank lines. The export writes the given state, so later edits do not affect it.

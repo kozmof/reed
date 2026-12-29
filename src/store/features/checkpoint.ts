@@ -56,7 +56,12 @@ import { inOrderPieces } from "../core/piece-table-stream.js";
 import { decodedCharLength, joinDecoded, type DecodedSummary } from "../core/decoded-metrics.js";
 import { utf8ByteLength } from "../core/encoding.js";
 import { loadedLengthAtOrBelow } from "../core/chunk-anchor.js";
-import { declaredChunkOffsets, knownChunkCount, planFixedChunks } from "../core/chunk-layout.js";
+import {
+  declaredChunkOffsets,
+  EMPTY_FILE_OFFSETS,
+  knownChunkCount,
+  planFixedChunks,
+} from "../core/chunk-layout.js";
 import {
   describeChunkGeometry,
   isChunkByteLengthValid,
@@ -346,7 +351,10 @@ function restorePieceTable(
       `pieceTable.chunkMetadata declares ${declaredBytes} bytes, above totalFileSize ${totalFileSize}`,
     );
   }
-  const chunkOffsets = declaredChunkOffsets(chunkMetadata, totalFileSize);
+  const chunkOffsets =
+    chunked && table !== null && totalFileSize === 0
+      ? EMPTY_FILE_OFFSETS
+      : declaredChunkOffsets(chunkMetadata, totalFileSize);
   const geometry = { chunkOffsets, totalFileSize, chunkMetadata };
   const expectedChunkCount = knownChunkCount(geometry);
 

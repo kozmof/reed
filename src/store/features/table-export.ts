@@ -17,6 +17,7 @@ import {
   type LineRun,
 } from "../core/table-state.js";
 import { DocumentActions } from "./actions.js";
+import { withPersistentChunkMaps } from "./chunk-actions.js";
 import { reduceDocument } from "./reducer.js";
 
 export interface ExportTableOptions {
@@ -75,6 +76,8 @@ export async function* exportTable(
   // A byte order mark at the start of a file is left out when it is read.
   const quoted = format === "csv" ? /[",\r\n]|^\ufeff/ : /["\t\r\n]|^\ufeff/;
   const columns = state.table.visibleColumns.map(({ ref }) => ref);
+  // Many readers take a blank line for no row at all.
+  const blank = columns.length === 1 ? /^\s*$/ : null;
 
   /** One row of the file, for the row named `row` with the text `line`. */
   const writeRow = (line: string, row: RowRef): string => {
@@ -89,7 +92,7 @@ export async function* exportTable(
       let value = decodeCell(cells[i]!);
       if (formatCell !== undefined) value = formatCell(value, { row, column: columns[i]! });
       if (i > 0) text += delimiter;
-      text += quoted.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+      text += quoted.test(value) || blank?.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
     }
     return `${text}\n`;
   };
@@ -113,6 +116,7 @@ export async function* exportTable(
     }
   }
 
+  let base: DocumentState | null = null;
   for (let block = 0; block <= last; block++) {
     let loaded = state;
     if (rowsOfBlock(state, block).some((segment) => !isResident(state, segment))) {
@@ -121,10 +125,12 @@ export async function* exportTable(
           `exportTable: chunk ${block} is not loaded; pass loadChunk to read it`,
         );
       }
-      // Loading it into this state gives it the current columns. The state is dropped.
+      // Loading it into the same state each time gives it the current columns. The
+      // result is dropped.
       const action = DocumentActions.loadChunk(block, await options.loadChunk(block));
-      const transition = reduceDocument(state, action);
-      if (transition.state === state) {
+      base ??= withPersistentChunkMaps(state);
+      const transition = reduceDocument(base, action);
+      if (transition.state === base) {
         throw new RangeError(`exportTable: ${transition.chunkRejected}`);
       }
       loaded = transition.state;

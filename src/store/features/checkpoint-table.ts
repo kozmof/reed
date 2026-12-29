@@ -358,11 +358,16 @@ export class TableReader {
     pieceTable: PieceTableState,
     lineIndex: LineIndexState<"eager">,
   ): { readonly table: TableState; readonly pieceTable: PieceTableState } {
-    const { chunked, chunkMap, chunkMetadata, chunkOffsets, nextExpectedChunk } = pieceTable;
+    const { chunked, chunkMap, chunkMetadata, chunkOffsets, nextExpectedChunk, totalFileSize } =
+      pieceTable;
     if (this.#built.size !== this.#layouts.size) {
       fail("MALFORMED", "table.chunkColumns names a chunk that is not loaded");
     }
-    if (chunked && this.#fileColumns !== null) {
+    if (chunked && totalFileSize === 0) {
+      if (this.#fileColumns !== 0 || chunkMetadata.size > 0) {
+        fail("MALFORMED", "a table of an empty file has no columns or chunks of the file");
+      }
+    } else if (chunked && this.#fileColumns !== null) {
       const problem =
         chunkOffsets === null
           ? "a table needs every chunk declared"

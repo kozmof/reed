@@ -30,6 +30,12 @@ export function declaredChunkOffsets(
   return offset === totalFileSize ? Object.freeze(offsets) : null;
 }
 
+/**
+ * The layout of a table whose file is empty: no chunks. Only a table can have a
+ * `totalFileSize` of 0 that is known. For other documents 0 means not known.
+ */
+export const EMPTY_FILE_OFFSETS: readonly number[] = Object.freeze([0]);
+
 /** How many chunks the file has, or undefined without a declared layout. O(1). */
 export function knownChunkCount({
   chunkOffsets,

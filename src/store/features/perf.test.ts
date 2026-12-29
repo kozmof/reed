@@ -14,10 +14,12 @@ import { describe, it, expect, beforeAll } from "vitest";
 import {
   createDocumentStore,
   createDocumentStoreFromCheckpoint,
+  createDocumentStoreWithEvents,
   withTransaction,
 } from "./store.js";
 import { createCheckpoint, encodeCheckpoint, decodeCheckpoint } from "./checkpoint.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
+import { exportTable } from "./table-export.js";
 import { createInitialState, withLineIndexState } from "../core/state.js";
 import { DocumentActions } from "./actions.js";
 import { byteOffset } from "../../types/branded.js";
@@ -932,6 +934,54 @@ describe("Attentions and tables", () => {
     assertPerf(`insert × ${ITERS}, ${count} attentions`, ms, 3_000, ITERS);
     expect(store.getSnapshot().attention.attentions.size).toBe(count);
     store.dispose();
+  });
+
+  it("tells listeners which of 12 000 rows were deleted", () => {
+    const rows = 12_000;
+    const store = createDocumentStoreWithEvents({
+      content: "a\u001fb\n".repeat(rows),
+      table: {},
+    });
+    let ranges = 0;
+    store.addEventListener("content-change", ({ affectedRanges }) => {
+      ranges = affectedRanges.length;
+    });
+    const odd = Array.from({ length: rows / 2 }, (_, i) => ({
+      first: [0, 2 * i + 1] as const,
+      count: 1,
+    }));
+    const ms = bench(() => {
+      store.dispatch(
+        DocumentActions.applyTableChanges([{ type: "row-delete", id: "odd", rows: odd }]),
+      );
+    });
+    assertPerf("delete every other row, with a listener", ms, 1_500);
+    expect(ranges).toBe(rows / 2);
+    store.dispose();
+  });
+
+  it("exports 4 000 chunks before any of them is loaded", async () => {
+    const chunks = 4_000;
+    const store = createDocumentStore({ chunked: true, table: {}, totalFileSize: 4 * chunks });
+    const metadata = Array.from({ length: chunks }, (_, chunkIndex) => ({
+      chunkIndex,
+      byteLength: 4,
+      lineCount: 1,
+    }));
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata, 2));
+    const data = utf8Encoder.encode("a\u001fb\n");
+    const restored = createDocumentStoreFromCheckpoint(createCheckpoint(store.getEagerSnapshot()), {
+      table: {},
+    });
+    for (const [name, { getSnapshot }] of Object.entries({ declared: store, restored })) {
+      let length = 0;
+      const start = performance.now();
+      for await (const piece of exportTable(getSnapshot(), "csv", { loadChunk: () => data })) {
+        length += piece.length;
+      }
+      assertPerf(`export of ${chunks} chunks, ${name}`, performance.now() - start, 2_000);
+      expect(length).toBe(4 * chunks);
+    }
   });
 
   it("pastes into 6 000 rows between deleted ones, and edits each in one group", () => {

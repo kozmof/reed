@@ -288,6 +288,34 @@ describe("content-change", () => {
     ).toEqual([[6, "1|\n|\n3|\n"]]);
   });
 
+  it("lists many ranges of rows, in chunks and of rows that are hidden again", () => {
+    const { store, data } = openChunks(["a|b c|d e|f", "g|h i|j", "k|l"]);
+    for (const chunk of [0, 2]) store.dispatch(DocumentActions.loadChunk(chunk, data[chunk]!));
+    const found: unknown[] = [];
+    store.addEventListener("content-change", ({ affectedRanges, nextState }) => {
+      for (const [start, end] of affectedRanges) {
+        found.push([start as number, show(getText(nextState.pieceTable, start, end))]);
+      }
+    });
+    const rows = (...refs: RowRef[]) => refs.map((first) => ({ first, count: 1 }));
+    const insert = { type: "row-insert", side: "before", columns: [0] } as const;
+    // Not in order, and with a row that comes and goes at once.
+    store.dispatch(
+      DocumentActions.applyTableChanges([
+        { type: "row-delete", id: "x", rows: rows([2, 0], [0, 2], [0, 0]) },
+        { ...insert, id: "y", anchor: [0, 1], afterChunk: -1, rows: ["1", "2", "3"] },
+        { type: "row-delete", id: "z", rows: rows(["y", 1]) },
+      ]),
+    );
+    expect(show(getText(store.getSnapshot().pieceTable, byteOffset(0), byteOffset(10)))).toBe(
+      "1|\n3|\nc|d\n",
+    );
+    expect(found).toEqual([
+      [0, "1|\n3|\n"],
+      [10, ""],
+    ]);
+  });
+
   it("does not fire when no row is loaded", () => {
     const { store } = openChunks(["a|b"]);
     const content = vi.fn();

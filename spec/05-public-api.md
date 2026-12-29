@@ -70,7 +70,7 @@ Supported config fields (`DocumentStoreConfig`):
 - `undoGroupTimeout`
 - `historyEvictionPolicy` — `'pin'` refuses to evict a chunk that history points inside, `'drop'` evicts it and discards those entries, and `'pin-bounded'` (default) refuses unless `EVICT_CHUNK` has `overLimit: true`, or `EVICT_CHUNKS` (which ChunkManager sends) finds nothing else brings it within its limit
 - `normalizeInsertedLineEndings` — coerce line endings on `INSERT`/`REPLACE` to match `lineEnding`
-- `totalFileSize` — pre-declared file size in bytes, and must be a non-negative safe integer. The lengths of a declared layout must add up to it
+- `totalFileSize` — pre-declared file size in bytes, and must be a non-negative safe integer. The lengths of a declared layout must add up to it. 0 means that the size is not known, except with `table`, where it is an empty file
 - `maxDirtyRanges` — dirty-range count threshold before a full line-index rebuild is triggered
 - `reconcileMode` — `'idle'` (default, uses `requestIdleCallback`) | `'sync'` (same-tick) | `'none'` (manual)
 - `scheduler` — custom `ReconciliationSchedulerFactory` (preferred) or pre-built

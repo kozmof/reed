@@ -107,7 +107,12 @@ function withoutTable(state: DocumentState): DocumentState {
     fail("TABLE_REQUIRED", "the checkpoint holds changes of a table: pass the table option");
   }
   return withState(document, {
-    pieceTable: { ...state.pieceTable, rowAligned: false },
+    pieceTable: {
+      ...state.pieceTable,
+      rowAligned: false,
+      // A size of 0 is not a known one without the table (see `EMPTY_FILE_OFFSETS`).
+      ...(state.pieceTable.totalFileSize === 0 && { chunkOffsets: null }),
+    },
     history: Object.freeze({
       ...state.history,
       undoStack: pstackFromArray(undo),

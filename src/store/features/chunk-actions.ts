@@ -362,6 +362,28 @@ export function chunkLoadRejection(
   return null;
 }
 
+/**
+ * `state` with its maps of chunks in the form that `loadChunks` copies them to. A state
+ * that no chunk was loaded into can lack it. Call this before loading many chunks into
+ * one state, since each load would copy every entry again.
+ */
+export function withPersistentChunkMaps(state: DocumentState): DocumentState {
+  const { pieceTable, lineIndex } = state;
+  const counts = PersistentMap.from(lineIndex.unloadedLineCountsByChunk);
+  return withState(state, {
+    pieceTable: {
+      ...pieceTable,
+      chunkMap: asReadonlyMap(PersistentMap.from(pieceTable.chunkMap)),
+      loadedChunks: asReadonlySet(PersistentSet.from(pieceTable.loadedChunks)),
+    },
+    lineIndex: withUnloadedLineCounts(
+      lineIndex,
+      asReadonlyMap(counts),
+      lineIndex.unloadedLineCount,
+    ),
+  });
+}
+
 export function loadChunk(state: DocumentState, action: LoadChunkAction): DocumentState {
   return loadChunks(state, {
     type: "LOAD_CHUNKS",

@@ -128,6 +128,42 @@ describe("a restored table", () => {
     expect(show(restored)).toBe("b0 b1 b2 b3");
   });
 
+  it("restores the table of an empty file", () => {
+    const store = createDocumentStore({ ...CHUNK_CONFIG, totalFileSize: 0, table: {} });
+    const empty = restoreTable(save(store));
+    expect(empty.getSnapshot().pieceTable).toMatchObject({ chunked: true, chunkOffsets: [0] });
+    expect(empty.getSnapshot().table).toMatchObject({ fileColumns: 0 });
+    empty.table.insertColumn(0, { count: 2 });
+    empty.table.insertRow(0, ["a", "b"]);
+    const restored = restoreTable(save(empty));
+    expect(show(restored)).toBe("a|b");
+    restored.table.insertRow(0, ["c"], { side: "after" });
+    expect(show(restored)).toBe("a|b c|");
+    for (let i = 0; i < 3; i++) restored.dispatch(DocumentActions.undo());
+    expect(query.getColumnCount(restored.getSnapshot())).toBe(0);
+
+    // Without the option, a size of 0 means that it is not known, as for any document.
+    const plain = createDocumentStoreFromCheckpoint(save(store)).getSnapshot();
+    expect(plain.pieceTable).toMatchObject({ chunked: true, chunkOffsets: null });
+
+    for (const corrupt of [
+      (d: Draft) => (d.table.fileColumns = null),
+      (d: Draft) => {
+        d.table.fileColumns = 1;
+        d.table.columns = [[0, "", []]];
+      },
+      (d: Draft) => (d.pieceTable.chunkMetadata = [[0, 2, 1]]),
+      (d: Draft) => {
+        d.pieceTable.loadedChunks = [0];
+        d.pieceTable.nextExpectedChunk = 1;
+      },
+    ]) {
+      const draft = save(store) as unknown as Draft;
+      corrupt(draft);
+      expect(failure(() => restoreTable(draft)).code).toBe("MALFORMED");
+    }
+  });
+
   it("restores before its chunks are declared", () => {
     const restored = restoreTable(save(createDocumentStore({ ...CHUNK_CONFIG, table: {} })));
     restored.dispatch(DocumentActions.declareChunkMetadata(METADATA, 2));

@@ -1002,7 +1002,8 @@ export interface DocumentStoreConfigBase {
   /**
    * Total file size in bytes, declared before chunk loading begins.
    * Must be a non-negative safe integer. The lengths of a declared layout must
-   * add up to it. Zero or omitted means the total size is unknown.
+   * add up to it. Zero or omitted means the total size is unknown, except that zero
+   * with `table` is an empty file.
    */
   totalFileSize?: number;
   /**

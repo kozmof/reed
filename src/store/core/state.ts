@@ -31,6 +31,7 @@ import type { ByteOffset, ByteLength, PieceID } from "../../types/branded.js";
 import { textEncoder } from "./encoding.js";
 import { emptyAttentionLayerState } from "./attention-state.js";
 import { CR, canonicalFormProblem, LF, TableFormatError } from "./cell-format.js";
+import { EMPTY_FILE_OFFSETS } from "./chunk-layout.js";
 import { countFirstRowCells, createTableState } from "./table-state.js";
 import { GrowableBuffer } from "./growable-buffer.js";
 import {
@@ -135,7 +136,7 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
     if (config.normalizeInsertedLineEndings === true) {
       throw new Error("table cannot be combined with normalizeInsertedLineEndings");
     }
-    if (config.chunked === true && !config.totalFileSize) {
+    if (config.chunked === true && config.totalFileSize === undefined) {
       throw new Error("table with chunked: true requires totalFileSize");
     }
   }
@@ -274,8 +275,9 @@ export function freezeLineIndexState<M extends EvaluationMode = EvaluationMode>(
 /**
  * Create an empty piece table state.
  * @param chunked - Whether the content loads as chunks.
- * @param totalFileSize - Known total byte length of the file. 0 = unknown.
- * @param rowAligned - Whether every chunk holds whole lines.
+ * @param totalFileSize - Known total byte length of the file. 0 = unknown, or an empty
+ * file when `rowAligned`.
+ * @param rowAligned - Whether every chunk holds whole lines, as in a table.
  */
 export function createEmptyPieceTableState(
   chunked: boolean = false,
@@ -292,7 +294,7 @@ export function createEmptyPieceTableState(
     chunked,
     rowAligned,
     baseLengths: null,
-    chunkOffsets: null,
+    chunkOffsets: chunked && rowAligned && totalFileSize === 0 ? EMPTY_FILE_OFFSETS : null,
     nextExpectedChunk: 0,
     loadedChunks: new Set<number>(),
     chunkMetadata: new Map<number, ChunkMetadata>(),
@@ -800,14 +802,14 @@ export function createInitialState(config: DocumentStoreConfig = {}): DocumentSt
       table: createTableFromBytes(
         bytes,
         lineIndex.lineCount - 1,
-        mergedConfig.chunked === true,
+        mergedConfig.chunked === true && mergedConfig.totalFileSize > 0,
         table.validateOnLoad === "eager",
       ),
     }),
   });
 }
 
-/** The table record of a document that starts with `bytes`, or loads its rows as chunks. */
+/** The table record of a document that starts with `bytes`, or has rows to load as chunks. */
 function createTableFromBytes(
   bytes: Uint8Array,
   rows: number,

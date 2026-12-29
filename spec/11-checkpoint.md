@@ -64,7 +64,7 @@ Version 3 stores `chunked` in place of `chunkSize`, adds `history.maxBytes`, and
 - A history selection range is `[anchor, head]` or `[anchor, head, anchorAfterChunk, headAfterChunk]`.
 - A live selection range is `[anchor, head]` byte offsets, or `[anchor, head, anchorAfterChunk, headAfterChunk]` when it stores a placement key (see `SelectionRange.anchorAfterChunk`). `null` stands for a key the range does not store. Every action that changes the document moves the selection with it, so a captured key fits its offset. Restore ignores a key that does not fit, as the live selection does.
 - `history.limit` is a non-negative integer. Reed 6 and earlier reject a checkpoint whose limit is `0`.
-- No field records a [declared layout](03-loading-and-history.md#13-chunk-lengths). Restore sets one when `chunkMetadata` covers every chunk from 0 and its lengths add up to `totalFileSize`.
+- No field records a [declared layout](03-loading-and-history.md#13-chunk-lengths). Restore sets one when `chunkMetadata` covers every chunk from 0 and its lengths add up to `totalFileSize`. A table with a `totalFileSize` of 0 has a layout without chunks.
 - Restore checks each chunk's length by the rule `LOAD_CHUNK` applies, so every chunk that loads also restores.
 - `history.maxBytes` is the store's `historyMaxBytes`, omitted when there is none.
 - `history.evictionPolicy` is `'pin'`, `'drop'` or `'pin-bounded'`. Restore treats a missing value as `'pin-bounded'`, the default.

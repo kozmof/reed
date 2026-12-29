@@ -347,7 +347,8 @@ export interface DeclareChunkMetadataAction {
   readonly metadata: readonly ChunkMetadata[];
   /**
    * How many columns the file has. A store with `table` requires it, together with
-   * every chunk and its line count. Other stores ignore it.
+   * every chunk and its line count. An empty file has no chunks and 0 columns. Other
+   * stores ignore it.
    */
   readonly columns?: number;
 }
@@ -924,9 +925,12 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
       }
       if (
         declAction.columns !== undefined &&
-        (!isNonNegativeInteger(declAction.columns) || declAction.columns === 0)
+        (!isNonNegativeInteger(declAction.columns) ||
+          (declAction.columns === 0 && declAction.metadata?.length !== 0))
       ) {
-        errors.push('DECLARE_CHUNK_METADATA "columns" must be a positive integer when present');
+        errors.push(
+          'DECLARE_CHUNK_METADATA "columns" must be a positive integer when present, or 0 without chunks',
+        );
       }
       break;
     }

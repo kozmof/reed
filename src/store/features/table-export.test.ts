@@ -89,6 +89,18 @@ describe("exportTable", () => {
     }
   });
 
+  it("writes no blank lines for a table of one column", async () => {
+    const { getSnapshot, table } = open([["a"], [""], [" "], ["b"]]);
+    for (const format of ["csv", "tsv"] as const) {
+      expect(await write(getSnapshot(), format)).toBe('a\n""\n" "\nb\n');
+    }
+    // The value that is written counts, and so do the columns there are now.
+    const formatCell = (value: string) => value.replace("a", "");
+    expect(await write(getSnapshot(), "csv", { formatCell })).toBe('""\n""\n" "\nb\n');
+    table.insertColumn(1);
+    expect(await write(getSnapshot(), "csv")).toBe("a,\n,\n ,\nb,\n");
+  });
+
   it("reads missing chunks one at a time, with the columns of the table", async () => {
     const csv = "a0,b0\na1,b1\na2,b2\na3,b3\na4,b4\n";
     const { store, loadChunk, load, chunkCount } = await openFile(csv);
@@ -170,6 +182,14 @@ describe("exportTable", () => {
     expect(rows).not.toContain("wrong,value");
     expect(rows[20_000]).toBe(`${long},${long}`);
     expect(rows[20_001]).toBe("last,");
+  });
+
+  it("writes an empty file, and rows added to it", async () => {
+    const { store } = await openFile("");
+    expect(await write(store.getSnapshot(), "csv")).toBe("");
+    store.table.insertColumn(0, { count: 2 });
+    store.table.insertRow(0, ["a", "b"]);
+    expect(await write(store.getSnapshot(), "csv")).toBe("a,b\n");
   });
 
   it("fails for what it cannot write", async () => {
