@@ -76,12 +76,19 @@ export type { DocumentChunk, StreamOptions } from "./piece-table-stream.js";
  * Validate that a chunk's byte length is consistent with the declared file
  * geometry. Reject a chunk whose length contradicts
  * `ChunkMetadata.byteLength`, exceeds `chunkSize`, or extends past a known
- * `totalFileSize`. These lengths are inconsistent with backing-file offsets. Returns true when the length is acceptable, including when the
- * relevant geometry is unknown (no declared metadata, `totalFileSize === 0`).
+ * `totalFileSize`. These lengths are inconsistent with backing-file offsets.
+ * Returns true when the length is acceptable, including when the relevant
+ * geometry is unknown (no declared metadata, `totalFileSize === 0`).
  *
- * Assumes the uniform chunk layout used throughout streaming: chunk `i` occupies
- * bytes `[i * chunkSize, i * chunkSize + length)`, with only the final chunk
- * allowed to be shorter than `chunkSize`.
+ * Chunk `i` is taken to start at byte `i * chunkSize` of the file, so with a
+ * known `totalFileSize` it must end at or before that size. Chunks of varying
+ * length packed one after another therefore fail near the end of the file.
+ *
+ * This check does not require every chunk but the last to be full. A shorter
+ * chunk with no declared metadata passes. When `totalFileSize` is known,
+ * DECLARE_CHUNK_METADATA and checkpoint restore are stricter and require the
+ * exact length, `min(chunkSize, totalFileSize - i * chunkSize)`, so a
+ * checkpoint holding such a short chunk does not restore.
  */
 export function isChunkByteLengthValid(
   pieceTable: PieceTableState,
@@ -94,6 +101,17 @@ export function isChunkByteLengthValid(
   if (chunkSize > 0 && byteLength > chunkSize) return false;
   if (totalFileSize > 0 && chunkIndex * chunkSize + byteLength > totalFileSize) return false;
   return true;
+}
+
+/** The declared geometry `isChunkByteLengthValid` checks a chunk against, for messages. */
+export function describeChunkGeometry(pieceTable: PieceTableState, chunkIndex: number): string {
+  const { chunkSize, totalFileSize, chunkMetadata } = pieceTable;
+  const declared = chunkMetadata.get(chunkIndex);
+  return (
+    `chunkSize=${chunkSize}` +
+    (declared !== undefined ? `, declared byteLength=${declared.byteLength}` : "") +
+    (totalFileSize > 0 ? `, totalFileSize=${totalFileSize}` : "")
+  );
 }
 
 // =============================================================================

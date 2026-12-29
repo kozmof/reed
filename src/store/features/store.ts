@@ -405,11 +405,20 @@ function createStoreOverState(
    * the action notifies can dispatch again, so `state` can already be later.
    */
   function commit(action: DocumentAction): DocumentTransition {
-    if (disposed) return { state, historyDropped: null };
+    if (disposed) return { state, historyDropped: null, loadRejected: null };
     const from = state.pieceTable;
     const transition = reduceDocument(state, action);
     const changed = transition.state !== state;
     if (changed) setState(transition.state);
+    // A refused load changes nothing a rollback could undo, so warn at once
+    // even inside a transaction.
+    if (transition.loadRejected !== null) {
+      warnSafely(
+        logger,
+        `[Reed] ${action.type} was rejected and loaded nothing: ${transition.loadRejected}.`,
+        "The logger threw after a chunk load was rejected",
+      );
+    }
     // Warn before listeners hear of the change, so warnings follow the order
     // their evictions committed, even when a listener evicts again.
     const message = evictionWarning(action, transition);
