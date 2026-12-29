@@ -18,6 +18,7 @@ import {
 } from "./history-anchor.js";
 import { createPoint, createAttention, deleteAttention } from "../core/attention.js";
 import {
+  chunkLoadRejection,
   declareChunkMetadata,
   evictChunk,
   evictChunks,
@@ -101,10 +102,15 @@ export interface HistoryLoss {
  * an EVICT_CHUNKS discarded. An entry that changes no bytes leaves the
  * document as a drop does, so the outcome comes from the step rather than from
  * the states.
+ *
+ * `loadRejected` says why a LOAD_CHUNK or LOAD_CHUNKS was refused, or is null.
+ * A refused load and a load of chunks already in memory both leave the state
+ * unchanged, so the states cannot tell them apart. The store warns of it.
  */
 export interface DocumentTransition {
   readonly state: DocumentState;
   readonly historyDropped: HistoryLoss | null;
+  readonly loadRejected: string | null;
 }
 
 /** The entries `to` lacks that `from` had, or null when it lacks none. */
@@ -123,11 +129,12 @@ function stepHistory(state: DocumentState, type: "UNDO" | "REDO"): DocumentTrans
   const nextRevision = state.revision + 1;
   const step =
     type === "UNDO" ? historyUndo(state, nextRevision) : historyRedo(state, nextRevision);
-  if (step.outcome === "empty") return { state, historyDropped: null };
+  if (step.outcome === "empty") return { state, historyDropped: null, loadRejected: null };
   return {
     state: withState(step.state, { revision: nextRevision }),
     historyDropped:
       step.outcome === "dropped" ? historyLoss(state.history, step.state.history) : null,
+    loadRejected: null,
   };
 }
 
@@ -145,12 +152,31 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
     case "APPLY_REMOTE":
     case "HISTORY_CLEAR": {
       const next = documentReducer(state, action);
-      return { state: next, historyDropped: historyLoss(state.history, next.history) };
+      return {
+        state: next,
+        historyDropped: historyLoss(state.history, next.history),
+        loadRejected: null,
+      };
+    }
+    case "LOAD_CHUNK":
+    case "LOAD_CHUNKS": {
+      const next = documentReducer(state, action);
+      return {
+        state: next,
+        historyDropped: null,
+        // A load that did something was not refused, so only the rare load
+        // that changed nothing is checked again.
+        loadRejected: next === state ? chunkLoadRejection(state, action) : null,
+      };
     }
     default:
       // An edit clears redo and can trim the oldest undo entry at the limit:
       // that is how editing works, not history lost to something else.
-      return { state: documentReducer(state, action), historyDropped: null };
+      return {
+        state: documentReducer(state, action),
+        historyDropped: null,
+        loadRejected: null,
+      };
   }
 }
 

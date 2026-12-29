@@ -866,7 +866,8 @@ export interface DocumentStoreConfigBase {
   content?: string;
   /**
    * Optional diagnostics sink for caught callback failures, and for warnings
-   * such as undo history an EVICT_CHUNKS discarded.
+   * such as undo history an EVICT_CHUNKS discarded or a chunk load the store
+   * rejected.
    *
    * Without a logger, Reed uses `globalThis.reportError` when available and
    * falls back to `console.error` for failures. It then warns of history an

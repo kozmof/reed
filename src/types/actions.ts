@@ -182,6 +182,12 @@ export interface DeleteAttentionAction {
 
 /**
  * Load a chunk of data for large files.
+ *
+ * The store refuses a chunk that is empty or whose length contradicts the
+ * declared file geometry, and any chunk when it is not in chunked mode. The
+ * state then stays the same, and the store's `logger` receives a warning. To
+ * detect a refused load without a logger, check that
+ * `pieceTable.chunkMap.has(chunkIndex)` is true after dispatch.
  */
 export interface LoadChunkAction {
   readonly type: "LOAD_CHUNK";
@@ -197,7 +203,10 @@ export interface ChunkLoad {
   readonly data: ReadonlyUint8Array;
 }
 
-/** Load multiple chunks in one reducer transition. */
+/**
+ * Load multiple chunks in one reducer transition. One chunk the store refuses
+ * (see {@link LoadChunkAction}) refuses the whole action.
+ */
 export interface LoadChunksAction {
   readonly type: "LOAD_CHUNKS";
   readonly chunks: readonly ChunkLoad[];

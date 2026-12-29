@@ -33,6 +33,7 @@ Options:
 | `--cpu`            | none     | Pin workers to this core with `taskset`                                     |
 | `--out`            | `report` | Output directory                                                            |
 | `--worker-timeout` | 900000   | Maximum time per worker process in ms                                       |
+| `--fail-on-slower` | off      | Exit non-zero when a workload's verdict is `SLOWER`                         |
 
 `prepare.sh` replaces its output directory and shares this checkout's `node_modules`. Use a disposable output path. The requested commit must have the same `pnpm-lock.yaml` as `HEAD`, and installed dependencies must match that lockfile.
 
@@ -46,7 +47,8 @@ Options:
   confidence interval. The verdict is `faster` or `SLOWER` only when the
   interval excludes 1 ± 5%.
 - Every workload returns a checksum of its output. The run exits non-zero if
-  base and head disagree, unless the workload declares `outputMayDiffer`.
+  base and head disagree, unless the workload declares `outputMayDiffer`. It
+  ignores `SLOWER` verdicts unless you pass `--fail-on-slower`.
 - The "alloc" column reports heap growth during the timed run. The "retained"
   column reports heap growth remaining after garbage collection.
 

@@ -1242,7 +1242,11 @@ describe("Event delivery limits and failed transaction calls", () => {
     });
     const store = withEvents(
       failing,
-      (action: DocumentAction) => ({ state: base.dispatch(action), historyDropped: null }),
+      (action: DocumentAction) => ({
+        state: base.dispatch(action),
+        historyDropped: null,
+        loadRejected: null,
+      }),
       undefined,
     );
     const inserted: string[] = [];
@@ -1319,7 +1323,11 @@ describe("Event delivery limits and failed transaction calls", () => {
     });
     const store = withEvents(
       wrapper,
-      (action: DocumentAction) => ({ state: base.dispatch(action), historyDropped: null }),
+      (action: DocumentAction) => ({
+        state: base.dispatch(action),
+        historyDropped: null,
+        loadRejected: null,
+      }),
       undefined,
     );
     const inserted: string[] = [];
@@ -1346,7 +1354,11 @@ describe("Event delivery limits and failed transaction calls", () => {
     });
     const store = withEvents(
       wrapper,
-      (action: DocumentAction) => ({ state: base.dispatch(action), historyDropped: null }),
+      (action: DocumentAction) => ({
+        state: base.dispatch(action),
+        historyDropped: null,
+        loadRejected: null,
+      }),
       undefined,
     );
     const { isInTransaction } = store;

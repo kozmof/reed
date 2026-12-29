@@ -9,8 +9,10 @@
  *   node bench/compare/run.ts --base <dir|dist/reed.js> --head <dir|dist/reed.js>
  *     [--rounds 5] [--samples 10] [--warmup 2] [--budget 20000]
  *     [--only name,name] [--sizes small|all] [--cpu 2] [--out report]
+ *     [--fail-on-slower]
  *
  * --cpu pins every worker to one core with taskset when it is available.
+ * --fail-on-slower also exits non-zero when a workload's verdict is SLOWER.
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -32,6 +34,7 @@ const { values: args } = parseArgs({
     sizes: { type: "string", default: "all" },
     cpu: { type: "string" },
     out: { type: "string", default: "report" },
+    "fail-on-slower": { type: "boolean", default: false },
     "worker-timeout": { type: "string", default: "900000" },
   },
 });
@@ -351,4 +354,9 @@ console.log(md.join("\n"));
 console.error(`\nwrote ${mdPath}\nwrote ${jsonPath}`);
 
 const mismatches = rows.filter((r) => r.s?.output === "MISMATCH" || r.cell.error);
-process.exit(mismatches.length ? 1 : 0);
+const slower = args["fail-on-slower"] ? rows.filter((r) => r.s?.verdict === "SLOWER") : [];
+if (slower.length) {
+  const names = slower.map(({ cell }) => `${cell.workload} @ ${cell.size}`);
+  console.error(`slower than base: ${names.join(", ")}`);
+}
+process.exit(mismatches.length || slower.length ? 1 : 0);

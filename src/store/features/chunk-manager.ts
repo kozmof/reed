@@ -14,7 +14,7 @@
 import type { ReadonlyUint8Array } from "../../types/branded.js";
 import type { DocumentState, ReedLogger } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore, Unsubscribe } from "../../types/store.js";
-import { isChunkByteLengthValid } from "../core/piece-table.js";
+import { describeChunkGeometry, isChunkByteLengthValid } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
 import { chunkHoldReason, hasAttentionAnchoredToChunk } from "./chunk-actions.js";
 import { reportCaughtError, warnSafely, withEvictionWarnSink } from "./diagnostics.js";
@@ -1069,13 +1069,9 @@ export function createChunkManager(
     }
     const { pieceTable } = store.getSnapshot();
     if (isChunkByteLengthValid(pieceTable, chunkIndex, data.length)) return;
-    const declared = pieceTable.chunkMetadata.get(chunkIndex);
     throw new Error(
       `ChunkLoader returned ${data.length} bytes for chunk ${chunkIndex}, which ` +
-        `violates the declared file geometry (chunkSize=${pieceTable.chunkSize}` +
-        (declared !== undefined ? `, declared byteLength=${declared.byteLength}` : "") +
-        (pieceTable.totalFileSize > 0 ? `, totalFileSize=${pieceTable.totalFileSize}` : "") +
-        ")",
+        `violates the declared file geometry (${describeChunkGeometry(pieceTable, chunkIndex)})`,
     );
   }
 

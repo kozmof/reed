@@ -190,6 +190,22 @@ and never requires reconciliation.
 ≥ 1, since an empty document has one empty line). Updated eagerly on every
 insert/delete.
 
+### 2.7 A Line's Content Never Changes Under the Same Node
+
+A `LineIndexNode` that is still in the tree after an action stands for a line with
+the same bytes as before. Every action that changes a line's bytes gives the line a
+new node, even when its length stays the same. This holds for edits, `UNDO`,
+`REDO`, `APPLY_REMOTE`, chunk loads, and evictions. Reconciliation can replace
+nodes but never changes text.
+
+The reverse does not hold. A rotation, an offset update, or a new child also
+creates a new node for a line whose content is unchanged.
+
+Data derived from a line's bytes can therefore be cached in a `WeakMap` keyed by
+its node, without explicit invalidation. Do not cache the line's number or offset
+this way, since both can change while the node stays. The randomized test in
+`src/store/core/line-node-identity.test.ts` checks this rule.
+
 ---
 
 ## 3. Reconciliation Lifecycle Invariants

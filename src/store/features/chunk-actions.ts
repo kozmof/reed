@@ -21,6 +21,7 @@ import type { ByteOffset } from "../../types/branded.js";
 import { byteOffset, pieceID } from "../../types/branded.js";
 import { withUnloadedLineCounts, withState } from "../core/state.js";
 import {
+  describeChunkGeometry,
   insertChunkPieceAt,
   isChunkByteLengthValid,
   pieceTableDelete,
@@ -219,6 +220,47 @@ export function declareChunkMetadata(
   });
 }
 
+/**
+ * Why `loadChunks` refuses to load `byteLength` bytes as chunk `chunkIndex`,
+ * or null when it accepts them.
+ */
+function chunkLoadProblem(
+  pieceTable: DocumentState["pieceTable"],
+  chunkIndex: number,
+  byteLength: number,
+): string | null {
+  if (byteLength === 0) return `chunk ${chunkIndex} is empty`;
+  if (isChunkByteLengthValid(pieceTable, chunkIndex, byteLength)) return null;
+  return (
+    `chunk ${chunkIndex} has ${byteLength} bytes, which violates the declared file geometry ` +
+    `(${describeChunkGeometry(pieceTable, chunkIndex)})`
+  );
+}
+
+/**
+ * Why a LOAD_CHUNK or LOAD_CHUNKS that left `state` unchanged was rejected, or
+ * null when it had nothing to load: no chunks, or only chunks already in
+ * memory. Applies the checks of `loadChunks` in the same order, so it names the
+ * chunk that made `loadChunks` refuse the whole action.
+ */
+export function chunkLoadRejection(
+  state: DocumentState,
+  action: LoadChunkAction | LoadChunksAction,
+): string | null {
+  const { pieceTable } = state;
+  const chunks = action.type === "LOAD_CHUNK" ? [action] : action.chunks;
+  if (chunks.length === 0) return null;
+  if (pieceTable.chunkSize === 0) return "the store is not in chunked mode";
+  const seen = new Set<number>();
+  for (const { chunkIndex, data } of chunks) {
+    if (seen.has(chunkIndex) || pieceTable.chunkMap.has(chunkIndex)) continue;
+    seen.add(chunkIndex);
+    const problem = chunkLoadProblem(pieceTable, chunkIndex, data.length);
+    if (problem !== null) return problem;
+  }
+  return null;
+}
+
 export function loadChunk(state: DocumentState, action: LoadChunkAction): DocumentState {
   return loadChunks(state, {
     type: "LOAD_CHUNKS",
@@ -237,12 +279,7 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
     // Copy from the raw bytes: copying through the read-only proxy reads every
     // byte through its get trap.
     const data = new Uint8Array(unwrapReadonlyUint8Array(chunk.data));
-    if (
-      data.length === 0 ||
-      !isChunkByteLengthValid(state.pieceTable, chunk.chunkIndex, data.length)
-    ) {
-      return state;
-    }
+    if (chunkLoadProblem(state.pieceTable, chunk.chunkIndex, data.length) !== null) return state;
     prepared.push({ chunkIndex: chunk.chunkIndex, data });
   }
   if (prepared.length === 0) return state;
