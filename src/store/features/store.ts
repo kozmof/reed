@@ -67,7 +67,21 @@ const AUTO_COMPACT_MIN_BYTES = 16384; // 16 KB
  * @returns A new DocumentStore instance
  */
 export function createDocumentStore(config: DocumentStoreConfig = {}): ReconcilableDocumentStore {
-  return createStoreOverState(createInitialState(config), config).store;
+  return createStoreFromConfig(config).store;
+}
+
+function createStoreFromConfig(config: DocumentStoreConfig): StoreCore {
+  const core = createStoreOverState(createInitialState(config), config);
+  if (config.chunkSize !== undefined) {
+    warnSafely(
+      config.logger,
+      "[Reed] chunkSize is deprecated, and Reed 7.0.0 removes it. Pass chunked: true with " +
+        "totalFileSize and declare every chunk instead. Keep chunkSize for now to load a file " +
+        "without declaring its chunks. From 7.0.0, chunked: true alone is enough for that.",
+      "The logger threw while warning that chunkSize is deprecated",
+    );
+  }
+  return core;
 }
 
 /**
@@ -96,9 +110,11 @@ function evictionWarning(action: DocumentAction, transition: DocumentTransition)
   if (action.type !== "EVICT_CHUNKS" || loss === null) return null;
   return (
     `[Reed] evicting chunks to stay within ${action.maxLoaded} loaded chunks ` +
+    (action.maxLoadedBytes === undefined ? "" : `and ${action.maxLoadedBytes} loaded bytes `) +
     `discarded ${loss.undo} undo and ${loss.redo} redo entries that pointed into them, ` +
     `under the "${transition.state.history.evictionPolicy}" history eviction policy. ` +
-    `Raise the chunk limit (ChunkManager's maxLoadedChunks), or use "pin" to keep history at the cost of memory.`
+    `Raise the ${action.maxLoadedBytes === undefined ? "chunk limit (ChunkManager's maxLoadedChunks)" : "limits (ChunkManager's maxLoadedChunks and maxLoadedBytes)"}, ` +
+    `or use "pin" to keep history at the cost of memory.`
   );
 }
 
@@ -408,18 +424,20 @@ function createStoreOverState(
    * the action notifies can dispatch again, so `state` can already be later.
    */
   function commit(action: DocumentAction): DocumentTransition {
-    if (disposed) return { state, historyDropped: null, loadRejected: null };
+    if (disposed) return { state, historyDropped: null, chunkRejected: null };
     const from = state.pieceTable;
     const transition = reduceDocument(state, action);
     const changed = transition.state !== state;
     if (changed) setState(transition.state);
     // A refused load changes nothing a rollback could undo, so warn at once
     // even inside a transaction.
-    if (transition.loadRejected !== null) {
+    if (transition.chunkRejected !== null) {
       warnSafely(
         logger,
-        `[Reed] ${action.type} was rejected and loaded nothing: ${transition.loadRejected}.`,
-        "The logger threw after a chunk load was rejected",
+        `[Reed] ${action.type} was rejected and ` +
+          `${action.type === "DECLARE_CHUNK_METADATA" ? "declared" : "loaded"} nothing: ` +
+          `${transition.chunkRejected}.`,
+        "The logger threw after a chunk action was rejected",
       );
     }
     // Warn before listeners hear of the change, so warnings follow the order
@@ -766,7 +784,7 @@ function createStoreOverState(
 export function createDocumentStoreWithEvents(
   config: DocumentStoreConfig = {},
 ): DocumentStoreWithEvents {
-  const { store, commit } = createStoreOverState(createInitialState(config), config);
+  const { store, commit } = createStoreFromConfig(config);
   return withEvents(store, commit, config.logger);
 }
 
@@ -778,6 +796,7 @@ export function createDocumentStoreWithEvents(
 const STATE_BEARING_CONFIG_KEYS = [
   "content",
   "historyLimit",
+  "chunked",
   "chunkSize",
   "encoding",
   "lineEnding",

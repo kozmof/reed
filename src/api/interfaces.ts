@@ -53,6 +53,9 @@ import type {
   ScrollPosition,
   LineHeightConfig,
 } from "../store/features/rendering.js";
+import type { FileLineRange, ResidentLine } from "../store/core/file-lines.js";
+
+export type { FileLineRange, ResidentLine };
 
 // =============================================================================
 // Query namespace interfaces
@@ -124,6 +127,8 @@ export interface QueryApi {
   getResidentLineCount(state: DocumentState): number;
   getLineCountInfo(state: DocumentState): LineCountInfo;
   getLineCount(state: DocumentState): number;
+  toFileLine(state: DocumentState, residentLine: number): FileLineRange | null;
+  toResidentLine(state: DocumentState, fileLine: number): ResidentLine | null;
   getCharStartOffset(state: DocumentState, lineNumber: number): CharOffset;
   findLineAtCharPosition(
     state: DocumentState,

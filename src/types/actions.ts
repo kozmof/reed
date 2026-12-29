@@ -256,9 +256,11 @@ export interface EvictChunkAction {
 }
 
 /**
- * Evict chunks until at most `maxLoaded` stay loaded, choosing among
+ * Evict chunks until at most `maxLoaded` stay loaded, and at most
+ * `maxLoadedBytes` of them when that is given, choosing among
  * `chunkIndices` in one reducer transition. ChunkManager sends this to stay
- * within `maxLoadedChunks`, with its unpinned chunks least recently used first.
+ * within `maxLoadedChunks` and `maxLoadedBytes`, with its unpinned chunks least
+ * recently used first.
  *
  * Each eviction follows the EVICT_CHUNK contract (see {@link EvictChunkAction}).
  * Candidates that edits or attention keep are skipped. Among the rest, every
@@ -267,7 +269,7 @@ export interface EvictChunkAction {
  * (see `HistoryEvictionPolicy`): `"pin"` evicts no more, `"drop"` evicts in
  * the order given, and `"pin-bounded"` evicts the candidate that discards the
  * fewest history entries each time, ties going to the earlier candidate.
- * Eviction stops as soon as the limit is met, so it may leave candidates
+ * Eviction stops as soon as every limit is met, so it may leave candidates
  * loaded.
  */
 export interface EvictChunksAction {
@@ -276,12 +278,25 @@ export interface EvictChunksAction {
   readonly chunkIndices: readonly number[];
   /** Most chunks to leave loaded */
   readonly maxLoaded: number;
+  /**
+   * Most bytes of loaded chunks to leave. Counts each chunk at the length it was
+   * loaded with, and not text typed or pasted since, which eviction cannot free.
+   * Omit it to limit only the number of chunks.
+   */
+  readonly maxLoadedBytes?: number;
 }
 
 /**
  * Pre-declare metadata for one or more chunks before their content is loaded.
  * This lets the line index answer line-count queries for unloaded ranges.
  * Leaves `state.revision` unchanged and emits no content-change event.
+ *
+ * Declare every chunk from 0 in one action before the first load, with lengths
+ * that add up to `totalFileSize`, to set a declared layout. Chunk lengths can
+ * then vary. Otherwise each length must be the one `chunkSize` gives.
+ *
+ * A declaration that does not fit leaves the state unchanged, and the store warns
+ * through its `logger`.
  */
 export interface DeclareChunkMetadataAction {
   readonly type: "DECLARE_CHUNK_METADATA";
@@ -700,6 +715,12 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
       }
       if (!isNonNegativeInteger(evictAction.maxLoaded)) {
         errors.push('EVICT_CHUNKS action requires a non-negative integer "maxLoaded" property');
+      }
+      if (
+        evictAction.maxLoadedBytes !== undefined &&
+        !isNonNegativeInteger(evictAction.maxLoadedBytes)
+      ) {
+        errors.push('EVICT_CHUNKS "maxLoadedBytes" must be a non-negative integer when present');
       }
       break;
     }

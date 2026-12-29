@@ -40,6 +40,7 @@ import { collectPieces, compactAddBuffer, getBytes } from "../core/piece-table.j
 import { collectLines } from "../core/line-index.js";
 import { resolveAllAttentions } from "../core/attention.js";
 import { encodeBase64 } from "../core/base64.js";
+import { awaitsChunkLayout } from "../core/chunk-layout.js";
 import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { scanPieceLines } from "../core/decoded-metrics.js";
 
@@ -236,7 +237,7 @@ function captureAttention(attention: AttentionLayerState): CheckpointAttentionLa
  * plus the final checkpoint payload.
  */
 function captureNormalizedCheckpoint(state: DocumentState<"eager">): DocumentCheckpoint {
-  if (state.pieceTable.chunkSize > 0) {
+  if (state.pieceTable.chunked) {
     fail(
       "CHUNKED_NORMALIZE",
       "normalized capture is not available for chunked documents: flattening a partially-loaded file to text would drop its unloaded ranges",
@@ -305,7 +306,8 @@ function captureNormalizedCheckpoint(state: DocumentState<"eager">): DocumentChe
  * @param state - Fully reconciled state to capture
  * @param options - Capture fidelity and add-buffer compaction
  * @throws CheckpointError with code `CHUNKED_NORMALIZE` for a normalized capture
- *         of a chunked document
+ *         of a chunked document, or `LAYOUT_UNDECLARED` for a chunked document that
+ *         has neither a `chunkSize` nor a declared layout
  */
 export function createCheckpoint(
   state: DocumentState<"eager">,
@@ -316,6 +318,14 @@ export function createCheckpoint(
 
   if (mode === "normalized") {
     return captureNormalizedCheckpoint(state);
+  }
+  // The format has no field for chunked mode. Restore recognizes it by chunkSize
+  // or a declared layout, and would take this state for a document without chunks.
+  if (awaitsChunkLayout(state.pieceTable)) {
+    fail(
+      "LAYOUT_UNDECLARED",
+      "a chunked document without chunkSize has no checkpoint until its layout is declared: dispatch DECLARE_CHUNK_METADATA for every chunk first",
+    );
   }
 
   let source = state;

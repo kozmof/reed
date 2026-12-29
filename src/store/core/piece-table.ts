@@ -80,23 +80,30 @@ export type { DocumentChunk, StreamOptions } from "./piece-table-stream.js";
  * Returns true when the length is acceptable, including when the relevant
  * geometry is unknown (no declared metadata, `totalFileSize === 0`).
  *
+ * With a declared layout, only the declared length is accepted, and only for a
+ * chunk in the layout. The rest applies without one.
+ *
  * Chunk `i` is taken to start at byte `i * chunkSize` of the file, so with a
  * known `totalFileSize` it must end at or before that size. Chunks of varying
  * length packed one after another therefore fail near the end of the file.
  *
  * This check does not require every chunk but the last to be full. A shorter
- * chunk with no declared metadata passes. When `totalFileSize` is known,
- * DECLARE_CHUNK_METADATA and checkpoint restore are stricter and require the
- * exact length, `min(chunkSize, totalFileSize - i * chunkSize)`, so a
- * checkpoint holding such a short chunk does not restore.
+ * chunk with no declared metadata passes, and checkpoint restore accepts it by
+ * this same check. DECLARE_CHUNK_METADATA is stricter when `totalFileSize` is
+ * known, and requires the exact length,
+ * `min(chunkSize, totalFileSize - i * chunkSize)`.
  */
 export function isChunkByteLengthValid(
-  pieceTable: PieceTableState,
+  pieceTable: Pick<
+    PieceTableState,
+    "chunkSize" | "chunkOffsets" | "totalFileSize" | "chunkMetadata"
+  >,
   chunkIndex: number,
   byteLength: number,
 ): boolean {
-  const { chunkSize, totalFileSize, chunkMetadata } = pieceTable;
+  const { chunkSize, chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
   const declared = chunkMetadata.get(chunkIndex);
+  if (chunkOffsets !== null) return declared !== undefined && byteLength === declared.byteLength;
   if (declared !== undefined && byteLength !== declared.byteLength) return false;
   if (chunkSize > 0 && byteLength > chunkSize) return false;
   if (totalFileSize > 0 && chunkIndex * chunkSize + byteLength > totalFileSize) return false;
@@ -104,11 +111,16 @@ export function isChunkByteLengthValid(
 }
 
 /** The declared geometry `isChunkByteLengthValid` checks a chunk against, for messages. */
-export function describeChunkGeometry(pieceTable: PieceTableState, chunkIndex: number): string {
-  const { chunkSize, totalFileSize, chunkMetadata } = pieceTable;
+export function describeChunkGeometry(
+  pieceTable: Parameters<typeof isChunkByteLengthValid>[0],
+  chunkIndex: number,
+): string {
+  const { chunkSize, chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
   const declared = chunkMetadata.get(chunkIndex);
   return (
-    `chunkSize=${chunkSize}` +
+    (chunkOffsets === null
+      ? `chunkSize=${chunkSize}`
+      : `declared chunks=${chunkOffsets.length - 1}`) +
     (declared !== undefined ? `, declared byteLength=${declared.byteLength}` : "") +
     (totalFileSize > 0 ? `, totalFileSize=${totalFileSize}` : "")
   );

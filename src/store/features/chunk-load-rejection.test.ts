@@ -7,6 +7,8 @@ import { describe, it, expect, vi } from "vitest";
 import { createDocumentStore, createDocumentStoreWithEvents, withTransaction } from "./store.js";
 import { DocumentActions } from "./actions.js";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint.js";
+import { getValue } from "../core/piece-table.js";
+import { ignoreChunkSizeNotice } from "../../../test-utils/logger.js";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 
@@ -16,7 +18,7 @@ function chunkedStore(create: typeof createDocumentStore = createDocumentStore) 
     chunkSize: 8,
     totalFileSize: 20,
     reconcileMode: "none",
-    logger: { warn },
+    logger: { warn: ignoreChunkSizeNotice(warn) },
   });
   return { store, warn };
 }
@@ -111,14 +113,31 @@ describe("rejected chunk loads", () => {
 });
 
 describe("short chunks without declared metadata", () => {
-  // Documents a known gap between loading and checkpoint restore.
-  it("load, but the checkpoint holding them does not restore", () => {
+  it("load, and the checkpoint holding them restores", () => {
     const { store, warn } = chunkedStore();
     store.dispatch(DocumentActions.loadChunk(0, encode("abc")));
     expect(warn).not.toHaveBeenCalled();
-    expect(store.getSnapshot().pieceTable.chunkMap.has(0)).toBe(true);
     const checkpoint = createCheckpoint(store.getEagerSnapshot());
-    expect(() => restoreCheckpoint(checkpoint)).toThrow(
+    const restored = restoreCheckpoint(checkpoint);
+    expect(getValue(restored.pieceTable)).toBe("abc");
+  });
+
+  it.each([
+    ["longer than chunkSize", 0, "123456789"],
+    ["past the end of the file", 2, "12345"],
+  ])("are refused by loading and by restore alike when %s", (_, chunkIndex, text) => {
+    const { store, warn } = chunkedStore();
+    store.dispatch(DocumentActions.loadChunk(chunkIndex, encode(text)));
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    const { store: source } = chunkedStore();
+    source.dispatch(DocumentActions.loadChunk(chunkIndex, encode("abc")));
+    const saved = createCheckpoint(source.getEagerSnapshot());
+    const altered = {
+      ...saved,
+      pieceTable: { ...saved.pieceTable, chunks: [[chunkIndex, btoa(text)]] },
+    };
+    expect(() => restoreCheckpoint(altered)).toThrow(
       "incompatible with the declared file geometry",
     );
   });

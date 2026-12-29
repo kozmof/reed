@@ -228,7 +228,8 @@ export function placementKey(
 
 /**
  * Persistent AVL tree of the loaded chunks, keyed by chunk index, with the
- * total length of each subtree. A load or eviction copies one search
+ * total length of each subtree. `file-lines.ts` keeps the line counts of the
+ * unloaded chunks in the same kind of tree. A load or eviction copies one search
  * path, so streaming a file costs O(log L) per chunk instead of rebuilding a
  * table over every loaded chunk. Live documents keep one per chunk map, and
  * the v1 checkpoint migration builds one from wire data.
@@ -263,11 +264,11 @@ function loadedNode(
   };
 }
 
-function putLoaded(node: LoadedNode | null, index: number, length: number): LoadedNode {
+export function putLoaded(node: LoadedNode | null, index: number, length: number): LoadedNode {
   return avlPut<number, number, LoadedNode>(loadedNode, node, index, length);
 }
 
-function removeLoaded(node: LoadedNode | null, index: number): LoadedNode | null {
+export function removeLoaded(node: LoadedNode | null, index: number): LoadedNode | null {
   return avlRemove<number, number, LoadedNode>(loadedNode, node, index);
 }
 
@@ -287,7 +288,11 @@ export function buildLoadedChunks(
  * Total of `field` over the loaded chunks with index <= key: their length for
  * `"sum"`, how many there are for `"count"`. O(log L).
  */
-function totalAtOrBelow(root: LoadedNode | null, key: number, field: "sum" | "count"): number {
+export function totalAtOrBelow(
+  root: LoadedNode | null,
+  key: number,
+  field: "sum" | "count",
+): number {
   let total = 0;
   let node = root;
   while (node !== null) {
@@ -344,6 +349,11 @@ export function deriveLoadedChunks(
 export function loadedLengthAtOrBelow(pieceTable: PieceTableState, key: number): number {
   if (key < 0 || pieceTable.chunkMap.size === 0) return 0;
   return loadedSumAtOrBelow(loadedTree(pieceTable.chunkMap), key);
+}
+
+/** Number of loaded chunks with index <= key. O(log L). */
+export function loadedCountAtOrBelow(pieceTable: PieceTableState, key: number): number {
+  return totalAtOrBelow(loadedChunkLengths(pieceTable), key, "count");
 }
 
 /**

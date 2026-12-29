@@ -7,7 +7,7 @@
  * the chunk lifecycle a focused test boundary.
  */
 
-import type { DocumentState, LineIndexState, PieceNode } from "../../types/state.js";
+import type { ChunkMetadata, DocumentState, LineIndexState, PieceNode } from "../../types/state.js";
 import { pstackSize } from "../../types/state.js";
 import type {
   DeclareChunkMetadataAction,
@@ -27,7 +27,9 @@ import {
   pieceTableDelete,
 } from "../core/piece-table.js";
 import { hasAttentionForPiece } from "../core/attention.js";
-import { deriveLoadedChunks, keySpan } from "../core/chunk-anchor.js";
+import { deriveLoadedChunks, keySpan, loadedChunkLengths } from "../core/chunk-anchor.js";
+import { awaitsChunkLayout, declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
+import { deriveUnloadedLineCounts } from "../core/file-lines.js";
 import {
   carrySelectionAcrossChunks,
   rangeEndsBefore,
@@ -148,75 +150,122 @@ export function hasAttentionAnchoredToChunk(state: DocumentState, chunkIndex: nu
   );
 }
 
+type MetadataByChunk = ReadonlyMap<number, ChunkMetadata>;
+
+/**
+ * Check the chunk lengths in `entries` against the file geometry. Returns the
+ * layout the document has once they are declared, or null while it has none, or
+ * `problem` when the lengths do not fit.
+ *
+ * `entries` sets the layout when it covers every chunk, adds up to
+ * `totalFileSize`, and no chunk has loaded yet.
+ */
+export function checkDeclaredGeometry(
+  pieceTable: DocumentState["pieceTable"],
+  entries: MetadataByChunk,
+): { readonly chunkOffsets: readonly number[] | null } | { readonly problem: string } {
+  const { chunkSize, totalFileSize, chunkOffsets } = pieceTable;
+  if (chunkOffsets === null && pieceTable.loadedChunks.size === 0) {
+    const declared = declaredChunkOffsets(entries, totalFileSize);
+    if (declared !== null) return { chunkOffsets: declared };
+  }
+  if (awaitsChunkLayout(pieceTable)) {
+    return {
+      problem:
+        "a store without chunkSize needs one declaration that covers every chunk from 0 " +
+        `and adds up to totalFileSize=${totalFileSize}`,
+    };
+  }
+
+  const chunkCount = knownChunkCount(pieceTable);
+  for (const { chunkIndex, byteLength } of entries.values()) {
+    if (byteLength === 0) return { problem: `chunk ${chunkIndex} declares 0 bytes` };
+    if (chunkCount === undefined) {
+      if (byteLength <= chunkSize) continue;
+      return {
+        problem: `chunk ${chunkIndex} declares ${byteLength} bytes, above chunkSize=${chunkSize}`,
+      };
+    }
+    if (chunkIndex >= chunkCount) {
+      return { problem: `chunk ${chunkIndex} is out of range for ${chunkCount} chunks` };
+    }
+    const expected =
+      chunkOffsets === null
+        ? Math.min(chunkSize, totalFileSize - chunkIndex * chunkSize)
+        : chunkOffsets[chunkIndex + 1]! - chunkOffsets[chunkIndex]!;
+    if (byteLength !== expected) {
+      return { problem: `chunk ${chunkIndex} declares ${byteLength} bytes; expected ${expected}` };
+    }
+  }
+  return { chunkOffsets };
+}
+
+/** What a DECLARE_CHUNK_METADATA asks for, or why it is refused. */
+function planDeclaration(
+  pieceTable: DocumentState["pieceTable"],
+  metadata: readonly ChunkMetadata[],
+):
+  | { readonly entries: MetadataByChunk; readonly chunkOffsets: readonly number[] | null }
+  | { readonly problem: string } {
+  if (!pieceTable.chunked) return { problem: "the store is not in chunked mode" };
+  const entries = new Map<number, ChunkMetadata>();
+  if (metadata.length === 0) return { entries, chunkOffsets: pieceTable.chunkOffsets };
+  for (const entry of metadata) {
+    if (!isValidChunkMetadata(entry)) {
+      return { problem: "every entry needs a non-negative integer index, length and line count" };
+    }
+    const { chunkIndex } = entry;
+    for (const prior of [entries.get(chunkIndex), pieceTable.chunkMetadata.get(chunkIndex)]) {
+      if (
+        prior !== undefined &&
+        (prior.byteLength !== entry.byteLength || prior.lineCount !== entry.lineCount)
+      ) {
+        return { problem: `chunk ${chunkIndex} is already declared with other values` };
+      }
+    }
+    entries.set(chunkIndex, entry);
+  }
+  const geometry = checkDeclaredGeometry(pieceTable, entries);
+  return "problem" in geometry ? geometry : { entries, chunkOffsets: geometry.chunkOffsets };
+}
+
+/** Why a DECLARE_CHUNK_METADATA is refused, or null when it is accepted. */
+export function chunkDeclarationRejection(
+  state: DocumentState,
+  action: DeclareChunkMetadataAction,
+): string | null {
+  const plan = planDeclaration(state.pieceTable, action.metadata);
+  return "problem" in plan ? plan.problem : null;
+}
+
 export function declareChunkMetadata(
   state: DocumentState,
   action: DeclareChunkMetadataAction,
 ): DocumentState {
-  if (state.pieceTable.chunkSize === 0 || !action.metadata.every(isValidChunkMetadata)) {
-    return state;
-  }
-
-  const { chunkSize, totalFileSize } = state.pieceTable;
-  const expectedChunkCount = totalFileSize > 0 ? Math.ceil(totalFileSize / chunkSize) : undefined;
-  const entriesByIndex = new Map<number, (typeof action.metadata)[number]>();
-
   // Validate the complete declaration before changing either side-cache. The
   // reducer is the final invariant boundary because callers may dispatch the
   // public action directly instead of going through StreamingDocumentLoader.
-  for (const entry of action.metadata) {
-    if (entry.byteLength === 0 || entry.byteLength > chunkSize) return state;
-    if (expectedChunkCount !== undefined) {
-      if (entry.chunkIndex >= expectedChunkCount) return state;
-      const expectedByteLength = Math.min(chunkSize, totalFileSize - entry.chunkIndex * chunkSize);
-      if (entry.byteLength !== expectedByteLength) return state;
-    }
-
-    const priorInAction = entriesByIndex.get(entry.chunkIndex);
-    if (
-      priorInAction !== undefined &&
-      (priorInAction.byteLength !== entry.byteLength || priorInAction.lineCount !== entry.lineCount)
-    ) {
-      return state;
-    }
-    entriesByIndex.set(entry.chunkIndex, entry);
-
-    const prior = state.pieceTable.chunkMetadata.get(entry.chunkIndex);
-    if (
-      prior !== undefined &&
-      (prior.byteLength !== entry.byteLength || prior.lineCount !== entry.lineCount)
-    ) {
-      return state;
-    }
-  }
+  const plan = planDeclaration(state.pieceTable, action.metadata);
+  if ("problem" in plan) return state;
+  const { entries, chunkOffsets } = plan;
 
   const metadata = new Map(state.pieceTable.chunkMetadata);
   const unloadedCounts = new Map(state.lineIndex.unloadedLineCountsByChunk);
-  let changed = false;
-  for (const entry of entriesByIndex.values()) {
+  let unloadedLineCount = state.lineIndex.unloadedLineCount;
+  let changed = chunkOffsets !== state.pieceTable.chunkOffsets;
+  for (const entry of entries.values()) {
     if (state.pieceTable.loadedChunks.has(entry.chunkIndex)) continue;
     if (metadata.has(entry.chunkIndex)) continue;
     metadata.set(entry.chunkIndex, entry);
     unloadedCounts.set(entry.chunkIndex, entry.lineCount);
+    unloadedLineCount += entry.lineCount;
     changed = true;
   }
   if (!changed) return state;
 
   return withState(state, {
-    pieceTable: Object.freeze({ ...state.pieceTable, chunkMetadata: metadata }),
-    lineIndex: withUnloadedLineCounts(
-      state.lineIndex,
-      unloadedCounts,
-      state.lineIndex.unloadedLineCount +
-        [...entriesByIndex.values()].reduce(
-          (sum, entry) =>
-            sum +
-            (!state.pieceTable.loadedChunks.has(entry.chunkIndex) &&
-            !state.pieceTable.chunkMetadata.has(entry.chunkIndex)
-              ? entry.lineCount
-              : 0),
-          0,
-        ),
-    ),
+    pieceTable: Object.freeze({ ...state.pieceTable, chunkMetadata: metadata, chunkOffsets }),
+    lineIndex: withUnloadedLineCounts(state.lineIndex, unloadedCounts, unloadedLineCount),
   });
 }
 
@@ -250,7 +299,10 @@ export function chunkLoadRejection(
   const { pieceTable } = state;
   const chunks = action.type === "LOAD_CHUNK" ? [action] : action.chunks;
   if (chunks.length === 0) return null;
-  if (pieceTable.chunkSize === 0) return "the store is not in chunked mode";
+  if (!pieceTable.chunked) return "the store is not in chunked mode";
+  if (awaitsChunkLayout(pieceTable)) {
+    return "the store has no chunkSize, so declare every chunk with DECLARE_CHUNK_METADATA first";
+  }
   const seen = new Set<number>();
   for (const { chunkIndex, data } of chunks) {
     if (seen.has(chunkIndex) || pieceTable.chunkMap.has(chunkIndex)) continue;
@@ -269,7 +321,8 @@ export function loadChunk(state: DocumentState, action: LoadChunkAction): Docume
 }
 
 export function loadChunks(state: DocumentState, action: LoadChunksAction): DocumentState {
-  if (state.pieceTable.chunkSize === 0 || action.chunks.length === 0) return state;
+  if (!state.pieceTable.chunked || awaitsChunkLayout(state.pieceTable)) return state;
+  if (action.chunks.length === 0) return state;
 
   const prepared: Array<{ chunkIndex: number; data: Uint8Array }> = [];
   const seen = new Set<number>();
@@ -337,6 +390,12 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
     pieceTable = next;
   }
   lineIndex = withUnloadedLineCounts(lineIndex, asReadonlyMap(unloadedCounts), unloadedLineCount);
+  deriveUnloadedLineCounts(
+    state.lineIndex.unloadedLineCountsByChunk,
+    lineIndex.unloadedLineCountsByChunk,
+    [],
+    prepared.map((chunk) => chunk.chunkIndex),
+  );
   // Extend the loaded-chunk lengths instead of rebuilding them for the new map.
   deriveLoadedChunks(
     state.pieceTable.chunkMap,
@@ -500,6 +559,12 @@ function evictRange(
       asReadonlyMap(counts),
       lineIndex.unloadedLineCount + metadata.lineCount,
     );
+    deriveUnloadedLineCounts(
+      state.lineIndex.unloadedLineCountsByChunk,
+      lineIndex.unloadedLineCountsByChunk,
+      [[chunkIndex, metadata.lineCount]],
+      [],
+    );
   }
 
   return withState(state, {
@@ -510,9 +575,30 @@ function evictRange(
   });
 }
 
+/** Total length of the loaded chunks, as they were loaded. O(1). */
+export function loadedChunkBytes(pieceTable: DocumentState["pieceTable"]): number {
+  return loadedChunkLengths(pieceTable)?.sum ?? 0;
+}
+
+/**
+ * Whether more than `maxChunks` chunks, or more than `maxBytes` bytes of them,
+ * are loaded. Text typed or pasted does not count, since eviction cannot free
+ * it. O(1).
+ */
+export function exceedsChunkLimits(
+  pieceTable: DocumentState["pieceTable"],
+  maxChunks: number,
+  maxBytes: number | undefined,
+): boolean {
+  return (
+    pieceTable.chunkMap.size > maxChunks ||
+    (maxBytes !== undefined && loadedChunkBytes(pieceTable) > maxBytes)
+  );
+}
+
 /**
  * Evict chunks from `chunkIndices` until at most `maxLoaded` chunks stay
- * loaded (see `EvictChunksAction`).
+ * loaded, holding at most `maxLoadedBytes` when given (see `EvictChunksAction`).
  *
  * First every candidate whose eviction discards no history, in the order
  * given, whatever the policy. A candidate that edits or an attention keep is
@@ -527,9 +613,9 @@ function evictRange(
  * discarded (see `DocumentTransition`), and the store that commits it warns.
  */
 export function evictChunks(state: DocumentState, action: EvictChunksAction): DocumentState {
-  const { maxLoaded } = action;
+  const { maxLoaded, maxLoadedBytes } = action;
   let next = state;
-  const overLimit = () => next.pieceTable.chunkMap.size > maxLoaded;
+  const overLimit = () => exceedsChunkLimits(next.pieceTable, maxLoaded, maxLoadedBytes);
   // History never decides under "pin", so only the other policies collect
   // the candidates whose eviction discards some. A chunk listed twice is
   // collected once. Remove each chunk from consideration after eviction.

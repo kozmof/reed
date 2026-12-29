@@ -26,6 +26,7 @@ import {
 } from "./history-anchor.js";
 import { createPoint, createAttention, deleteAttention } from "../core/attention.js";
 import {
+  chunkDeclarationRejection,
   chunkLoadRejection,
   declareChunkMetadata,
   evictChunk,
@@ -106,14 +107,15 @@ function setSelection(state: DocumentState, ranges: readonly SelectionRange[]): 
  * document as a drop does, so the outcome comes from the step rather than from
  * the states.
  *
- * `loadRejected` says why a LOAD_CHUNK or LOAD_CHUNKS was refused, or is null.
- * A refused load and a load of chunks already in memory both leave the state
- * unchanged, so the states cannot tell them apart. The store warns of it.
+ * `chunkRejected` says why a LOAD_CHUNK, LOAD_CHUNKS or DECLARE_CHUNK_METADATA
+ * was refused, or is null. A refused action and one with nothing left to do both
+ * leave the state unchanged, so the states cannot tell them apart. The store
+ * warns of it.
  */
 export interface DocumentTransition {
   readonly state: DocumentState;
   readonly historyDropped: HistoryLoss | null;
-  readonly loadRejected: string | null;
+  readonly chunkRejected: string | null;
 }
 
 /** The entries `to` lacks that `from` had, or null when it lacks none. */
@@ -150,12 +152,12 @@ function stepHistory(state: DocumentState, type: "UNDO" | "REDO"): DocumentTrans
       ? state
       : withState(state, { history: endGroupEntry(state.history) });
   const step = type === "UNDO" ? historyUndo(from, nextRevision) : historyRedo(from, nextRevision);
-  if (step.outcome === "empty") return { state, historyDropped: null, loadRejected: null };
+  if (step.outcome === "empty") return { state, historyDropped: null, chunkRejected: null };
   return {
     state: withState(step.state, { revision: nextRevision }),
     historyDropped:
       step.outcome === "dropped" ? historyLoss(from.history, step.state.history, "stale") : null,
-    loadRejected: null,
+    chunkRejected: null,
   };
 }
 
@@ -176,7 +178,7 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
       return {
         state: next,
         historyDropped: historyLoss(state.history, next.history, DROP_REASONS[action.type]),
-        loadRejected: null,
+        chunkRejected: null,
       };
     }
     case "LOAD_CHUNK":
@@ -187,7 +189,15 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
         historyDropped: null,
         // A load that did something was not refused, so only the rare load
         // that changed nothing is checked again.
-        loadRejected: next === state ? chunkLoadRejection(state, action) : null,
+        chunkRejected: next === state ? chunkLoadRejection(state, action) : null,
+      };
+    }
+    case "DECLARE_CHUNK_METADATA": {
+      const next = documentReducer(state, action);
+      return {
+        state: next,
+        historyDropped: null,
+        chunkRejected: next === state ? chunkDeclarationRejection(state, action) : null,
       };
     }
     default: {
@@ -198,7 +208,7 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
       return {
         state: next,
         historyDropped: next.history === state.history ? null : limitLossOf(next.history),
-        loadRejected: null,
+        chunkRejected: null,
       };
     }
   }

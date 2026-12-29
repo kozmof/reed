@@ -67,8 +67,13 @@ function getPieceBufferRaw(
  */
 export interface StreamOptions {
   /**
-   * Positive integer chunk size in bytes (default: 64KB).
+   * Size in bytes of each piece of output, a positive integer (default: 64KB).
    * @throws RangeError when the value is non-positive or non-integral.
+   */
+  bufferSize?: number;
+  /**
+   * Earlier name of `bufferSize`, ignored when `bufferSize` is given.
+   * @deprecated Reed 7.0.0 removes it. Use `bufferSize`.
    */
   chunkSize?: number;
   /** Start offset in document (default: 0) */
@@ -112,7 +117,7 @@ export interface DocumentChunk {
  *
  * @example
  * ```typescript
- * for (const chunk of getValueStream(state, { chunkSize: 1024 })) {
+ * for (const chunk of getValueStream(state, { bufferSize: 1024 })) {
  *   process(chunk.content);
  *   console.log(`Processed ${chunk.byteOffset + chunk.byteLength} bytes`);
  * }
@@ -122,21 +127,19 @@ export function getValueStream(
   state: PieceTableState,
   options: StreamOptions = {},
 ): Generator<DocumentChunk, void, undefined> {
-  const {
-    chunkSize = 64 * 1024, // 64KB default
-    start = 0,
-    end = state.totalLength,
-  } = options;
+  const { start = 0, end = state.totalLength } = options;
+  const name = options.bufferSize === undefined ? "chunkSize" : "bufferSize";
+  const bufferSize = options[name] ?? 64 * 1024; // 64KB default
 
-  if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
-    throw new RangeError("getValueStream: chunkSize must be a positive integer");
+  if (!Number.isInteger(bufferSize) || bufferSize <= 0) {
+    throw new RangeError(`getValueStream: ${name} must be a positive integer`);
   }
 
   if (state.root === null || start >= end || start < 0) {
     return (function* () {})();
   }
 
-  return streamChunks(state, inOrderPieces(state.root), chunkSize, start, end);
+  return streamChunks(state, inOrderPieces(state.root), bufferSize, start, end);
 }
 
 function* streamChunks(

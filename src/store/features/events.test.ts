@@ -1245,7 +1245,7 @@ describe("Event delivery limits and failed transaction calls", () => {
       (action: DocumentAction) => ({
         state: base.dispatch(action),
         historyDropped: null,
-        loadRejected: null,
+        chunkRejected: null,
       }),
       undefined,
     );
@@ -1326,7 +1326,7 @@ describe("Event delivery limits and failed transaction calls", () => {
       (action: DocumentAction) => ({
         state: base.dispatch(action),
         historyDropped: null,
-        loadRejected: null,
+        chunkRejected: null,
       }),
       undefined,
     );
@@ -1357,7 +1357,7 @@ describe("Event delivery limits and failed transaction calls", () => {
       (action: DocumentAction) => ({
         state: base.dispatch(action),
         historyDropped: null,
-        loadRejected: null,
+        chunkRejected: null,
       }),
       undefined,
     );

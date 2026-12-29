@@ -57,16 +57,17 @@ Returns `ReconcilableDocumentStore` with:
 Supported config fields (`DocumentStoreConfig`):
 
 - `content`
-- `logger` — optional diagnostics sink. Without a store logger, callback failures are reported through `console.error`. The store warns through it when `EVICT_CHUNKS`, which ChunkManager sends, discards undo or redo history, after the eviction commits. Outside a transaction it warns immediately. Inside a transaction it waits for the outermost commit. Rollback discards the warning. It also warns when it refuses a `LOAD_CHUNK` or `LOAD_CHUNKS`, at once even inside a transaction. Without it, a refused load gives no warning, and the store gives the warning for an eviction a ChunkManager dispatched to that manager's `logger`, if it has one
+- `logger` — optional diagnostics sink. Without a store logger, callback failures are reported through `console.error`. The store warns through it when `EVICT_CHUNKS`, which ChunkManager sends, discards undo or redo history, after the eviction commits. Outside a transaction it warns immediately. Inside a transaction it waits for the outermost commit. Rollback discards the warning. It also warns when it refuses a `LOAD_CHUNK`, `LOAD_CHUNKS` or `DECLARE_CHUNK_METADATA`, at once even inside a transaction. Without it, a refused action gives no warning, and the store gives the warning for an eviction a ChunkManager dispatched to that manager's `logger`, if it has one
 - `historyLimit` — maximum undo entries (default 1000). `0` records no history
 - `historyMaxBytes` — maximum estimated size of the undo history in bytes, none by default (see [history limits](03-loading-and-history.md#32-history-limits))
-- `chunkSize`
+- `chunked` — load the content as chunks. Without `chunkSize`, it requires `totalFileSize` and a [declared layout](03-loading-and-history.md#13-chunk-lengths)
+- `chunkSize` — deprecated, and removed in 7.0.0. The store's `logger` receives a warning when it is passed
 - `encoding` — currently only `'utf-8'` is supported
 - `lineEnding`
 - `undoGroupTimeout`
 - `historyEvictionPolicy` — `'pin'` refuses to evict a chunk that history points inside, `'drop'` evicts it and discards those entries, and `'pin-bounded'` (default) refuses unless `EVICT_CHUNK` has `overLimit: true`, or `EVICT_CHUNKS` (which ChunkManager sends) finds nothing else brings it within its limit
 - `normalizeInsertedLineEndings` — coerce line endings on `INSERT`/`REPLACE` to match `lineEnding`
-- `totalFileSize` — pre-declared file size used for chunk sizing, and must be a non-negative safe integer
+- `totalFileSize` — pre-declared file size in bytes, and must be a non-negative safe integer. The lengths of a declared layout must add up to it
 - `maxDirtyRanges` — dirty-range count threshold before a full line-index rebuild is triggered
 - `reconcileMode` — `'idle'` (default, uses `requestIdleCallback`) | `'sync'` (same-tick) | `'none'` (manual)
 - `scheduler` — custom `ReconciliationSchedulerFactory` (preferred) or pre-built
@@ -113,7 +114,7 @@ checkpoint restore, an earlier manager, or the app. If the app dispatches
 `LOAD_CHUNK` after creating the manager, the app retains control of that chunk's
 eviction. Use `setActiveChunks` to keep a chunk loaded during a manager eviction pass.
 
-`ChunkManagerConfig` accepts `maxLoadedChunks`, `fetchStrategy`, and `logger`. The manager’s `logger` warns when the resident chunk count stays above `maxLoadedChunks`. The store reports history discarded by eviction through its `logger` and the `history-drop` event. If the store has no logger, the manager supplies its own for evictions it dispatches, including through wrappers that forward `dispatch` synchronously. If the manager’s `warn` throws, its `error` receives the failure when available.
+`ChunkManagerConfig` accepts `maxLoadedChunks`, `maxLoadedBytes`, `fetchStrategy`, and `logger`. The manager’s `logger` warns when the loaded chunks stay above a limit. The store reports history discarded by eviction through its `logger` and the `history-drop` event. If the store has no logger, the manager supplies its own for evictions it dispatches, including through wrappers that forward `dispatch` synchronously. If the manager’s `warn` throws, its `error` receives the failure when available.
 
 ### 2.5 Flat `createStreamingDocumentLoader(store, loader, metadata, config?)`
 
@@ -325,6 +326,7 @@ Primary selector namespace for O(1)/O(log n)/bounded operations:
   - `getLineRangeChecked` (runtime eager assertion)
   - `getLineRangePrecise` (safe on eager/lazy states)
   - `getResidentLineCount`, `getLineCountInfo`, `getLineCount`, `getCharStartOffset`, `findLineAtCharPosition`
+  - `toFileLine`, `toResidentLine` (see [lines of the whole file](03-loading-and-history.md#14-lines-of-the-whole-file))
 - low-level `query.lineIndex.*` selectors
 
 ### 4.2 Scan namespace (`scan`)
