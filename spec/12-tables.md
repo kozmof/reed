@@ -109,7 +109,7 @@ A checkpoint of a store without `table` opens as a table when its text allows it
 
 - The text as it is becomes the file, so rows and columns are named by their place in it
 - Undo works for text typed inside cells. A change that added or joined rows, or that put text between two chunks, is dropped as stale history
-- With chunks, every chunk has to be declared with its line count, one chunk has to be loaded, and nobody may have edited them
+- With chunks, every chunk has to be declared with its line count, one chunk has to be loaded, and nobody may have edited them. A document that never loaded a chunk can also open before its chunks are declared
 
 ### 5.2 Text edits
 

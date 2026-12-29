@@ -20,6 +20,7 @@ import { describeChunkGeometry, isChunkByteLengthValid } from "../core/piece-tab
 import { DocumentActions } from "./actions.js";
 import {
   chunkHoldReason,
+  chunkIdentity,
   exceedsChunkLimits,
   hasAttentionAnchoredToChunk,
   loadedChunkBytes,
@@ -242,22 +243,33 @@ interface ChunkOwner {
 type RecordedOwner = ChunkOwner | "gone" | undefined;
 
 /**
- * The manager that owns each chunk, keyed by the bytes the store holds for
- * it, across every manager. A manager owns a chunk exactly while it is
- * resident with bytes recorded here for that manager. Keying by bytes, not by
- * store, lets managers on different wrappers of one store see each other's
- * chunks.
+ * The manager that owns each chunk, keyed by the identity of the bytes the
+ * store holds for it (see `chunkIdentity`), across every manager. A manager
+ * owns a chunk exactly while it is resident with bytes recorded here for that
+ * manager. Keying by bytes, not by store, lets managers on different wrappers
+ * of one store see each other's chunks.
  *
  * This relies on the store keeping a resident chunk's bytes object across
  * every transition that leaves the chunk resident, a rollback included, and
  * on every load bringing bytes of its own (`DocumentActions.loadChunk` copies
  * them). chunk-manager.test.ts pins both ("bytes identity of resident chunks").
+ * Only a column operation of a table replaces the bytes of a resident chunk,
+ * and the new ones keep the identity of the old.
  */
-const chunkOwners = new WeakMap<ReadonlyUint8Array, WeakRef<ChunkOwner>>();
+const chunkOwners = new WeakMap<object, WeakRef<ChunkOwner>>();
+
+/** What `chunkOwners` holds for `bytes`. */
+const ownerRefOf = (bytes: ReadonlyUint8Array): WeakRef<ChunkOwner> | undefined =>
+  chunkOwners.get(chunkIdentity(bytes));
+
+/** Record `ref` as the owner of `bytes`. */
+function recordOwner(bytes: ReadonlyUint8Array, ref: WeakRef<ChunkOwner>): void {
+  chunkOwners.set(chunkIdentity(bytes), ref);
+}
 
 /** The manager recorded as owning `bytes` (see `RecordedOwner`). */
 function ownerOf(bytes: ReadonlyUint8Array): RecordedOwner {
-  const ref = chunkOwners.get(bytes);
+  const ref = ownerRefOf(bytes);
   if (ref === undefined) return undefined;
   return ref.deref() ?? "gone";
 }
@@ -338,7 +350,11 @@ function holdsAnyOf(
   orphans: ReadonlyArray<readonly [number, ReadonlyUint8Array]>,
 ): (theirs: ChunkMap) => boolean {
   return (theirs) =>
-    theirs === ours || orphans.some(([chunkIndex, bytes]) => theirs.get(chunkIndex) === bytes);
+    theirs === ours ||
+    orphans.some(([chunkIndex, bytes]) => {
+      const held = theirs.get(chunkIndex);
+      return held !== undefined && chunkIdentity(held) === chunkIdentity(bytes);
+    });
 }
 
 /**
@@ -359,7 +375,7 @@ function forgetOwner(ref: WeakRef<ChunkOwner>): void {
   if (store === undefined) {
     const recordedForRef = (chunkMap: ChunkMap) => {
       for (const bytes of chunkMap.values()) {
-        if (chunkOwners.get(bytes) === ref) return true;
+        if (ownerRefOf(bytes) === ref) return true;
       }
       return false;
     };
@@ -378,7 +394,7 @@ function forgetOwner(ref: WeakRef<ChunkOwner>): void {
   }
   const orphans: Array<readonly [number, ReadonlyUint8Array]> = [];
   for (const [chunkIndex, bytes] of ours) {
-    if (chunkOwners.get(bytes) === ref) orphans.push([chunkIndex, bytes]);
+    if (ownerRefOf(bytes) === ref) orphans.push([chunkIndex, bytes]);
   }
   if (orphans.length === 0) return;
   markOrphanHolders(store, holdsAnyOf(ours, orphans), false);
@@ -663,7 +679,7 @@ export function createChunkManager(
 
   /** Take ownership of `chunkIndex`, resident with `bytes`, as the most recently used. */
   function adopt(chunkIndex: number, bytes: ReadonlyUint8Array): void {
-    chunkOwners.set(bytes, selfRef);
+    recordOwner(bytes, selfRef);
     lru.delete(chunkIndex);
     lru.add(chunkIndex);
   }
@@ -703,7 +719,7 @@ export function createChunkManager(
     const rest = [...lru];
     lru.clear();
     for (const [chunkIndex, bytes] of found) {
-      chunkOwners.set(bytes, selfRef);
+      recordOwner(bytes, selfRef);
       lru.add(chunkIndex);
     }
     for (const chunkIndex of rest) lru.add(chunkIndex);

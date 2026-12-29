@@ -1161,6 +1161,40 @@ describe("attention", () => {
       expect(marked()[0]).toBe("b1");
     }
   });
+
+  it.each([
+    ["first", 0, "d\n"],
+    ["last", 1, "c\n"],
+  ])("ends where its chunk ends when the %s column goes", (_, column, left) => {
+    const chunked = chunkedTable([parse("a|b c|d"), parse("e|f g|h")]);
+    const whole = wholeTable(parse("a|b c|d e|f g|h"));
+    const marked = ({ getSnapshot }: Store) => {
+      const { pieceTable, attention } = getSnapshot();
+      return [...resolveAllAttentions(pieceTable.root, attention).values()].map(
+        ({ startOffset, endOffset }) => show(getText(pieceTable, startOffset, endOffset)),
+      );
+    };
+    // The whole last row of chunk 0, up to where chunk 1 will load.
+    const mark = DocumentActions.createAttention(byteOffset(4), byteOffset(8));
+    chunked.subject.load(0);
+    chunked.store.dispatch(mark);
+    chunked.subject.load(1);
+    whole.store.dispatch(mark);
+    const steps: ((opened: { store: Store }) => void)[] = [
+      ({ store }) => store.table.deleteColumn(column),
+      ({ store }) => void store.dispatch(DocumentActions.undo()),
+      ({ store }) => void store.dispatch(DocumentActions.redo()),
+    ];
+    steps.forEach((step, i) => {
+      step(chunked);
+      step(whole);
+      const expected = marked(whole.store);
+      expect(expected).toHaveLength(1);
+      if (i !== 1) expect(expected).toEqual([left]);
+      expect(marked(chunked.store)).toEqual(expected);
+      expect(marked(reopened(chunked.store))).toEqual(expected);
+    });
+  });
 });
 
 describe("names of rows and columns", () => {

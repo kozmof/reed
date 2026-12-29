@@ -408,6 +408,15 @@ describe("a document that was not a table", () => {
     const loose = createDocumentStore({ ...CONFIG, chunked: true });
     expect(problem(loose)).toContain("requires totalFileSize");
   });
+
+  it("does not open when chunks loaded that were never declared", () => {
+    const store = chunked(false);
+    load(store, 0);
+    expect(problem(store)).toContain("every chunk declared");
+    store.dispatch(DocumentActions.evictChunk(0));
+    expect(store.getSnapshot().pieceTable.chunkMap.size).toBe(0);
+    expect(problem(store)).toContain("every chunk declared");
+  });
 });
 
 /** Random edits that a table does not always allow, on states a store can hold. */

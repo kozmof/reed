@@ -17,7 +17,7 @@ import type {
   LoadChunksAction,
 } from "../../types/actions.js";
 import { isValidChunkMetadata } from "../../types/actions.js";
-import type { ByteOffset } from "../../types/branded.js";
+import type { ByteOffset, PieceID, ReadonlyUint8Array } from "../../types/branded.js";
 import { byteOffset, pieceID } from "../../types/branded.js";
 import { withUnloadedLineCounts, withState } from "../core/state.js";
 import {
@@ -118,21 +118,24 @@ function findPristineChunkRange(
   root: PieceNode | null,
   chunkIndex: number,
   chunkByteLength: number,
-): { start: ByteOffset; end: ByteOffset } | null {
+): { start: ByteOffset; end: ByteOffset; firstPiece: PieceID } | null {
   let start = -1,
     end = -1,
-    expectedChunkOffset = 0;
+    expectedChunkOffset = 0,
+    firstPiece: PieceID | null = null;
   const invalid = visitChunk(root, chunkIndex, (node, offset) => {
-    if (start < 0) start = offset;
-    else if (offset !== end) return true;
+    if (firstPiece === null) {
+      start = offset;
+      firstPiece = node.id;
+    } else if (offset !== end) return true;
     if (node.start !== expectedChunkOffset || expectedChunkOffset + node.length > chunkByteLength)
       return true;
     expectedChunkOffset += node.length;
     end = offset + node.length;
   });
-  return invalid || start < 0 || expectedChunkOffset !== chunkByteLength
+  return invalid || firstPiece === null || expectedChunkOffset !== chunkByteLength
     ? null
-    : { start: byteOffset(start), end: byteOffset(end) };
+    : { start: byteOffset(start), end: byteOffset(end), firstPiece };
 }
 
 function hasAddPieceTouchingRange(
@@ -545,9 +548,29 @@ function uneditedRange(state: DocumentState, chunkIndex: number): EvictableRange
   return hasAddPieceTouchingRange(pieceTable.root, range.start, range.end) ? null : range;
 }
 
+/** What `chunkIdentity` returned for bytes, or gave them in `replaceChunkBytes`. */
+const chunkIdentities = new WeakMap<ReadonlyUint8Array, object>();
+
 /**
- * Give chunk `chunkIndex`, which `evictableRange` accepts, other bytes with as many
+ * A key for one load of a chunk, from the bytes a store holds for it. Bytes that
+ * `replaceChunkBytes` puts in their place have the same key, and every load has its
+ * own. The key does not keep the bytes in memory.
+ */
+export function chunkIdentity(bytes: ReadonlyUint8Array): object {
+  let identity = chunkIdentities.get(bytes);
+  if (identity === undefined) {
+    identity = Object.freeze({});
+    chunkIdentities.set(bytes, identity);
+  }
+  return identity;
+}
+
+/**
+ * Give chunk `chunkIndex`, which no edit split or touched, other bytes with as many
  * lines. The caller corrects the selection, revision, and base lengths.
+ *
+ * An attention can be anchored to the start of the chunk, but not inside it. The new
+ * piece keeps the ID of the first one, so such an attention stays where it is.
  */
 export function replaceChunkBytes(
   state: DocumentState,
@@ -556,22 +579,21 @@ export function replaceChunkBytes(
 ): DocumentState {
   const { pieceTable } = state;
   const { chunkMap } = pieceTable;
-  const { start, end } = findPristineChunkRange(
+  const replaced = chunkMap.get(chunkIndex)!;
+  const { start, end, firstPiece } = findPristineChunkRange(
     pieceTable.root,
     chunkIndex,
-    chunkMap.get(chunkIndex)!.length,
+    replaced.length,
   )!;
   const removed = pieceTableDelete(pieceTable, start, end);
-  const id = pieceID(`p${removed.nextPieceID}`);
+  const stored = asReadonlyUint8Array(bytes);
+  chunkIdentities.set(stored, chunkIdentity(replaced));
   summarizeBytes(bytes);
   const next = Object.freeze({
     ...removed,
-    root: insertChunkPieceAt(removed.root, start, chunkIndex, bytes.length, id),
-    nextPieceID: removed.nextPieceID + 1,
+    root: insertChunkPieceAt(removed.root, start, chunkIndex, bytes.length, firstPiece),
     totalLength: removed.totalLength + bytes.length,
-    chunkMap: asReadonlyMap(
-      PersistentMap.from(chunkMap).with(chunkIndex, asReadonlyUint8Array(bytes)),
-    ),
+    chunkMap: asReadonlyMap(PersistentMap.from(chunkMap).with(chunkIndex, stored)),
   });
   deriveLoadedChunks(chunkMap, next.chunkMap, [[chunkIndex, bytes.length]], [chunkIndex]);
   const lineIndex = repairChunkLines(

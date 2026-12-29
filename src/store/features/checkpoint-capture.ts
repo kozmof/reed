@@ -233,9 +233,19 @@ function captureMetadata(metadata: DocumentMetadata): CheckpointMetadata {
   };
 }
 
-function captureAttention(attention: AttentionLayerState): CheckpointAttentionLayer {
+/**
+ * The attentions that resolve. One is left without a piece when the document becomes
+ * empty, and stays so. Restore rejects such an attention, so it is not captured.
+ */
+function captureAttention(
+  root: PieceNode | null,
+  attention: AttentionLayerState,
+): CheckpointAttentionLayer {
   const attentions: CheckpointAttention[] = [];
+  if (attention.attentions.size === 0) return { nextID: attention.nextID, attentions };
+  const resolved = resolveAllAttentions(root, attention);
   for (const entry of attention.attentions.values()) {
+    if (!resolved.has(entry.id)) continue;
     attentions.push([
       entry.id,
       entry.start.pieceID,
@@ -364,7 +374,7 @@ export function createCheckpoint(
     selection: captureSelection(source.selection),
     history: captureHistory(source.history),
     metadata: captureMetadata(source.metadata),
-    attention: captureAttention(source.attention),
+    attention: captureAttention(source.pieceTable.root, source.attention),
     ...(source.table !== undefined && { table: captureTable(source) }),
   };
 }

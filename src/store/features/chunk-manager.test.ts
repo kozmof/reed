@@ -2971,4 +2971,78 @@ describe("ChunkManager with a table", () => {
       manager.dispose();
     },
   );
+
+  const tableStore = (chunks: number) => {
+    const rows = Array.from({ length: chunks }, (_, i) => `${i}${US}x\n`);
+    const store = createDocumentStore({
+      chunked: true,
+      totalFileSize: 4 * chunks,
+      undoGroupTimeout: 0,
+      table: {},
+    });
+    store.dispatch(
+      DocumentActions.declareChunkMetadata(
+        rows.map((_, chunkIndex) => ({ chunkIndex, byteLength: 4, lineCount: 1 })),
+        2,
+      ),
+    );
+    return { store, loader: makeLoader({ ...rows }) };
+  };
+  const loadedIn = (store: DocumentStore) =>
+    [...store.getSnapshot().pieceTable.chunkMap.keys()].sort((a, b) => a - b);
+
+  it.each([
+    ["insertColumn", 0, 0],
+    ["deleteColumn", 0, 0],
+    ["insertColumn", 1, 0],
+    ["deleteColumn", 1, 0],
+    ["insertColumn", 1, 1],
+    ["deleteColumn", 1, 1],
+  ] as const)(
+    "evicts chunks that %s rewrote, with %i undo and %i redo",
+    async (edit, undo, redo) => {
+      const { store, loader } = tableStore(6);
+      const manager = createChunkManager(store, loader, { maxLoadedChunks: 3 });
+      await manager.ensureLoadedMany([0, 1, 2]);
+      const before = store.getSnapshot().pieceTable.chunkMap.get(0);
+      store.table[edit](1);
+      if (undo) store.dispatch(DocumentActions.undo());
+      if (redo) store.dispatch(DocumentActions.redo());
+      expect(store.getSnapshot().pieceTable.chunkMap.get(0)).not.toBe(before);
+      await manager.ensureLoadedMany([3, 4, 5]);
+      expect(loadedIn(store)).toEqual([3, 4, 5]);
+      manager.dispose();
+    },
+  );
+
+  it("leaves chunks that a column operation rewrote with their owner", async () => {
+    const { store, loader } = tableStore(6);
+    const first = createChunkManager(store, loader, { maxLoadedChunks: 6 });
+    await first.ensureLoadedMany([0, 1]);
+    store.table.insertColumn(0);
+    const second = createChunkManager(store, loader, { maxLoadedChunks: 1 });
+    // No manager evicts a chunk that the app loads itself.
+    store.dispatch(DocumentActions.loadChunk(2, makeBytes(`2${US}x\n`)));
+    store.table.insertColumn(0);
+    await second.ensureLoaded(3);
+    await second.ensureLoaded(4);
+    expect(loadedIn(store)).toEqual([0, 1, 2, 4]);
+    // The second manager takes over what the first one leaves.
+    first.dispose();
+    await second.ensureLoaded(5);
+    expect(loadedIn(store)).toEqual([2, 5]);
+    second.dispose();
+  });
+
+  it("keeps the owner of a chunk when a column operation is rolled back", async () => {
+    const { store, loader } = tableStore(3);
+    const manager = createChunkManager(store, loader, { maxLoadedChunks: 1 });
+    await manager.ensureLoaded(0);
+    store.beginTransaction();
+    store.table.insertColumn(0);
+    store.rollbackTransaction();
+    await manager.ensureLoaded(1);
+    expect(loadedIn(store)).toEqual([1]);
+    manager.dispose();
+  });
 });

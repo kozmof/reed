@@ -66,6 +66,7 @@ function textAsTable(state: DocumentState<"eager">): DocumentState {
 function chunksAsTable(state: DocumentState): DocumentState {
   const { pieceTable } = state;
   const { chunkMap, chunkMetadata, chunkOffsets, totalFileSize, totalLength } = pieceTable;
+  const undeclared = "a table needs every chunk declared";
   let columns: number | null = null;
   let loaded = 0;
   if (totalFileSize === 0) fail("MALFORMED", "a table with chunks requires totalFileSize");
@@ -82,10 +83,11 @@ function chunksAsTable(state: DocumentState): DocumentState {
     }
     if (columns === null) fail("MALFORMED", "a table needs a loaded chunk to count its columns");
     const problem =
-      chunkOffsets === null
-        ? "a table needs every chunk declared"
-        : tableDeclarationProblem(chunkMetadata.values(), columns);
+      chunkOffsets === null ? undeclared : tableDeclarationProblem(chunkMetadata.values(), columns);
     if (problem !== null) fail("MALFORMED", problem);
+  } else if (pieceTable.nextExpectedChunk > 0) {
+    // A chunk loaded, even if it is gone now. `TableReader.finish` does not take that.
+    fail("MALFORMED", undeclared);
   }
   if (totalLength !== loaded) {
     fail("MALFORMED", "text was added before the document was opened as a table");

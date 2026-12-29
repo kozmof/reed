@@ -159,6 +159,9 @@ the deepest nodes red.
 Tree topology is therefore not preserved, and nothing needs it to be. Attention points anchor
 to `PieceID`, which is preserved.
 
+An attention that does not resolve is left out of the checkpoint in either mode. Deleting all
+of the text leaves attentions that way, since no piece remains to anchor them to.
+
 Rebuilding through the node factories means `subtreeLength`, `subtreeAddLength`,
 `subtreeLineCount`, `subtreeByteLength`, and `subtreeCharLength` are all recomputed from the
 children rather than read from the payload. A bulk-loaded tree satisfies invariants 1.1 and 2.1
