@@ -198,7 +198,7 @@ Each end of an [attention](10-attention.md) stays with the cell it is in when a 
 
 - The start goes with the text after it, and the end with the text before it. An attention on whole rows, with their last LF, does not take in a row that is inserted below them
 - An attention on a whole cell covers the new text after `setCell`. One on a part of the cell becomes empty
-- An end in a deleted row or column moves to the cells that stay. Undo brings the cells back but does not move the end back. An attention on `b` and `c` is only on `b` after `c` was deleted and restored
+- An end in a deleted row or column moves to the nearest cell inside the attention that stays. This can be the first cell of a later row or the last cell of an earlier one. Undo brings the cells back but does not move the end back. An attention on `b` and `c` is only on `b` after `c` was deleted and restored
 - An attention whose rows or columns are all deleted becomes empty and stays empty after undo
 
 Typing follows the [rules for text](10-attention.md#5-migration-across-edits).

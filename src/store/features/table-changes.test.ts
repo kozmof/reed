@@ -1311,6 +1311,11 @@ describe("attention", () => {
       "a|b\n",
     ],
     ["the cell before it is set", "a|[b]", (t) => t.setCell(0, 0, "new"), "b", "b"],
+    ["the end of its first row goes", "a|[b c|d]", (t) => t.deleteColumn(1), "c", "c"],
+    ["the start of its last row goes", "a|[b c]|d", (t) => t.deleteColumn(0), "b", "b"],
+    ["its last row goes", "[a|b c]|d", (t) => t.deleteRow(1), "a|b", "a|b"],
+    ["its last row goes with the break", "[a|b c|d ]e|f", (t) => t.deleteRow(1), "a|b\n", "a|b\n"],
+    ["its cell and the row break go", "a|[b ]c|d", (t) => t.deleteColumn(1), "", ""],
   ])("stays on its cells when %s", (_, text, step, done, undone) => {
     for (const opened of marked(text)) {
       const { store } = opened;
@@ -1324,6 +1329,173 @@ describe("attention", () => {
       }
       expect(marksOf(reopened(store))).toEqual([done]);
     }
+  });
+
+  it("does not take in what comes next to it after cells at its ends went", () => {
+    for (const opened of marked("a0|[b0 a1|b1] a2|b2")) {
+      opened.table.deleteColumn(1);
+      opened.table.insertRow(1, ["new"]);
+      expect(marksOf(opened.store)).toEqual(["a1"]);
+    }
+    for (const opened of marked("[a0|b0 a1]|b1 a2|b2")) {
+      opened.table.deleteRow(1);
+      opened.table.insertColumn(2, { value: "new" });
+      expect(marksOf(opened.store)).toEqual(["a0|b0"]);
+    }
+    for (const opened of marked("a0|[b0 a1|b1] a2|b2")) {
+      opened.table.deleteRow(1);
+      opened.table.deleteColumn(1);
+      expect(marksOf(opened.store)).toEqual([""]);
+      undo(opened);
+      undo(opened);
+      expect(marksOf(opened.store)).toEqual([""]);
+    }
+  });
+
+  it("starts in the next row when an empty cell is between two columns that go", () => {
+    for (const { store } of marked("a|b||[c d|e|f|g]")) {
+      const columns = [1, 3];
+      store.dispatch(
+        DocumentActions.applyTableChanges([{ type: "column-delete", id: "gone", columns }]),
+      );
+      expect(marksOf(store)).toEqual(["d|f"]);
+    }
+  });
+
+  it("covers rows that load inside it after its first cells went", () => {
+    const { store, subject, table } = chunkedTable([parse("a|b"), parse("c|d"), parse("e|f")]);
+    subject.load(0);
+    subject.load(2);
+    store.dispatch(DocumentActions.createAttention(byteOffset(2), byteOffset(5)));
+    expect(marksOf(store)).toEqual(["b\ne"]);
+    table.deleteColumn(1);
+    expect(marksOf(store)).toEqual(["e"]);
+    subject.load(1);
+    expect(marksOf(store)).toEqual(["c\ne"]);
+  });
+
+  it("follows its cells through random operations", { timeout: 30_000 }, () => {
+    type Cell = readonly [row: string, column: string];
+    /** An end in a cell, `skip` bytes from its outer side. The end of a whole row has no column. */
+    type End = { readonly row: string; readonly column: string | null; readonly skip: number };
+    let moved = 0;
+    let emptied = 0;
+    for (let seed = 1; seed <= RUNS * 20; seed++) {
+      const rng = makeDeterministicRng(seed);
+      const pick = (low: number, high: number) => randomInt(rng, low, high);
+      const value = () => ["x", "yz", "four"][pick(0, 2)]!;
+      const width = pick(1, 4);
+      const row = () => Array.from({ length: width }, value);
+      const file = Array.from({ length: pick(1, 3) }, () =>
+        Array.from({ length: pick(1, 3) }, row),
+      );
+      const { store, subject, table } =
+        seed % 2 === 0 ? wholeTable(file.flat()) : chunkedTable(file);
+      if (seed % 2 === 1) file.forEach((_, chunk) => subject.load(chunk));
+      const state = () => store.getSnapshot();
+      const name = (ref: unknown) => JSON.stringify(ref);
+      const grid = () => {
+        const { resident } = query.getRowCount(state());
+        const rows = Array.from({ length: resident }, (_, i) => name(query.getRowRef(state(), i)));
+        const columns = state().table!.visibleColumns.map(({ ref }) => name(ref));
+        const cells = rows.flatMap((r) => columns.map((c): Cell => [r, c]));
+        return { rows, columns, cells };
+      };
+      const log: string[] = [];
+
+      let before = grid();
+      const from = pick(0, before.cells.length - 1);
+      const to = pick(from, before.cells.length - 1);
+      const endAt = ([r, column]: Cell, skip = 0): End => ({ row: r, column, skip });
+      const inside = (cell: number) =>
+        from !== to && file.flat(2)[cell]!.length > 1 ? pick(0, 1) : 0;
+      let start: End = endAt(before.cells[from]!, inside(from));
+      let end: End = endAt(before.cells[to]!, inside(to));
+      if (rng() < 0.3) end = { ...end, column: null };
+      let isEmpty = false;
+      /** The offsets that `start` and `end` stand for. */
+      const range = (): [number, number] => {
+        const { rows, columns } = grid();
+        const cell = ({ row: r, column }: End) =>
+          query.getCellRange(state(), rows.indexOf(r), columns.indexOf(column!))!;
+        const last = rows.indexOf(end.row);
+        return [
+          cell(start).start + start.skip,
+          end.column === null
+            ? query.getCellRange(state(), last, columns.length - 1)!.end + 1
+            : cell(end).end - end.skip,
+        ];
+      };
+      const [first, last] = range();
+      store.dispatch(DocumentActions.createAttention(byteOffset(first), byteOffset(last)));
+
+      for (let step = 0; step < 14; step++) {
+        const { rows, columns } = before;
+        if (rows.length === 0) break;
+        const at = pick(0, rows.length - 1);
+        const kind = pick(0, 7);
+        log.push(`${kind}@${at}`);
+        if (kind === 0) {
+          table.insertRow(at, columns.map(value), { side: rng() < 0.5 ? "before" : "after" });
+        } else if (kind === 1 && rows.length > 1) table.deleteRow(at);
+        else if (kind === 2) table.insertColumn(pick(0, columns.length), { value: value() });
+        else if (kind <= 4 && columns.length > 1) {
+          // Two columns at once can take cells at both ends of a row.
+          const gone = new Set([pick(0, columns.length - 1), pick(0, columns.length - 1)]);
+          if (gone.size === columns.length) continue;
+          const refs = [...gone].map((column) => query.getColumnRef(state(), column)!);
+          store.dispatch(
+            DocumentActions.applyTableChanges([
+              { type: "column-delete", id: `${seed}-${step}`, columns: refs },
+            ]),
+          );
+        } else if (kind <= 6) store.dispatch(DocumentActions.undo());
+        else store.dispatch(DocumentActions.redo());
+
+        // An end whose cell went is at the nearest cell inside the range that stays.
+        const after = grid();
+        const stays = new Set(after.cells.map(name));
+        const indexIn = ({ cells }: typeof after, { row: r, column }: End) =>
+          column === null
+            ? cells.map((cell) => cell[0]).lastIndexOf(r)
+            : cells.findIndex((cell) => cell[0] === r && cell[1] === column);
+        const was: [number, number] = [indexIn(before, start), indexIn(before, end)];
+        if (!isEmpty) {
+          if (!stays.has(name([start.row, start.column]))) {
+            const next = before.cells.slice(was[0]).find((cell) => stays.has(name(cell)));
+            if (next === undefined) isEmpty = true;
+            else start = endAt(next);
+            moved++;
+          }
+          if (end.column === null) {
+            const kept = before.rows
+              .slice(0, before.rows.indexOf(end.row) + 1)
+              .reverse()
+              .find((r) => after.rows.includes(r));
+            if (kept === undefined) isEmpty = true;
+            else end = { ...end, row: kept };
+          } else if (!stays.has(name([end.row, end.column]))) {
+            const next = before.cells
+              .slice(0, was[1] + 1)
+              .reverse()
+              .find((cell) => stays.has(name(cell)));
+            if (next === undefined) isEmpty = true;
+            else end = endAt(next);
+            moved++;
+          }
+          isEmpty ||= indexIn(after, start) > indexIn(after, end);
+          if (isEmpty) emptied++;
+        }
+        before = after;
+        const { pieceTable, attention } = state();
+        const [mark] = [...resolveAllAttentions(pieceTable.root, attention).values()];
+        const text = `seed ${seed}: ${JSON.stringify(file)} ${first}-${last} ${log.join(" ")}`;
+        if (isEmpty) expect(mark!.startOffset, text).toBe(mark!.endOffset);
+        else expect([mark!.startOffset, mark!.endOffset], text).toEqual(range());
+      }
+    }
+    expect(moved).toBeGreaterThan(RUNS * 5);
+    expect(emptied).toBeGreaterThan(RUNS);
   });
 
   it("stays on a cleared cell when a chunk loads in front of its row", () => {

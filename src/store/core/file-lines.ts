@@ -87,7 +87,7 @@ export function unloadedLinesThrough(state: DocumentState, key: number): number 
 }
 
 /** Whether every chunk with an index in (from, to] is loaded. */
-function chunksLoadedBetween(state: DocumentState, from: number, to: number): boolean {
+export function chunksLoadedBetween(state: DocumentState, from: number, to: number): boolean {
   const { pieceTable } = state;
   return (
     to <= from ||

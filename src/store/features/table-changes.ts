@@ -61,6 +61,7 @@ import { asFittedKey, byteKey, loadedSumAtOrBelow } from "../core/chunk-anchor.j
 import { decodedCharLength } from "../core/decoded-metrics.js";
 import { PersistentMap } from "../core/persistent-map.js";
 import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
+import { chunksLoadedBetween } from "../core/file-lines.js";
 import { findLineAtPosition } from "../core/line-index-query.js";
 import { changeLineLengthsLazy, type LineLengthChange } from "../core/line-index.js";
 import {
@@ -159,13 +160,23 @@ interface CellTextEdit {
 type EditedPart = "cell" | "rows" | "cells-before" | "cells-after";
 
 /**
+ * Where the ends of an attention go. An end can leave its row for the cell on the other
+ * side of the row break next to it. Its offset is then still on this side of the break.
+ */
+interface MovedEnds extends PlacedEnds {
+  readonly startLeavesRow: boolean;
+  readonly endLeavesRow: boolean;
+}
+
+/**
  * Where the ends of an attention go that are in [start, end] of an edit. Each stays
  * with the cell it was in, so an attention does not take in rows and columns that come
  * next to it.
  *
  * Between two cells it can be either's. The start of a range goes with the text after
  * it, and the end with the text before it, except that an end next to an empty cell is
- * in that cell. An end in cells that go away moves to the cells that stay.
+ * in that cell. An end in cells that go away moves to the cells that stay, which can be
+ * those of the row after the start or before the end.
  *
  * `start` and `end` are null when they are not in the edit.
  */
@@ -174,8 +185,9 @@ function placeEnds(
   { start: from, end: to, bytes, part }: EndsEdit,
   start: number | null,
   end: number | null,
-): Omit<PlacedEnds, "id"> {
+): Omit<MovedEnds, "id"> {
   const after = from + bytes.length;
+  const isRemoval = from < to;
   const isBreak = (offset: number, ...breaks: number[]) =>
     offset < 0 || breaks.includes(getRawByte(pieceTable, byteOffset(offset)));
   const atRowStart = isBreak(from - 1, LF);
@@ -183,24 +195,35 @@ function placeEnds(
   const isEmptyCell = () => isBreak(from - 1, US, LF) && isBreak(from, US, LF);
 
   let newStart = start === null ? null : after;
+  const startStays = start === from && isEmptyCell();
   if (
     (part === "cell" && start === from) ||
-    (part === "cells-after" && start !== null && (!isRange || isEmptyCell()))
+    (part === "cells-after" && start !== null && (!isRange || startStays))
   ) {
     newStart = from;
   }
+  const startLeavesRow =
+    part === "cells-after" && isRemoval && start !== null && end === null && !startStays;
 
   let newEnd = end === null ? null : from;
   if (end !== null && !isRange) {
     // An attention on an empty cell takes in the text that the cell gets.
     newEnd = part === "cell" && from === to ? after : newStart;
   } else if (end !== null && part === "cell") {
-    if (from < to ? end === to : !atRowStart) newEnd = after;
+    if (isRemoval ? end === to : !atRowStart) newEnd = after;
   } else if (end !== null && part === "cells-before" && !atRowStart) {
     // The delimiter in front of the cells that go stays, and is in no cell.
     if (from < end && end < to) newEnd = from - 1;
     else if (from === to && isEmptyCell()) newEnd = after;
   }
+
+  // The end of whole rows, with their last LF, is not in a cell.
+  const endLeavesRow =
+    atRowStart &&
+    start === null &&
+    end !== null &&
+    end > from &&
+    (part === "cells-before" ? end < to : part === "rows" && !isBreak(end - 1, LF));
 
   if (start !== null && end !== null && start <= end && newEnd! < newStart!) {
     newStart = newEnd = from;
@@ -214,6 +237,39 @@ function placeEnds(
     end: newEnd,
     startFollows: atRowStart,
     endFollows: atRowStart && (isEmpty || staysInCell),
+    startLeavesRow,
+    endLeavesRow,
+  };
+}
+
+/** Take the ends that leave their row across the row break. `next` has the new text. */
+function leaveRows(next: DocumentState, ends: MovedEnds): PlacedEnds {
+  const { pieceTable } = next;
+  const { id, startLeavesRow, endLeavesRow } = ends;
+  if (!startLeavesRow && !endLeavesRow) return ends;
+  const start = startLeavesRow ? ends.start! + 1 : ends.start;
+  const end = endLeavesRow ? ends.end! - 1 : ends.end;
+  const isRowStart = (offset: number) =>
+    offset === 0 || getRawByte(pieceTable, byteOffset(offset - 1)) === LF;
+  if (start !== null && end !== null && start >= end) {
+    // Only row breaks are left between the ends.
+    const at = startLeavesRow ? start - 1 : end;
+    const follows = isRowStart(at);
+    return { id, start: at, end: at, startFollows: follows, endFollows: follows };
+  }
+  return {
+    id,
+    start,
+    end,
+    // Rows of a missing chunk come after the start.
+    startFollows: startLeavesRow
+      ? chunksLoadedBetween(
+          next,
+          byteKey(pieceTable.root, start! - 1),
+          byteKey(pieceTable.root, start!),
+        )
+      : ends.startFollows,
+    endFollows: endLeavesRow ? isRowStart(end!) : ends.endFollows,
   };
 }
 
@@ -241,13 +297,15 @@ function moveEnds(
   edits: readonly EndsEdit[],
   ends: readonly AttentionEnds[],
   shiftAt: (offset: number, count: number) => number,
-): readonly PlacedEnds[] {
+): readonly MovedEnds[] {
   const editsUpTo = (offset: number) =>
     partitionPoint(edits.length, (i) => edits[i]!.start <= offset);
   return ends.map(({ id, ...ends }) => {
     let { start, end } = ends;
     let startFollows = false;
     let endFollows = false;
+    let startLeavesRow = false;
+    let endLeavesRow = false;
     // How many edits are still to move each end.
     let startEdits = start === null ? 0 : editsUpTo(start);
     let endEdits = end === null ? 0 : editsUpTo(end);
@@ -270,10 +328,12 @@ function moveEnds(
       const placed = placeEnds(state, edit, movesStart ? start : null, movesEnd ? end : null);
       if (movesStart) {
         ({ start, startFollows } = placed);
+        startLeavesRow ||= placed.startLeavesRow;
         startEdits = i;
       }
       if (movesEnd) {
         ({ end, endFollows } = placed);
+        endLeavesRow ||= placed.endLeavesRow;
         endEdits = i;
       }
     }
@@ -283,6 +343,8 @@ function moveEnds(
       end: end === null ? null : end + shiftAt(ends.end!, endEdits),
       startFollows,
       endFollows,
+      startLeavesRow,
+      endLeavesRow,
     };
   });
 }
@@ -302,7 +364,8 @@ function withAttentionsMoved(
   );
 }
 
-function withEndsPlaced<S extends DocumentState>(state: S, placed: readonly PlacedEnds[]): S {
+function withEndsPlaced<S extends DocumentState>(state: S, moved: readonly MovedEnds[]): S {
+  const placed = moved.map((ends) => leaveRows(state, ends));
   const attention = placeAttentionEnds(state.attention, state.pieceTable.root, placed);
   return attention === state.attention ? state : (withState(state, { attention }) as S);
 }
