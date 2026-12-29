@@ -192,6 +192,17 @@ A store created with `createDocumentStoreWithEvents` emits `table-change` when a
 
 `content-change` fires as well when a table operation changes loaded text. Its `affectedRanges` holds the cells and rows that changed. A column operation gives one range for the whole text.
 
+### 6.5 Attentions
+
+Each end of an [attention](10-attention.md) stays with the cell it is in when a table operation, its undo or its redo changes the text. Rows and columns that come next to an attention do not become part of it. Those that come between its two ends do.
+
+- The start goes with the text after it, and the end with the text before it. An attention on whole rows, with their last LF, does not take in a row that is inserted below them
+- An attention on a whole cell covers the new text after `setCell`. One on a part of the cell becomes empty
+- An end in a deleted row or column moves to the cells that stay. Undo brings the cells back but does not move the end back. An attention on `b` and `c` is only on `b` after `c` was deleted and restored
+- An attention whose rows or columns are all deleted becomes empty and stays empty after undo
+
+Typing follows the [rules for text](10-attention.md#5-migration-across-edits).
+
 ## 7. Writing a file
 
 `exportTable(state, "csv" | "tsv", { loadChunk, formatCell })` returns an async iterable of UTF-8 pieces that together are the file. Do not save the text of the document itself, which is in the canonical form.

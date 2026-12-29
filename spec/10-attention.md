@@ -164,6 +164,7 @@ attention.getTextForAttention(pt, att, id); // "world"
 ### 8.1 Migration on edits
 
 All content edits re-anchor points through the two `DocumentState` edit wrappers in `edit.ts`.
+Row, column and cell operations of a table then keep each end with its cell (see [Attentions in tables](12-tables.md#65-attentions)).
 Chunk loads keep existing piece identities, so resolved offsets follow the tree automatically.
 Chunk eviction is refused when the target chunk owns an attention endpoint. This prevents a
 loaded reference from becoming dangling after eviction and reload.

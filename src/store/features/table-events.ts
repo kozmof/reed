@@ -21,6 +21,7 @@ import {
   rowsOfBlock,
   tableOf,
 } from "../core/table-state.js";
+import { validateRange } from "./edit.js";
 import { residentOffset } from "./history-anchor.js";
 import { isTextChange, removedLength } from "./history-entry.js";
 import { documentReducer } from "./reducer.js";
@@ -28,16 +29,18 @@ import { replayTableEntry } from "./table-changes.js";
 import { cellPositionAt } from "./table-selection.js";
 
 /**
- * The edit of the cell that holds [start, end), or null when it changes nothing. The
- * offsets are inside the document, as an edit of a table past its rows is rejected.
+ * The edit of the cell that holds [from, to), or null when it changes nothing. Offsets
+ * outside the document count as its ends, as they do for the reducer.
  */
 function cellEdit(
   state: DocumentState,
-  start: number,
-  end: number,
+  from: number,
+  to: number,
   text: string,
 ): CellEditChange | null {
-  const at = start === end && text.length === 0 ? null : cellPositionAt(state, start);
+  const { start, end, valid } = validateRange(from, to, state.pieceTable.totalLength);
+  const changes = valid && (start < end || text.length > 0);
+  const at = changes ? cellPositionAt(state, start) : null;
   if (at === null) return null;
   return Object.freeze({
     type: "cell-edit",

@@ -118,6 +118,37 @@ describe("table-change", () => {
     ]);
   });
 
+  it("names the part of an edit that is inside the document", () => {
+    const store = open("ab|c");
+    const taken = listen(store);
+    const cell = { type: "cell-edit", row: [0, 0], column: 0 };
+    const at = (offset: number) => offset as ReturnType<typeof byteOffset>;
+    store.dispatch({ type: "INSERT", start: at(-3), text: "Q" });
+    expect(taken()).toEqual(local({ ...cell, start: 0, end: 0, text: "Q" }));
+    store.dispatch({ type: "REPLACE", start: at(-3), end: at(1), text: "R" });
+    expect(taken()).toEqual(local({ ...cell, start: 0, end: 1, text: "R" }));
+    store.dispatch({ type: "DELETE", start: at(-3), end: at(1) });
+    expect(taken()).toEqual(local({ ...cell, start: 0, end: 1, text: "" }));
+    store.dispatch(
+      DocumentActions.applyRemote([
+        { type: "delete", start: at(-3), length: byteLength(4) },
+        { type: "insert", start: at(-1), text: "S" },
+      ]),
+    );
+    expect(taken()).toEqual([
+      {
+        changes: [
+          { ...cell, start: 0, end: 1, text: "" },
+          { ...cell, start: 0, end: 0, text: "S" },
+        ],
+        remote: true,
+      },
+    ]);
+    expect(show(getText(store.getSnapshot().pieceTable, byteOffset(0), byteOffset(4)))).toBe(
+      "Sb|c",
+    );
+  });
+
   it("reports operations, and undo of them by name", () => {
     const store = open("ab|cd");
     const taken = listen(store);

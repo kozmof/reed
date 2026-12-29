@@ -1129,6 +1129,84 @@ describe("the selection", () => {
 });
 
 describe("attention", () => {
+  const marksOf = ({ getSnapshot }: Store) => {
+    const { pieceTable, attention } = getSnapshot();
+    return [...resolveAllAttentions(pieceTable.root, attention).values()].map(
+      ({ startOffset, endOffset }) => show(getText(pieceTable, startOffset, endOffset)),
+    );
+  };
+  /** Tables with an attention on the text in brackets, in memory and in chunks of a row. */
+  const marked = (text: string) => {
+    const start = text.indexOf("[");
+    const end = text.indexOf("]") - 1;
+    const rows = parse(text.replace(/[[\]]/g, ""));
+    const chunked = chunkedTable(rows.map((row) => [row]));
+    rows.forEach((_, chunk) => chunked.subject.load(chunk));
+    return [wholeTable(rows), chunked].map((opened) => {
+      opened.store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(end)));
+      return opened;
+    });
+  };
+  const undo = ({ store }: { store: Store }) => void store.dispatch(DocumentActions.undo());
+  const redo = ({ store }: { store: Store }) => void store.dispatch(DocumentActions.redo());
+
+  it.each<[string, string, (table: Store["table"]) => void, string, string]>([
+    ["a column goes after it", "a|[b]|c", (t) => t.deleteColumn(2), "b", "b"],
+    ["a column goes before it", "a|[b]|c", (t) => t.deleteColumn(0), "b", "b"],
+    ["a column comes before it", "a|[b]|c", (t) => t.insertColumn(1, { value: "N" }), "b", "b"],
+    ["a column comes after it", "a|[b]|c", (t) => t.insertColumn(2, { value: "N" }), "b", "b"],
+    ["a column comes first", "[a]|b", (t) => t.insertColumn(0, { value: "N" }), "a", "a"],
+    ["a column comes last", "a|[b]", (t) => t.insertColumn(2, { value: "N" }), "b", "b"],
+    ["a column comes into it", "[a|b]|c", (t) => t.insertColumn(1, { value: "N" }), "a|N|b", "a|b"],
+    ["the last of its columns goes", "[a|b]|c", (t) => t.deleteColumn(1), "a", "a"],
+    ["a column comes after its delimiter", "[a|]b", (t) => t.insertColumn(1), "a|", "a|"],
+    [
+      "a column comes first in rows of several chunks",
+      "[a|b c|d ]e|f",
+      (t) => t.insertColumn(0, { value: "N" }),
+      "a|b\nN|c|d\n",
+      "a|b\nc|d\n",
+    ],
+    ["a column comes before its empty cell", "[a|]", (t) => t.insertColumn(1), "a||", "a|"],
+    ["a column comes before its row", "a|b [c|d ]e|f", (t) => t.insertColumn(0), "c|d\n", "c|d\n"],
+    ["a row comes before it", "a|b [c]|d", (t) => t.insertRow(1, ["x", "y"]), "c", "c"],
+    ["a row comes after it", "[a|b ]c|d", (t) => t.insertRow(1, ["x", "y"]), "a|b\n", "a|b\n"],
+    ["the row after it goes", "[a|b ]c|d", (t) => t.deleteRow(1), "a|b\n", "a|b\n"],
+    ["the row before it goes", "a|b [c]|d", (t) => t.deleteRow(0), "c", "c"],
+    [
+      "a row comes into it",
+      "[a|b c|d ]e|f",
+      (t) => t.insertRow(1, ["x", "y"]),
+      "a|b\nx|y\nc|d\n",
+      "a|b\nc|d\n",
+    ],
+    ["its cell is set", "a|[b]|c", (t) => t.setCell(0, 1, "new"), "new", "b"],
+    ["its cell is cleared", "a|[b]|c", (t) => t.setCell(0, 1, ""), "", "b"],
+    ["its empty cell is set", "a|[]|c", (t) => t.setCell(0, 1, "new"), "new", ""],
+    ["a part of its cell is replaced", "a|b[c]d", (t) => t.setCell(0, 1, "new"), "", ""],
+    [
+      "the cell after its rows is set",
+      "[a|b ]c|d",
+      (t) => t.setCell(1, 0, "new"),
+      "a|b\n",
+      "a|b\n",
+    ],
+    ["the cell before it is set", "a|[b]", (t) => t.setCell(0, 0, "new"), "b", "b"],
+  ])("stays on its cells when %s", (_, text, step, done, undone) => {
+    for (const opened of marked(text)) {
+      const { store } = opened;
+      step(store.table);
+      expect(marksOf(store)).toEqual([done]);
+      for (let i = 0; i < 2; i++) {
+        undo(opened);
+        expect(marksOf(store)).toEqual([undone]);
+        redo(opened);
+        expect(marksOf(store)).toEqual([done]);
+      }
+      expect(marksOf(reopened(store))).toEqual([done]);
+    }
+  });
+
   it("stays on its text when cells around it change", () => {
     for (const open of [
       () => wholeTable(parse("a0|b0 a1|b1 a2|b2")),
@@ -1146,19 +1224,19 @@ describe("attention", () => {
           ({ startOffset, endOffset }) => show(getText(state.pieceTable, startOffset, endOffset)),
         );
       };
-      // Text that comes in at the start of a range is part of it, as when typing.
       store.dispatch(DocumentActions.createAttention(byteOffset(9), byteOffset(11)));
       store.dispatch(DocumentActions.createAttention(byteOffset(12), byteOffset(17)));
       expect(marked()).toEqual(["b1", "a2|b2"]);
       table.insertColumn(1, { value: "v" });
-      expect(marked()).toEqual(["v|b1", "a2|v|b2"]);
+      expect(marked()).toEqual(["b1", "a2|v|b2"]);
       table.deleteColumn(0);
       table.setCell(0, 0, "long");
-      expect(marked()).toEqual(["v|b1", "v|b2"]);
+      expect(marked()).toEqual(["b1", "v|b2"]);
       table.insertRow(1, ["x", "y"]);
-      expect(marked()).toEqual(["v|b1", "v|b2"]);
+      expect(marked()).toEqual(["b1", "v|b2"]);
       for (let i = 0; i < 4; i++) store.dispatch(DocumentActions.undo());
-      expect(marked()[0]).toBe("b1");
+      // The first cell of the second range went, and its start moved on from there.
+      expect(marked()).toEqual(["b1", "b2"]);
     }
   });
 

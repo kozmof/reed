@@ -41,6 +41,7 @@ import type {
   TableOperation,
   TableState,
 } from "../../types/table.js";
+import { attentionEndsWithin, placeAttentionEnds, type AttentionEnds } from "../core/attention.js";
 import { rowOfTable, type TableRow } from "../core/cell-index.js";
 import {
   canonicalFormProblem,
@@ -54,7 +55,12 @@ import { asFittedKey, byteKey, loadedSumAtOrBelow } from "../core/chunk-anchor.j
 import { decodedCharLength } from "../core/decoded-metrics.js";
 import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
 import { changeLineLengthsLazy, type LineLengthChange } from "../core/line-index.js";
-import { getBytes, pieceTableApplyEdits, type PieceTableEdit } from "../core/piece-table.js";
+import {
+  getBytes,
+  getRawByte,
+  pieceTableApplyEdits,
+  type PieceTableEdit,
+} from "../core/piece-table.js";
 import {
   cellOfRows,
   cellsOfRow,
@@ -130,11 +136,77 @@ interface CellTextEdit {
   readonly end: number;
   readonly bytes: Uint8Array;
   readonly key: number;
+  readonly part: EditedPart;
+}
+
+/**
+ * What an edit replaces: the text of one cell, whole rows, or cells that come or go
+ * with the delimiter on the side of the column that stays. That column is after them
+ * for `"cells-before"` and in front of them for `"cells-after"`.
+ */
+type EditedPart = "cell" | "rows" | "cells-before" | "cells-after";
+
+/**
+ * Where the ends of an attention go that are in [start, end] of an edit. Each stays
+ * with the cell it was in, so an attention does not take in rows and columns that come
+ * next to it.
+ *
+ * Between two cells it can be either's. The start of a range goes with the text after
+ * it, and the end with the text before it, except that an end next to an empty cell is
+ * in that cell. An end in cells that go away moves to the cells that stay.
+ */
+function placeEnds(
+  { pieceTable }: DocumentState,
+  { start: from, end: to, bytes, part }: CellTextEdit,
+  { id, start, end }: AttentionEnds,
+) {
+  const after = from + bytes.length;
+  const isBreak = (offset: number, ...breaks: number[]) =>
+    offset < 0 || breaks.includes(getRawByte(pieceTable, byteOffset(offset)));
+  const atRowStart = isBreak(from - 1, LF);
+  const isRange = start !== end;
+  const isEmptyCell = () => isBreak(from - 1, US, LF) && isBreak(from, US, LF);
+
+  let newStart = start === null ? null : after;
+  if (
+    (part === "cell" && start === from) ||
+    (part === "cells-after" && start !== null && (!isRange || isEmptyCell()))
+  ) {
+    newStart = from;
+  }
+
+  let newEnd = end === null ? null : from;
+  if (end !== null && !isRange) {
+    // An attention on an empty cell takes in the text that the cell gets.
+    newEnd = part === "cell" && from === to ? after : newStart;
+  } else if (end !== null && part === "cell") {
+    if (from < to ? end === to : !atRowStart) newEnd = after;
+  } else if (end !== null && part === "cells-before" && !atRowStart) {
+    // The delimiter in front of the cells that go stays, and is in no cell.
+    if (from < end && end < to) newEnd = from - 1;
+    else if (from === to && isEmptyCell()) newEnd = after;
+  }
+
+  if (start !== null && end !== null && start <= end && newEnd! < newStart!) {
+    newStart = newEnd = from;
+  }
+  // The start of a row can be the start of a chunk, which has to stay in memory then.
+  return { id, start: newStart, end: newEnd, startFollows: atRowStart, endFollows: !isRange };
 }
 
 /** Replace [start, end) with `bytes`, which can hold whole rows. */
-function splice(state: DocumentState, { start, end, bytes, key }: CellTextEdit): DocumentState {
+function splice(state: DocumentState, edit: CellTextEdit): DocumentState {
+  const { start, end, bytes } = edit;
   if (start === end && bytes.length === 0) return state;
+  const ends = attentionEndsWithin(state.attention, state.pieceTable.root, start, end);
+  const next = spliceText(state, edit);
+  if (ends.length === 0) return next;
+  const placed = ends.map((each) => placeEnds(state, edit, each));
+  const attention = placeAttentionEnds(next.attention, next.pieceTable.root, placed);
+  return attention === next.attention ? next : withState(next, { attention });
+}
+
+function spliceText(state: DocumentState, { start, end, bytes, key }: CellTextEdit): DocumentState {
   const position = byteOffset(start);
   // The lines are read again from the bytes, so no text is needed.
   const deleted = { deleteEnd: byteOffset(end), deletedText: "", deletedTextInexact: true };
@@ -342,7 +414,7 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
           rows.push(shownRow(hidden, block, row, columns, fileRows(row)));
         }
         const bytes = joinRows(rows);
-        text = splice(text, { start, end: start, bytes, key });
+        text = splice(text, { start, end: start, bytes, key, part: "rows" });
         delta += bytes.length;
       } else {
         const end = lineStart(text, line + count);
@@ -361,7 +433,7 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
           }
           from = to + 1;
         }
-        text = splice(text, { start, end, bytes: NO_BYTES, key });
+        text = splice(text, { start, end, bytes: NO_BYTES, key, part: "rows" });
         delta -= end - start;
       }
     }
@@ -572,8 +644,12 @@ function* rowEdits(
     const bytes = new Uint8Array(cells.length === 0 || whole ? joined.length : joined.length + 1);
     if (bytes.length > joined.length) bytes[followed ? joined.length : 0] = US;
     bytes.set(joined, bytes.length > joined.length && !followed ? 1 : 0);
-    if (followed) yield { start: cellStart(from), end: cellStart(to), bytes };
-    else yield { start: whole ? row.start : cellEnd(from - 1), end: row.end, bytes };
+    if (followed) {
+      yield { start: cellStart(from), end: cellStart(to), bytes, part: "cells-before" };
+    } else {
+      const start = whole ? row.start : cellEnd(from - 1);
+      yield { start, end: row.end, bytes, part: whole ? "cell" : "cells-after" };
+    }
   }
 }
 
@@ -887,7 +963,7 @@ function setCells(
     if (before === value || (expected !== undefined && before !== expected)) return null;
     const bytes = textEncoder.encode(value);
     const key = keyOfBlock(state.pieceTable, blockOfRow(state, ref)!);
-    edits.push({ start, end, bytes, key });
+    edits.push({ start, end, bytes, key, part: "cell" });
     return Object.freeze({
       type: "cell-set" as const,
       row: rowAfter(ref, 0),

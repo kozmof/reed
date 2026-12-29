@@ -750,6 +750,102 @@ export function migrateDelete(
   return $proveCtx($beginCost("O(n log n)"), migrated);
 }
 
+/** The ends of an attention that a caller places itself. A null end is left alone. */
+export interface AttentionEnds {
+  readonly id: AttentionID;
+  readonly start: number | null;
+  readonly end: number | null;
+}
+
+/**
+ * The attentions with an end in [start, end], both included, and the offsets of the
+ * ends that are.
+ *
+ * O(log n) for the tree, plus the pieces in the range and the attentions on them.
+ */
+export function attentionEndsWithin(
+  state: AttentionLayerState,
+  root: PieceNode | null,
+  start: number,
+  end: number,
+): readonly AttentionEnds[] {
+  if (state.attentions.size === 0) return [];
+  const idsByPiece = buildAttentionIDsByPiece(state);
+  const pieces = new Map<PieceID, PieceOffsetEntry>();
+  const ids = new Set<AttentionID>();
+  function visit(node: PieceNode | null, base: number): void {
+    if (node === null || base > end || base + node.subtreeLength < start) return;
+    const offset = base + (node.left?.subtreeLength ?? 0);
+    visit(node.left, base);
+    const found = idsByPiece.get(node.id);
+    if (found !== undefined && offset <= end && offset + node.length >= start) {
+      pieces.set(node.id, { offset, length: node.length });
+      for (const id of found.keys()) ids.add(id);
+    }
+    visit(node.right, offset + node.length);
+  }
+  visit(root, 0);
+  const within = (point: AttentionPoint): number | null => {
+    const offset = resolvePointWithIndex(pieces, point);
+    return offset !== null && offset >= start && offset <= end ? offset : null;
+  };
+  const found: AttentionEnds[] = [];
+  for (const id of ids) {
+    const attention = state.attentions.get(id)!;
+    const ends = { id, start: within(attention.start), end: within(attention.end) };
+    if (ends.start !== null || ends.end !== null) found.push(ends);
+  }
+  return found;
+}
+
+/** Whether `point` resolves to `offset`. O(log n), without an identity index. */
+function isPointAt(root: PieceNode, point: AttentionPoint, offset: number): boolean {
+  // The point is on the piece that starts at the offset or on the one before it.
+  return [offset, offset - 1].some((position) => {
+    if (position < 0) return false;
+    const location = findPieceAtPosition(root, byteOffset(position));
+    return (
+      location !== null &&
+      location.node.id === point.pieceID &&
+      location.pieceStartOffset + point.boundary === offset
+    );
+  });
+}
+
+/**
+ * Put ends of attentions at the offsets in `placed`. An end that is there already
+ * keeps its point. Another one goes on the text before the offset, so that text which
+ * comes in there later goes after it, or on the text that follows for an end in
+ * `placed` with `follows`.
+ */
+export function placeAttentionEnds(
+  state: AttentionLayerState,
+  root: PieceNode | null,
+  placed: readonly (AttentionEnds & {
+    readonly startFollows: boolean;
+    readonly endFollows: boolean;
+  })[],
+): AttentionLayerState {
+  if (root === null) return state;
+  const place = (point: AttentionPoint, offset: number | null, follows: boolean) => {
+    if (offset === null || isPointAt(root, point, offset)) return point;
+    if (follows || offset === 0) return createPoint(root, byteOffset(offset))!;
+    const { node, pieceStartOffset } = findPieceAtPosition(root, byteOffset(offset - 1))!;
+    return freezeAttentionPoint({ pieceID: node.id, boundary: offset - pieceStartOffset });
+  };
+  let next = persistentAttentions(state);
+  const moved: AttentionID[] = [];
+  for (const ends of placed) {
+    const attention = state.attentions.get(ends.id)!;
+    const start = place(attention.start, ends.start, ends.startFollows);
+    const end = place(attention.end, ends.end, ends.endFollows);
+    if (start === attention.start && end === attention.end) continue;
+    next = next.with(ends.id, Object.freeze({ ...attention, start, end }));
+    moved.push(ends.id);
+  }
+  return moved.length === 0 ? state : updateAttentionState(state, next, state.nextID, moved);
+}
+
 /**
  * Delete [start, end) and migrate the Attention Layer in one step.
  *

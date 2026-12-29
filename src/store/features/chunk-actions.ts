@@ -37,7 +37,11 @@ import {
   withChunkColumns,
 } from "../core/table-state.js";
 import { tableChunkProblem, tableDeclarationProblem } from "./table-rules.js";
-import { hasAttentionForPiece } from "../core/attention.js";
+import {
+  attentionEndsWithin,
+  hasAttentionForPiece,
+  placeAttentionEnds,
+} from "../core/attention.js";
 import {
   deriveLoadedChunks,
   keySpan,
@@ -591,8 +595,9 @@ export function chunkIdentity(bytes: ReadonlyUint8Array): object {
  * Give chunk `chunkIndex`, which no edit split or touched, other bytes with as many
  * lines. The caller corrects the selection, revision, and base lengths.
  *
- * An attention can be anchored to the start of the chunk, but not inside it. The new
- * piece keeps the ID of the first one, so such an attention stays where it is.
+ * An attention can be anchored to the start or the end of the chunk, but not inside it.
+ * The new piece keeps the ID of the first one, so an attention at the start stays where
+ * it is. One at the end goes to the new end.
  */
 export function replaceChunkBytes(
   state: DocumentState,
@@ -626,7 +631,19 @@ export function replaceChunkBytes(
     bytes.length,
     state.revision + 1,
   );
-  return withState(state, { pieceTable: next, lineIndex });
+  const newEnd = start + bytes.length;
+  const attention = placeAttentionEnds(
+    state.attention,
+    next.root,
+    attentionEndsWithin(state.attention, pieceTable.root, end, end).map((ends) => ({
+      id: ends.id,
+      start: ends.start === null ? null : newEnd,
+      end: ends.end === null ? null : newEnd,
+      startFollows: false,
+      endFollows: false,
+    })),
+  );
+  return withState(state, { pieceTable: next, lineIndex, attention });
 }
 
 /**
