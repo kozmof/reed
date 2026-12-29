@@ -179,6 +179,7 @@ Auto-emitted by `store.createDocumentStoreWithEvents`:
 - `history-drop` reports discarded entries in `undoDropped` and `redoDropped`.
   - Eviction emits it when the history policy discards entries.
   - `UNDO` and `REDO` emit it when the next entry fails to resolve. They discard that entry and the rest of its stack.
+  - In a store with `table`, `UNDO` and `REDO` also emit it for entries that have nothing left to revert. They discard those and apply the next one.
   - `APPLY_REMOTE` and `HISTORY_CLEAR` emit it when they clear a non-empty history.
   - An edit emits it when it takes history past `historyMaxBytes`. The counts then include the edit's own entry if that was discarded too.
   - An edit emits it when `historyLimit` discards an entry recorded with `groupHistory`. Other entries `historyLimit` discards are not reported.
@@ -242,10 +243,11 @@ causes it.
 
 1. `content-change`
 2. `selection-change`
-3. `history-change` or `history-drop`
-4. `attention-change`
-5. `save`
-6. `dirty-change`
+3. `history-drop`
+4. `history-change`
+5. `attention-change`
+6. `save`
+7. `dirty-change`
 
 The store fixes `types` before it delivers the first event. A handler can
 therefore check for events that arrive after its own, such as the
@@ -277,7 +279,8 @@ doc.addEventListener("selection-change", (e) => {
 Check `origin.types` for what else the action did. Only `INSERT`, `DELETE`,
 `REPLACE`, `APPLY_EDITS`, and `APPLY_REMOTE` list `content-change`. An `UNDO` or `REDO` that
 applies an entry changes the text but lists `history-change` instead. One whose
-entry no longer replays lists `history-drop`.
+entry no longer replays lists `history-drop`. In a store with `table`, one that
+passes over entries on the way to the one it applies lists both.
 
 Semantics:
 

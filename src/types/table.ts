@@ -15,7 +15,8 @@ export interface TableConfig {
    * When to check that loaded text is in the canonical form (default: `"lazy"`).
    *
    * `"lazy"` checks a row when it is first read or changed by a table operation,
-   * which throws a `TableFormatError` for a bad row. `"eager"` checks everything
+   * which throws a `TableFormatError` for a bad row. Content without chunks has to
+   * end with LF and hold no CR in any case. `"eager"` checks everything
    * on load, for text that did not come from `planRowAlignedChunks`.
    */
   readonly validateOnLoad?: "lazy" | "eager";

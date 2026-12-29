@@ -342,7 +342,8 @@ function wholeTable(rows: Cells, config: Partial<DocumentStoreConfig> = {}, reop
 
 const parse = (text: string): Cells => text.split(" ").map((row) => row.split("|"));
 
-describe("random operations", () => {
+// Under V8 coverage these come close to the default limit of 5 s.
+describe("random operations", { timeout: 30_000 }, () => {
   interface RunOptions {
     readonly historyLimit?: number;
     readonly remote?: boolean;
@@ -435,6 +436,36 @@ describe("table functions", () => {
     expect(text()).toBe("|1|2|z\n|||z\n|3||z\n");
   });
 
+  it("throw for a row that is not valid, and change nothing", () => {
+    const { store, table } = wholeTable(parse("a|b c d|~ e|f"));
+    const before = store.getSnapshot();
+    expect(() => table.deleteRow(1)).toThrow("row 1 is not valid: it has 1 cells");
+    expect(() => table.deleteRow(0, 2)).toThrow("row 1 is not valid");
+    expect(() => table.insertColumn(0)).toThrow("row 1 is not valid");
+    expect(() => table.setCell(1, 0, "x")).toThrow("row 1 is not valid");
+    expect(store.getSnapshot()).toBe(before);
+    table.deleteRow(3);
+    table.deleteRow(0);
+    expect(() => table.deleteRow(0)).toThrow("row 0 is not valid");
+  });
+
+  it("delete scattered rows in one change", () => {
+    const { store, text } = wholeTable(parse("a b c d e f"));
+    const range = (row: number, count = 1) => ({ first: [0, row] as const, count });
+    const remove = (id: string, ...rows: ReturnType<typeof range>[]) =>
+      store.dispatch(DocumentActions.applyTableChanges([{ type: "row-delete", id, rows }]));
+    remove("1", range(4), range(1));
+    expect(text()).toBe("a\nc\nd\nf\n");
+    expect(() => remove("2", range(3, 2))).toThrow("not in the text");
+    expect(() => remove("2", range(2, 2), range(3))).toThrow("listed twice");
+    remove("2", range(5), range(2, 2));
+    expect(text()).toBe("a\n");
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a\nc\nd\nf\n");
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a\nb\nc\nd\ne\nf\n");
+  });
+
   it("insert next to rows that were inserted at the end", () => {
     const opened = chunkedTable([parse("a|b")]);
     opened.subject.load(0);
@@ -521,6 +552,8 @@ describe("APPLY_TABLE_CHANGES", () => {
 
   it.each<[string, TableEdit[]]>([
     ["text that is not encoded", [cell(0, 0, "x\ny")]],
+    ["a surrogate without its pair", [cell(0, 0, "x\ud800")]],
+    ["a row with a surrogate without its pair", [{ ...insert, rows: [`\udc00${US}y`] }]],
     ["a broken escape", [cell(0, 0, "\u0010")]],
     ["an unknown row", [cell(9, 0, "x")]],
     ["an unknown column", [cell(0, 9, "x")]],
@@ -968,6 +1001,21 @@ describe("undo", () => {
     table.setCell(0, 0, "x");
     table.deleteRow(0);
     expect(store.getSnapshot().table!.hidden.size).toBe(0);
+  });
+
+  it.each(["", "z"])("forgets the hidden value %o, so its chunk can leave", (value) => {
+    const { store, subject, table } = chunkedTable([parse("a|b"), parse("c|d")]);
+    subject.load(0);
+    subject.load(1);
+    store.dispatch(DocumentActions.insert(byteOffset(4), "x"));
+    table.insertColumn(1, { value: "q" });
+    table.setCell(1, 1, value);
+    table.deleteColumn(1);
+    store.dispatch(DocumentActions.delete(byteOffset(4), byteOffset(5)));
+    expect(subject.evict(1)).toBe(false);
+    store.dispatch(DocumentActions.historyClear());
+    expect(store.getSnapshot().table!.hidden.size).toBe(0);
+    expect(subject.evict(1)).toBe(true);
   });
 
   it("counts the values it keeps toward historyMaxBytes", () => {

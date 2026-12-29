@@ -92,10 +92,10 @@ The first read of a row scans it for delimiters. The result is kept in a `WeakMa
 
 Pass `table: {}` to a function that creates a store to edit the document as a table. The option is off by default, and stores without it work as before.
 
-- `content` must end with LF, or be empty. The first row sets the number of columns
+- `content` must end with LF, or be empty. It cannot hold a CR. The first row sets the number of columns
 - With `chunked: true`, pass `totalFileSize`. Declare every chunk with its line count, and the number of columns, in one `DECLARE_CHUNK_METADATA` before the first load. `createStreamingDocumentLoader` does this when its config has `columns`
 - `normalizeInsertedLineEndings: true` is rejected
-- `table.validateOnLoad` says when loaded text is checked. `"lazy"`, the default, checks a row when it is first read, which throws `TableFormatError` for a row that is not in the canonical form. `"eager"` checks everything on load. Use it for text that did not come from `planRowAlignedChunks`
+- `table.validateOnLoad` says when loaded text is checked. `"lazy"`, the default, checks a row when it is first read or changed by a table operation, which throws `TableFormatError` for a row that is not in the canonical form. Such a row cannot be deleted either. `"eager"` checks everything on load. Use it for text that did not come from `planRowAlignedChunks`
 
 `query.getColumnCount` reads the number of columns from the state, so it is known before any row loads.
 
@@ -108,7 +108,7 @@ Leave the option out to open the document as plain text. That works while the do
 A checkpoint of a store without `table` opens as a table when its text allows it.
 
 - The text as it is becomes the file, so rows and columns are named by their place in it
-- Undo works for text typed inside cells. A change that added or joined rows is dropped as stale history
+- Undo works for text typed inside cells. A change that added or joined rows, or that put text between two chunks, is dropped as stale history
 - With chunks, every chunk has to be declared with its line count, one chunk has to be loaded, and nobody may have edited them
 
 ### 5.2 Text edits
@@ -126,7 +126,7 @@ The reducer applies these checks whenever the state holds a table record (`state
 
 ### 5.3 Chunks
 
-Every chunk holds whole rows. A load is rejected, with a warning through the `logger`, when the bytes do not end with LF or do not hold the declared number of rows.
+Every chunk holds whole rows. A load is rejected, with a warning through the `logger`, when the bytes do not end with LF, hold a CR, or do not hold the declared number of rows. In a batch from `ensureLoadedMany`, only the chunks that are rejected fail.
 
 Text typed where chunks are missing goes into the row that follows the gap, whatever side the caret was on. It stays in that row when the missing chunks load.
 
@@ -147,7 +147,7 @@ Values are plain text, and the functions encode them. Row numbers are resident l
 
 A `RangeError` means that a row, column or cell does not exist. A `TableFormatError` means that a loaded row is not in the canonical form. Nothing changes in either case. Setting a cell to the text it holds is not an edit.
 
-The functions dispatch `APPLY_TABLE_CHANGES`, which names rows and columns by reference. It is JSON-serializable like every other action. Its text has to be encoded, and every operation in it needs a name of its own.
+The functions dispatch `APPLY_TABLE_CHANGES`, which names rows and columns by reference. It is JSON-serializable like every other action. Its text has to be what `encodeCell` returns, and every operation in it needs a name of its own.
 
 ### 6.1 Chunks that are not loaded
 
@@ -159,7 +159,7 @@ A chunk stays in memory while a row that was inserted between its rows is record
 
 History names the operation or the cell instead of the text it changed.
 
-- Undo leaves a cell alone when it no longer holds what the entry put there. An entry with nothing left to undo is dropped, and the next one is undone
+- Undo leaves a cell alone when it no longer holds what the entry put there. An entry with nothing left to undo is dropped, and the next one is undone. `history-drop` reports it before `history-change`
 - `APPLY_REMOTE` discards the text changes in history and keeps the operations and replaced cells
 - Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them
 - The selection in history names cells. When its cell is gone, the selection goes to the next column or row that is there

@@ -211,6 +211,32 @@ describe("table-change", () => {
   });
 });
 
+describe("history-drop", () => {
+  it("reports entries that undo passes over", () => {
+    const store = open("a|b");
+    const events: unknown[] = [];
+    store.addEventListener("history-drop", (e) =>
+      events.push([e.undoDropped, e.redoDropped, e.reason, e.grouped, e.origin!.types]),
+    );
+    store.addEventListener("history-change", ({ direction }) => events.push(direction));
+    store.table.setCell(0, 1, "x");
+    store.table.setCell(0, 0, "y");
+    store.dispatch(
+      DocumentActions.applyRemote([
+        { type: "delete", start: byteOffset(0), length: byteLength(1) },
+        { type: "insert", start: byteOffset(0), text: "z" },
+      ]),
+    );
+    store.dispatch(DocumentActions.undo());
+    expect(show(getText(store.getSnapshot().pieceTable, byteOffset(0), byteOffset(3)))).toBe("z|b");
+    const types = ["content-change", "table-change", "history-drop", "history-change"];
+    expect(events[0]).toEqual([1, 0, "stale", true, types.slice(1)]);
+    expect(events.slice(1)).toEqual(["undo"]);
+    store.dispatch(DocumentActions.redo());
+    expect(events.slice(2)).toEqual(["redo"]);
+  });
+});
+
 describe("content-change", () => {
   const rangesOf = (edit: (store: ReturnType<typeof open>) => void) => {
     const store = open("ab|cd ef|gh ij|kl");

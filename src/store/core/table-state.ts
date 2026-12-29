@@ -21,6 +21,7 @@ import type {
   TableColumn,
   TableState,
 } from "../../types/table.js";
+import { partitionPoint } from "./binary-search.js";
 import { LF, US } from "./cell-format.js";
 import { buildLoadedChunks, byteKey, keySpan, NO_CHUNK, type LoadedNode } from "./chunk-anchor.js";
 import { knownChunkCount } from "./chunk-layout.js";
@@ -193,32 +194,82 @@ export interface RowPlace {
   readonly linesBefore: number;
 }
 
-/** Find the row named `row`, or null when there is none. O(s) in the segments of its block. */
-export function findRowPlace(state: TableDocumentParts, row: RowRef): RowPlace | null {
-  const block = blockOfRow(state, row);
-  if (block === null) return null;
+/** A segment of a block, and the rows of the block before it (see `RowPlace`). */
+interface SegmentPlace {
+  readonly rows: RowSegment;
+  readonly segment: number;
+  readonly visible: boolean;
+  readonly resident: boolean;
+  readonly visibleBefore: number;
+  readonly linesBefore: number;
+}
+
+/** The segments of a block, for finding a row by its name or its line. */
+interface BlockIndex {
+  /** What the index depends on besides the segments. */
+  readonly operations: TableState["operations"];
+  readonly loaded: boolean;
+  /** By where their rows come from. Rows of one source keep their order. */
+  readonly bySource: ReadonlyMap<string | number, readonly SegmentPlace[]>;
+  /** Those whose rows have lines. */
+  readonly shown: readonly SegmentPlace[];
+}
+
+const blockIndexes = new WeakMap<readonly RowSegment[], BlockIndex>();
+
+/** O(s) in the segments of the block when the table changed since the last call. */
+function indexOfBlock(state: TableDocumentParts, block: number): BlockIndex {
+  const { chunked, chunkMap } = state.pieceTable;
+  const { operations, blocks } = state.table!;
+  const loaded = !chunked || chunkMap.has(block);
+  const segments = rowsOfBlock(state, block);
+  const known = blockIndexes.get(segments);
+  if (known?.operations === operations && known.loaded === loaded) return known;
+  const bySource = new Map<string | number, SegmentPlace[]>();
+  const shown: SegmentPlace[] = [];
   let visibleBefore = 0;
   let linesBefore = 0;
-  for (const [i, segment] of rowsOfBlock(state, block).entries()) {
-    const { first, count, deletedBy } = segment;
+  segments.forEach((rows, segment) => {
+    const { first, count, deletedBy } = rows;
     const visible = isVisible(state.table!, first, deletedBy);
-    const resident = isResident(state, segment);
-    const offset = row[1] - first[1];
-    if (first[0] === row[0] && offset >= 0 && offset < count) {
-      return {
-        block,
-        segment: i,
-        offset,
-        visible,
-        resident,
-        visibleBefore: visibleBefore + (visible ? offset : 0),
-        linesBefore: linesBefore + (visible && resident ? offset : 0),
-      };
-    }
+    const resident = isResident(state, rows);
+    const place = { rows, segment, visible, resident, visibleBefore, linesBefore };
+    const places = bySource.get(first[0]);
+    if (places === undefined) bySource.set(first[0], [place]);
+    else places.push(place);
     if (visible) visibleBefore += count;
-    if (visible && resident) linesBefore += count;
-  }
-  return null;
+    if (!visible || !resident) return;
+    shown.push(place);
+    linesBefore += count;
+  });
+  const index = { operations, loaded, bySource, shown };
+  if (blocks.has(block)) blockIndexes.set(segments, index);
+  return index;
+}
+
+/**
+ * Find the row named `row`, or null when there is none. O(log s) in the segments of
+ * its block, after a first call that reads them all.
+ */
+export function findRowPlace(state: TableDocumentParts, row: RowRef): RowPlace | null {
+  const block = blockOfRow(state, row);
+  const places = block === null ? undefined : indexOfBlock(state, block).bySource.get(row[0]);
+  if (places === undefined) return null;
+  const after = partitionPoint(places.length, (i) => places[i]!.rows.first[1] <= row[1]);
+  const place = places[after - 1];
+  if (place === undefined) return null;
+  const { rows, segment, visible, resident, visibleBefore, linesBefore } = place;
+  const offset = row[1] - rows.first[1];
+  if (offset >= rows.count) return null;
+  return {
+    block: block!,
+    segment,
+    offset,
+    visible,
+    resident,
+    visibleBefore: visibleBefore + (visible ? offset : 0),
+    linesBefore: linesBefore + (visible && resident ? offset : 0),
+  };
 }
 
 /** The line of the row named `row`, or null when it has none. */
@@ -241,18 +292,24 @@ export interface LineRun {
   readonly count: number;
 }
 
-/** The rows of `block` that have lines, in order. */
-export function* linesOfBlock(state: DocumentState, block: number): Generator<LineRun> {
-  let line = firstLineOfBlock(state, block);
-  for (const segment of rowsOfBlock(state, block)) {
-    const { first, count, deletedBy } = segment;
-    if (!isResident(state, segment) || !isVisible(state.table!, first, deletedBy)) continue;
-    yield { line, block, first, count };
-    line += count;
+/** The rows of `block` that have lines, in order. Skips those before line `from`. */
+export function* linesOfBlock(state: DocumentState, block: number, from = 0): Generator<LineRun> {
+  const start = firstLineOfBlock(state, block);
+  const { shown } = indexOfBlock(state, block);
+  const skipped = partitionPoint(shown.length, (i) => {
+    const { linesBefore, rows } = shown[i]!;
+    return start + linesBefore + rows.count <= from;
+  });
+  for (let i = skipped; i < shown.length; i++) {
+    const { linesBefore, rows } = shown[i]!;
+    yield { line: start + linesBefore, block, first: rows.first, count: rows.count };
   }
 }
 
-/** The names of `count` rows from `line` on. Fewer when the table ends first. */
+/**
+ * The names of `count` rows from `line` on. Fewer when the table ends first, or when
+ * the text has a line that is no row, as only a state made by hand does.
+ */
 export function* rowsFromLine(
   state: DocumentState,
   line: number,
@@ -265,14 +322,15 @@ export function* rowsFromLine(
     const start = lineStart(state, from);
     if (start >= pieceTable.totalLength || from >= lineIndex.lineCount) return;
     const block = pieceTable.chunked ? byteKey(pieceTable.root, start) + 1 : 0;
-    for (const run of linesOfBlock(state, block)) {
+    const before = from;
+    for (const run of linesOfBlock(state, block, from)) {
       const skipped = from - run.line;
-      if (skipped >= run.count) continue;
       const taken = Math.min(run.count - skipped, end - from);
       yield { line: from, block, first: rowAfter(run.first, skipped), count: taken };
       from += taken;
       if (from >= end) return;
     }
+    if (from === before) return;
   }
 }
 

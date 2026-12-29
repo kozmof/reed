@@ -70,6 +70,7 @@ import {
   anchorAt,
   changeReplayFailure,
   deferAnchorSelection,
+  extendEntrySummary,
   insertionKey,
   keepSameSelection,
   moveSelectionPastEdit,
@@ -688,6 +689,7 @@ function pushToGroup(
     older = rest;
     entry = makeEntry(open.selectionBefore);
     if (history.maxBytes !== undefined) extendEntrySize(entry, open, changes);
+    extendEntrySummary(entry, open, changes);
   }
   const extended = { ...history, group: Object.freeze({ ...group, changes: collected }) };
   return withState(state, { history: withUndoStack(extended, pstackPush(older, entry)) });

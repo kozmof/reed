@@ -30,7 +30,7 @@ import { byteOffset, byteLength, pieceID } from "../../types/branded.js";
 import type { ByteOffset, ByteLength, PieceID } from "../../types/branded.js";
 import { textEncoder } from "./encoding.js";
 import { emptyAttentionLayerState } from "./attention-state.js";
-import { canonicalFormProblem, LF, TableFormatError } from "./cell-format.js";
+import { CR, canonicalFormProblem, LF, TableFormatError } from "./cell-format.js";
 import { countFirstRowCells, createTableState } from "./table-state.js";
 import { GrowableBuffer } from "./growable-buffer.js";
 import {
@@ -818,6 +818,8 @@ function createTableFromBytes(
   if (bytes.length > 0 && bytes[bytes.length - 1] !== LF) {
     throw new TableFormatError("the content of a table must end with LF");
   }
+  // A CR is a line break too, so it would add lines that are no rows.
+  if (bytes.includes(CR)) throw new TableFormatError("the content of a table cannot hold a CR");
   const columns = countFirstRowCells(bytes);
   const found = validate ? canonicalFormProblem(bytes, columns) : null;
   if (found !== null) {

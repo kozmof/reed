@@ -113,10 +113,14 @@ function replayEntry(
  * redo and `state` is the input. `"applied"` means the top entry replayed.
  * `"dropped"` means it no longer replayed and was discarded together with the
  * entries that depend on it, so only history changed.
+ *
+ * `passedOver` holds the entries of a table that had nothing left to revert. They were
+ * discarded on the way to the one that was applied.
  */
 export interface HistoryStepResult {
   readonly outcome: "empty" | "applied" | "dropped";
   readonly state: DocumentState;
+  readonly passedOver?: readonly HistoryEntry[];
 }
 
 /**
@@ -161,6 +165,7 @@ function stepBack(state: DocumentState, direction: 1 | -1): HistoryStepResult {
   const to = direction < 0 ? "redoStack" : "undoStack";
   let rest = history[from];
   if (rest === null) return { outcome: "empty", state };
+  const passedOver: HistoryEntry[] = [];
 
   while (rest !== null) {
     const [top, older]: [HistoryEntry, HistoryState["undoStack"]] = pstackPop(rest);
@@ -171,13 +176,17 @@ function stepBack(state: DocumentState, direction: 1 | -1): HistoryStepResult {
       break;
     }
     const { entry } = replayed;
-    if (entry === null) continue;
+    if (entry === null) {
+      passedOver.push(top);
+      continue;
+    }
     const newState = withState(replayed.state, {
       history: Object.freeze({ ...history, [from]: older, [to]: pstackPush(history[to], entry) }),
     });
     const selection = direction < 0 ? entry.selectionBefore : entry.selectionAfter;
     return {
       outcome: "applied",
+      passedOver,
       state: withState(newState, {
         selection: keepSameSelection(state.selection, restoreSelection(newState, selection)),
         metadata: Object.freeze({ ...newState.metadata, isDirty: true }),

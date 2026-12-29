@@ -2939,3 +2939,36 @@ describe("ChunkManager batch commit", () => {
     manager.dispose();
   });
 });
+
+describe("ChunkManager with a table", () => {
+  const US = "\u001f";
+  const good = ["a", "b", "c"].map((name) => `${name}${US}1\n`);
+
+  it.each([
+    ["the wrong number of rows", "b\nx\n", "lazy", 2, "chunk 1 has 2 rows, but 1 are declared"],
+    ["a row with a missing cell", "bxx\n", "eager", 2, "Chunk 1 was fetched"],
+  ] as const)(
+    "loads the other chunks when one has %s",
+    async (_, bad, validateOnLoad, columns, message) => {
+      const warnings: string[] = [];
+      const store = createDocumentStore({
+        chunked: true,
+        totalFileSize: 12,
+        table: { validateOnLoad },
+        logger: { warn: (text: string) => warnings.push(text), error: () => {} },
+      });
+      store.dispatch(
+        DocumentActions.declareChunkMetadata(
+          good.map((text, chunkIndex) => ({ chunkIndex, byteLength: text.length, lineCount: 1 })),
+          columns,
+        ),
+      );
+      const manager = createChunkManager(store, makeLoader({ 0: good[0]!, 1: bad, 2: good[2]! }));
+      await expect(manager.ensureLoadedMany([0, 1, 2])).rejects.toThrow(message);
+      expect([...store.getSnapshot().pieceTable.chunkMap.keys()].sort()).toEqual([0, 2]);
+      expect(warnings.at(-1)).toContain("chunk 1");
+      await expect(manager.ensureLoaded(1)).rejects.toThrow(message);
+      manager.dispose();
+    },
+  );
+});

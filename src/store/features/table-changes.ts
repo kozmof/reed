@@ -42,8 +42,15 @@ import type {
   TableState,
 } from "../../types/table.js";
 import { rowOfTable, type TableRow } from "../core/cell-index.js";
-import { CELL_DELIMITER, isCellText, LF, US } from "../core/cell-format.js";
-import { asFittedKey, loadedSumAtOrBelow } from "../core/chunk-anchor.js";
+import {
+  canonicalFormProblem,
+  CELL_DELIMITER,
+  isEncodedCell,
+  LF,
+  TableFormatError,
+  US,
+} from "../core/cell-format.js";
+import { asFittedKey, byteKey, loadedSumAtOrBelow } from "../core/chunk-anchor.js";
 import { decodedCharLength } from "../core/decoded-metrics.js";
 import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
 import { changeLineLengthsLazy, type LineLengthChange } from "../core/line-index.js";
@@ -190,6 +197,8 @@ class HiddenEditor {
   >();
   /** Bytes of the values that were hidden, less those that came back. */
   kept = 0;
+  /** How many values came back. They can be empty. */
+  taken = 0;
 
   constructor({ hidden }: TableState) {
     this.#blocks = new Map(hidden);
@@ -226,6 +235,7 @@ class HiddenEditor {
     const found = rows.get(key);
     if (found !== undefined) {
       rows.delete(key);
+      this.taken++;
       this.kept -= utf8ByteLength(found.text);
     }
     return found;
@@ -238,6 +248,7 @@ class HiddenEditor {
     const found = cells.get(key);
     if (found !== undefined) {
       cells.delete(key);
+      this.taken++;
       this.kept -= utf8ByteLength(found.text);
     }
     return found?.text;
@@ -293,7 +304,12 @@ function toggleOperation(state: DocumentState, id: string): Step {
     : toggleRows(state, next, operation);
 }
 
-/** Bring rows that `operation` inserted or deleted in line with `next`. */
+/**
+ * Bring rows that `operation` inserted or deleted in line with `next`.
+ *
+ * @throws TableFormatError when a row to hide is not in the canonical form, since its
+ * text could not be told apart by column
+ */
 function toggleRows(state: DocumentState, next: TableState, operation: TableOperation): Step {
   const table = tableOf(state);
   const columns = table.visibleColumns;
@@ -331,6 +347,10 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
       } else {
         const end = lineStart(text, line + count);
         const bytes = getBytes(text.pieceTable, byteOffset(start), byteOffset(end));
+        const found = canonicalFormProblem(bytes, columns.length);
+        if (found !== null) {
+          throw new TableFormatError(`row ${line + found.row} is not valid: ${found.problem}`);
+        }
         let from = 0;
         for (let i = 0; i < count; i++) {
           const row = rowAfter(first, i);
@@ -608,7 +628,7 @@ function assertCount(count: number, what: string): void {
 }
 
 function assertCellText(text: string): void {
-  if (!isCellText(text)) {
+  if (!isEncodedCell(text)) {
     throw new RangeError(`not the text of a cell: ${JSON.stringify(text)}. Encode the value first`);
   }
 }
@@ -705,51 +725,71 @@ function insertRows(state: DocumentState, change: RowInsertChange): TableDocumen
 }
 
 function deleteRows(state: DocumentState, { id, rows }: RowDeleteChange): TableDocument {
-  let table = tableOf(state);
+  const table = tableOf(state);
   if (rows.length === 0) throw new RangeError("no rows to delete");
-  for (const { first, count } of rows) {
-    assertCount(count, "the number of rows to delete");
-    const block = blockOfRow({ ...state, table }, first);
-    let found = 0;
+  const byBlock = new Map<number, Map<string | number, RowRange[]>>();
+  const reject = (row: RowRef): never => {
+    throw new RangeError(`rows from ${String(row)} are not in the text, or are listed twice`);
+  };
+  for (const range of rows) {
+    assertCount(range.count, "the number of rows to delete");
+    const [source] = range.first;
+    const block = blockOfRow(state, range.first) ?? reject(range.first);
+    const bySource = byBlock.get(block) ?? new Map<string | number, RowRange[]>();
+    byBlock.set(block, bySource);
+    const ranges = bySource.get(source);
+    if (ranges === undefined) bySource.set(source, [range]);
+    else ranges.push(range);
+  }
+  const blocks = new Map(table.blocks);
+  for (const [block, bySource] of byBlock) {
+    for (const ranges of bySource.values()) {
+      ranges.sort((a, b) => a.first[1] - b.first[1]);
+      ranges.forEach(({ first }, i) => {
+        const before = ranges[i - 1];
+        if (before !== undefined && before.first[1] + before.count > first[1]) reject(first);
+      });
+    }
+    // Segments of one source are in the order of their rows, as the ranges are now.
+    const next = new Map<string | number, number>();
     const segments: RowSegment[] = [];
-    for (const segment of block === null ? [] : rowsOfBlock({ ...state, table }, block)) {
-      const { deletedBy } = segment;
-      const start = first[1] - segment.first[1];
-      const from = Math.max(0, start);
-      const to = Math.min(segment.count, start + count);
-      if (segment.first[0] !== first[0] || from >= to) {
-        segments.push(segment);
-        continue;
-      }
-      if (
-        !isResident(state, segment) ||
-        deletedBy.includes(id) ||
-        !isVisible(table, segment.first, deletedBy)
-      ) {
-        break;
-      }
-      found += to - from;
-      const part = (begin: number, end: number, by: readonly string[]) => {
-        if (begin >= end) return;
-        const start = rowAfter(segment.first, begin);
-        segments.push({ first: start, count: end - begin, deletedBy: Object.freeze(by) });
+    for (const segment of rowsOfBlock(state, block)) {
+      const { first, count, deletedBy } = segment;
+      const [source, start] = first;
+      const ranges = bySource.get(source) ?? [];
+      const end = start + count;
+      const part = (from: number, to: number, by: readonly string[]) => {
+        if (from >= to) return;
+        const row = rowAfter(first, from - start);
+        segments.push({ first: row, count: to - from, deletedBy: by });
       };
-      part(0, from, deletedBy);
-      part(from, to, [...deletedBy, id]);
-      part(to, segment.count, deletedBy);
+      let i = next.get(source) ?? 0;
+      let from = start;
+      for (; i < ranges.length && ranges[i]!.first[1] < end; i++) {
+        const range = ranges[i]!;
+        if (!isResident(state, segment) || !isVisible(table, first, deletedBy)) reject(range.first);
+        const last = range.first[1] + range.count;
+        const at = Math.max(from, range.first[1]);
+        part(from, at, deletedBy);
+        part(at, Math.min(last, end), Object.freeze([...deletedBy, id]));
+        from = Math.min(last, end);
+        // The rest of the range is in the next segment.
+        if (last > end) break;
+      }
+      next.set(source, i);
+      if (from === start) segments.push(segment);
+      else part(from, end, deletedBy);
     }
-    if (found !== count) {
-      throw new RangeError(`rows from ${String(first)} are not in the text, or are listed twice`);
+    for (const [source, ranges] of bySource) {
+      const left = ranges[next.get(source) ?? 0];
+      if (left !== undefined) reject(left.first);
     }
-    table = {
-      ...table,
-      ...withBlock(table, block!, segments),
-    };
+    blocks.set(block, Object.freeze(segments.map((segment) => Object.freeze(segment))));
   }
   return addOperation(
     state,
     { id, block: 0, rows: Object.freeze(rows.map(copyRange)), columns: [] },
-    { blocks: table.blocks },
+    { blocks: asReadonlyMap(blocks) },
   );
 }
 
@@ -976,7 +1016,8 @@ export interface ReplayedEntry {
  * Undo or redo a text change of a table, which only changes text inside a cell.
  *
  * @throws StaleHistoryChangeError when it does not, as for history from before the
- * document was opened as a table
+ * document was opened as a table. Text could be typed between two chunks then, where
+ * it is part of no row.
  */
 export function replayCellText(
   state: DocumentState,
@@ -992,6 +1033,15 @@ export function replayCellText(
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       throw new StaleHistoryChangeError(error.message);
+    }
+    // All text of a row has the same key. A cell ends before the LF of its row.
+    const { chunked, root } = state.pieceTable;
+    if (
+      chunked &&
+      end < state.pieceTable.totalLength &&
+      byteKey(root, end) !== applied.afterChunk
+    ) {
+      throw new StaleHistoryChangeError("the text is not next to the row it would go into");
     }
   }
   return applyChange(state, applied);
@@ -1105,18 +1155,16 @@ export function discardHiddenValues(
   const hidden = new HiddenEditor(table);
   for (const [block, { rows, cells }] of table.hidden) {
     const segments = rowsOfBlock(next, block);
-    const rowIsGone = (row: RowRef): boolean =>
-      segments.some(
-        ({ first, count, deletedBy }) =>
-          first[0] === row[0] &&
-          row[1] >= first[1] &&
-          row[1] < first[1] + count &&
-          isGone(first, deletedBy),
-      );
+    const rowIsGone = (row: RowRef): boolean => {
+      const place = findRowPlace(next, row);
+      if (place === null) return false;
+      const { first, deletedBy } = segments[place.segment]!;
+      return isGone(first, deletedBy);
+    };
     for (const { row } of rows.values()) if (rowIsGone(row)) hidden.takeRow(block, row);
     for (const { row, column } of cells.values()) {
       if (goneColumns.has(String(column)) || rowIsGone(row)) hidden.takeCell(block, row, column);
     }
   }
-  return hidden.kept === 0 ? next : withTable(next, { hidden: hidden.finish() });
+  return hidden.taken === 0 ? next : withTable(next, { hidden: hidden.finish() });
 }

@@ -1291,29 +1291,46 @@ function combineSummaries(a: ChangeSummary, b: ChangeSummary): ChangeSummary {
   };
 }
 
+/** Add `change` to `summary`, in place. */
+function addToSummary(
+  summary: { -readonly [K in keyof ChangeSummary]: ChangeSummary[K] },
+  change: HistoryChange,
+): void {
+  const include = (key: number) => {
+    summary.minKey = Math.min(summary.minKey, key);
+    summary.maxKey = Math.max(summary.maxKey, key);
+  };
+  if (isTextChange(change)) include(change.afterChunk);
+  else {
+    if (change.type === "operation") summary.operations++;
+    for (const [key] of change.keyDeltas) include(key);
+  }
+  summary.delta += changeDelta(change);
+}
+
 function entrySummary(entry: HistoryEntry): ChangeSummary {
-  let summary = entrySummaryCache.get(entry);
-  if (summary !== undefined) return summary;
-  let minKey = Infinity;
-  let maxKey = -Infinity;
-  let delta = 0;
-  let operations = 0;
-  forEachHistoryChange(entry, (change) => {
-    if (isTextChange(change)) {
-      minKey = Math.min(minKey, change.afterChunk);
-      maxKey = Math.max(maxKey, change.afterChunk);
-    } else {
-      if (change.type === "operation") operations++;
-      for (const [key] of change.keyDeltas) {
-        minKey = Math.min(minKey, key);
-        maxKey = Math.max(maxKey, key);
-      }
-    }
-    delta += changeDelta(change);
-  });
-  summary = { minKey, maxKey, delta, operations };
+  const known = entrySummaryCache.get(entry);
+  if (known !== undefined) return known;
+  const summary = { ...EMPTY_SUMMARY };
+  forEachHistoryChange(entry, (change) => addToSummary(summary, change));
   entrySummaryCache.set(entry, summary);
   return summary;
+}
+
+/**
+ * Keep the summary of `entry`, which holds the changes of `base` and then `added`, when
+ * that of `base` is known, so that a group entry is not read again each time it grows.
+ */
+export function extendEntrySummary(
+  entry: HistoryEntry,
+  base: HistoryEntry,
+  added: readonly HistoryChange[],
+): void {
+  const known = entrySummaryCache.get(base);
+  if (known === undefined) return;
+  const summary = { ...known };
+  for (const change of added) addToSummary(summary, change);
+  entrySummaryCache.set(entry, summary);
 }
 
 /** Summary of every change in the subtree rooted at `node`. */

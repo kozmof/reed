@@ -66,6 +66,7 @@ describe("creating a table store", () => {
 
   it.each([
     [{ content: "a" }, TableFormatError],
+    [{ content: "a\rb\nc\n" }, /cannot hold a CR/],
     [{ normalizeInsertedLineEndings: true }, /cannot be combined/],
     [{ chunked: true }, /requires totalFileSize/],
     [{ table: { validateOnLoad: "never" } }, /'lazy' or 'eager'/],
@@ -79,7 +80,6 @@ describe("creating a table store", () => {
   it("checks the content at once only with validateOnLoad: eager", () => {
     for (const [text, problem] of [
       ["a|b\nc\n", "row 1 is not valid: it has 1 cells in a table of 2 columns"],
-      ["a\r\n", "row 0 is not valid: it holds a CR"],
       ["a\n~x\n", "row 1 is not valid: it holds an unknown escape"],
       ["~\n", "row 0 is not valid: it holds an unknown escape"],
     ] as const) {

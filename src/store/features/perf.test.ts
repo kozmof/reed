@@ -11,7 +11,11 @@
  */
 
 import { describe, it, expect, beforeAll } from "vitest";
-import { createDocumentStore, createDocumentStoreFromCheckpoint } from "./store.js";
+import {
+  createDocumentStore,
+  createDocumentStoreFromCheckpoint,
+  withTransaction,
+} from "./store.js";
 import { createCheckpoint, encodeCheckpoint, decodeCheckpoint } from "./checkpoint.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
 import { createInitialState, withLineIndexState } from "../core/state.js";
@@ -374,23 +378,6 @@ describe("Edits via store.dispatch", () => {
     }, ITERS);
     assertPerf(`midpoint insert × ${ITERS}`, ms, 500, ITERS);
     expect(store.getSnapshot().pieceTable.totalLength).toBe(content_md.length + ITERS);
-  });
-
-  it.each([1_000, 10_000])("200 inserts with %i attentions", (count) => {
-    const ITERS = 200;
-    const store = createDocumentStore({ content: content_sm });
-    const rng = makeDeterministicRng(43);
-    const position = () => Math.floor(rng() * (content_sm.length - 50));
-    for (let i = 0; i < count; i++) {
-      const start = position();
-      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 20)));
-    }
-    const ms = bench(() => {
-      store.dispatch(DocumentActions.insert(byteOffset(position()), "x"));
-    }, ITERS);
-    assertPerf(`insert × ${ITERS}, ${count} attentions`, ms, 3_000, ITERS);
-    expect(store.getSnapshot().attention.attentions.size).toBe(count);
-    store.dispose();
   });
 
   it("1 000 random-position single-byte deletes", () => {
@@ -921,6 +908,62 @@ describe("Checkpoint capture and restore", () => {
 
     assertPerf(`encode + decode (${LINES_MD.toLocaleString()} lines)`, ms, 1_000);
     expect(decodeCheckpoint(json).lineIndex.lineCount).toBe(state.lineIndex.lineCount);
+    store.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Attentions and tables
+// ---------------------------------------------------------------------------
+
+describe("Attentions and tables", () => {
+  it.each([1_000, 10_000])("200 inserts with %i attentions", (count) => {
+    const ITERS = 200;
+    const store = createDocumentStore({ content: content_sm });
+    const rng = makeDeterministicRng(43);
+    const position = () => Math.floor(rng() * (content_sm.length - 50));
+    for (let i = 0; i < count; i++) {
+      const start = position();
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 20)));
+    }
+    const ms = bench(() => {
+      store.dispatch(DocumentActions.insert(byteOffset(position()), "x"));
+    }, ITERS);
+    assertPerf(`insert × ${ITERS}, ${count} attentions`, ms, 3_000, ITERS);
+    expect(store.getSnapshot().attention.attentions.size).toBe(count);
+    store.dispose();
+  });
+
+  it("pastes into 6 000 rows between deleted ones, and edits each in one group", () => {
+    const rows = 12_000;
+    const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });
+    const every = (rest: number) =>
+      Array.from({ length: rows / 2 }, (_, i) => ({
+        first: [0, 2 * i + rest] as const,
+        count: 1,
+      }));
+    store.table.setCell(1, 0, "edited");
+    const deleteMs = bench(() => {
+      store.dispatch(
+        DocumentActions.applyTableChanges([{ type: "row-delete", id: "odd", rows: every(1) }]),
+      );
+    });
+    assertPerf("delete every other row", deleteMs, 1_500);
+    const pasteMs = bench(() => {
+      store.table.pasteCells(0, 0, new Array(rows / 2).fill(["x"]));
+    });
+    assertPerf("paste between deleted rows", pasteMs, 1_000);
+    const groupMs = bench(() => {
+      withTransaction(
+        store,
+        () => {
+          for (let row = 0; row < rows / 2; row++) store.table.setCell(row, 1, "y");
+        },
+        { groupHistory: true },
+      );
+    });
+    assertPerf("set cells one by one in a group", groupMs, 2_000);
+    expect(query.getCellText(store.getSnapshot(), rows / 2 - 1, 1)).toBe("y");
     store.dispose();
   });
 });

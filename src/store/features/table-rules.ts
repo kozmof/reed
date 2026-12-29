@@ -90,7 +90,7 @@ export function tableDeclarationProblem(
  * canonical form of each row, which `chunkFormatProblem` checks.
  */
 export function tableChunkProblem(
-  { table, pieceTable }: DocumentState,
+  { table, pieceTable }: Pick<DocumentState, "table" | "pieceTable">,
   chunkIndex: number,
   data: Uint8Array,
 ): string | null {

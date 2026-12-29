@@ -34,6 +34,7 @@ import {
   MAX_OBSERVER_REENTRANT_STEPS,
   reportCaughtError,
 } from "./diagnostics.js";
+import { getRedoCount, getUndoCount } from "./history.js";
 import type { DocumentTransition } from "./reducer.js";
 import { changesTable, tableChanges } from "./table-events.js";
 
@@ -266,7 +267,12 @@ export function withEvents(
     // no bytes, so the reducer's transition says which it was.
     if (historyDropped !== null) {
       prepare("history-drop", createHistoryDropEvent(prevState, nextState, historyDropped, origin));
-    } else if (action.type === "UNDO" || action.type === "REDO") {
+    }
+    // In a table, one step can drop entries and then replay the next, which it moves to
+    // the other stack.
+    const isStep = action.type === "UNDO" || action.type === "REDO";
+    const countOther = action.type === "UNDO" ? getRedoCount : getUndoCount;
+    if (isStep && (historyDropped === null || countOther(nextState) > countOther(prevState))) {
       prepare(
         "history-change",
         createHistoryChangeEvent(

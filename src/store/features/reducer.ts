@@ -22,6 +22,7 @@ import {
   clearHistory,
   clearTextHistory,
   describeHistoryLoss,
+  describePassedOver,
   endGroupEntry,
   limitLossOf,
   type HistoryDropReason,
@@ -110,7 +111,7 @@ function setSelection(state: DocumentState, ranges: readonly SelectionRange[]): 
  * A state transition, and the history it discarded without undoing or
  * redoing it, or null. That is history an eviction discarded with the chunks
  * its entries point into, the stale entries an UNDO or REDO dropped instead of
- * replaying one, the stacks APPLY_REMOTE and HISTORY_CLEAR cleared, and what an
+ * replaying one or passed over on the way to one, the stacks APPLY_REMOTE and HISTORY_CLEAR cleared, and what an
  * edit discarded at the history limits (see `withUndoStack`). The
  * event layer reports it as `history-drop`, and the store warns of the history
  * an EVICT_CHUNKS discarded. An entry that changes no bytes leaves the
@@ -166,7 +167,9 @@ function stepHistory(state: DocumentState, type: "UNDO" | "REDO"): DocumentTrans
   return {
     state: withState(step.state, { revision: nextRevision }),
     historyDropped:
-      step.outcome === "dropped" ? historyLoss(from.history, step.state.history, "stale") : null,
+      step.outcome === "dropped"
+        ? historyLoss(from.history, step.state.history, "stale")
+        : describePassedOver(step.passedOver ?? [], type),
     chunkRejected: null,
   };
 }

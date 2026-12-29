@@ -112,6 +112,11 @@ export function isCellText(text: string): boolean {
   return Array.from(text.matchAll(ESCAPE_PAIR)).every(([, letter]) => UNESCAPED.has(letter!));
 }
 
+/** Whether `encodeCell` can return `text`. Unlike `isCellText`, rejects lone surrogates. */
+export function isEncodedCell(text: string): boolean {
+  return isCellText(text) && text.search(LONE_SURROGATE) < 0;
+}
+
 /**
  * The text that stands for `value` in a table document. Most values stay as they
  * are. A surrogate without its pair becomes U+FFFD, since UTF-8 cannot hold it.

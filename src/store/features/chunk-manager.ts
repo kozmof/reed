@@ -25,6 +25,7 @@ import {
   loadedChunkBytes,
 } from "./chunk-actions.js";
 import { reportCaughtError, warnSafely, withEvictionWarnSink } from "./diagnostics.js";
+import { tableChunkProblem } from "./table-rules.js";
 
 // =============================================================================
 // Public interfaces
@@ -1107,7 +1108,9 @@ export function createChunkManager(
    * Each chunk's bytes are checked against the document as it is now, since
    * it may have changed since the fetch, such as with DECLARE_CHUNK_METADATA,
    * and LOAD_CHUNKS loads every chunk or none: a chunk that fails the check
-   * fails alone. A chunk not resident after dispatch fails too, whether the
+   * fails alone. When the store refuses a batch for a reason it alone knows, such
+   * as a row that is not valid, its chunks load one by one. A chunk not resident
+   * after dispatch fails too, whether the
    * store refused the load or a listener the load notified evicted it, so a
    * load that succeeds always leaves its chunk in memory, as `ensureLoaded`
    * promises. A state change alone does not show the load took effect: a
@@ -1153,17 +1156,28 @@ export function createChunkManager(
     } finally {
       unsubscribe();
     }
-    const after = store.getSnapshot().pieceTable.chunkMap;
-    for (const { chunkIndex } of valid) {
+    const current = store.getSnapshot();
+    const after = current.pieceTable.chunkMap;
+    if (valid.length > 1 && after === before && notifications === 0) {
+      for (const chunk of valid) {
+        for (const [chunkIndex, error] of commitLoads([chunk], batch, protectedChunks)) {
+          fail(chunkIndex, error);
+        }
+      }
+      return failures ?? NO_FAILURES;
+    }
+    for (const { chunkIndex, data } of valid) {
       if (after.has(chunkIndex)) {
         adoptLoaded(chunkIndex, before);
         continue;
       }
+      const problem = tableChunkProblem(current, chunkIndex, data);
       fail(
         chunkIndex,
         new Error(
           after === before || notifications < 2
-            ? `Chunk ${chunkIndex} was fetched but the store did not load it on ${action.type} dispatch`
+            ? `Chunk ${chunkIndex} was fetched but the store did not load it on ${action.type} dispatch` +
+                (problem === null ? "" : `: ${problem}`)
             : `Chunk ${chunkIndex} was fetched and dispatched with ${action.type}, but was not in memory afterwards: the store refused it, or a store listener evicted it`,
         ),
       );

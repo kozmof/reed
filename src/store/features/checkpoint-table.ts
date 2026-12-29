@@ -374,10 +374,8 @@ export class TableReader {
     const original = unwrapReadonlyUint8Array(pieceTable.originalBuffer);
     let fileRows = 0;
     if (!chunked) {
-      // Text with a CR opens as well when nothing checks it, and has a line for each.
-      for (let i = 0; i < original.length; i++) {
-        if (original[i] === LF || (original[i] === CR && original[i + 1] !== LF)) fileRows++;
-      }
+      if (original.includes(CR)) fail("MALFORMED", "the file of a table holds a CR");
+      for (const byte of original) if (byte === LF) fileRows++;
       if (this.#fileColumns !== countFirstRowCells(original)) {
         fail("MALFORMED", "table.fileColumns is not the number of cells in the first row");
       }
@@ -506,6 +504,8 @@ export class TableReader {
     if (line !== lineIndex.lineCount - 1 || lineStart(state, line) !== pieceTable.totalLength) {
       fail("MALFORMED", `the text does not have ${line} rows that end with LF`);
     }
+    const text = getBytes(pieceTable, byteOffset(0), byteOffset(pieceTable.totalLength));
+    if (text.includes(CR)) fail("MALFORMED", "the text of a table holds a CR");
   }
 
   #readHidden(state: TableDocumentParts): Map<number, HiddenValues> {

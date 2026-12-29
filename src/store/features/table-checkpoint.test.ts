@@ -146,7 +146,7 @@ describe("a restored table", () => {
   });
 
   it("keeps rows that are not valid, as the store did", () => {
-    const content = `a${US}b\r\nc\n`;
+    const content = `a${US}b\nc\n`;
     const restored = restoreTable(save(createDocumentStore({ ...CONFIG, content, table: {} })));
     expect(textOf(restored.getSnapshot())).toBe(content);
     expect(() => query.getCellText(restored.getSnapshot(), 1, 0)).toThrow(TableFormatError);
@@ -161,14 +161,38 @@ describe("a restored table", () => {
     expect(getRedoCount(restoreTable(save(store)).getSnapshot())).toBe(1);
   });
 
+  it("does not open when typed text holds a CR", () => {
+    const store = wholeTable("a|b c|d");
+    store.dispatch(DocumentActions.insert(byteOffset(3), "x"));
+    const checkpoint = JSON.parse(JSON.stringify(save(store)));
+    expect(atob(checkpoint.pieceTable.addBuffer)).toBe("x");
+    checkpoint.pieceTable.addBuffer = btoa("\r");
+    expect(failure(() => restoreTable(checkpoint)).message).toContain("text of a table holds a CR");
+  });
+
+  it("saves a table after a row that is not valid was not deleted", () => {
+    const store = wholeTable("a|b c e|f");
+    store.dispatch(DocumentActions.insert(byteOffset(4), "z"));
+    expect(() => store.table.deleteRow(1)).toThrow(TableFormatError);
+    store.table.deleteRow(2);
+    expect(show(restoreTable(save(store)))).toBe("a|b zc");
+  });
+
   it("checks all of its text with validateOnLoad: eager", () => {
     const eager = (checkpoint: unknown) => () =>
       createDocumentStoreFromCheckpoint(checkpoint, { table: { validateOnLoad: "eager" } });
     expect(failure(eager(save(wholeTable("a|b c")))).message).toContain("row 1 of the file");
     // Undo can bring back a row that is hidden now.
-    const hidden = wholeTable("a|b c");
+    const hidden = wholeTable("a|b c|d");
     hidden.table.deleteRow(1);
-    expect(failure(eager(save(hidden))).message).toContain("row 1 of the file");
+    const file = (text: string) => {
+      const checkpoint = JSON.parse(JSON.stringify(save(hidden)));
+      checkpoint.pieceTable.originalBuffer = btoa(toText(text));
+      return checkpoint;
+    };
+    expect(eager(file("a|b c|d"))).not.toThrow();
+    expect(failure(eager(file("a|b cxd"))).message).toContain("row 1 of the file");
+    expect(failure(() => restoreTable(file("a|b c\rd"))).message).toContain("holds a CR");
 
     const store = chunkedTable();
     const bad = CHUNKS[0]!.map((byte) => (byte === 0x1f ? 0x78 : byte));
@@ -327,6 +351,20 @@ describe("a document that was not a table", () => {
     expect(show(undeclared)).toBe("a0|b0");
   });
 
+  it("drops history of text between chunks that belongs to no row", () => {
+    const store = chunked();
+    load(store, 0, 2);
+    store.dispatch(DocumentActions.setSelection([{ anchor: byteOffset(6), head: byteOffset(6) }]));
+    store.dispatch(DocumentActions.insert(byteOffset(6), "x"));
+    store.dispatch(DocumentActions.undo());
+    const restored = restoreTable(save(store));
+    expect(getRedoCount(restored.getSnapshot())).toBe(1);
+    restored.dispatch(DocumentActions.redo());
+    expect(show(restored)).toBe("a0|b0 a3|b3");
+    expect(getRedoCount(restored.getSnapshot())).toBe(0);
+    expect(query.getRowRef(restored.getSnapshot(), 1)).toEqual([2, 0]);
+  });
+
   it("does not open when its text is not a table", () => {
     expect(problem(plain("a"))).toContain("does not end with LF");
     expect(problem(plain("a\r\n"))).toContain("holds a CR");
@@ -369,6 +407,112 @@ describe("a document that was not a table", () => {
     expect(problem(partial)).toContain("every chunk declared");
     const loose = createDocumentStore({ ...CONFIG, chunked: true });
     expect(problem(loose)).toContain("requires totalFileSize");
+  });
+});
+
+/** Random edits that a table does not always allow, on states a store can hold. */
+describe("random tables that were not made as tables", { timeout: 30_000 }, () => {
+  // Each run saves and restores the table many times.
+  const runs = Math.ceil(RUNS / 4);
+  const same = (actual: unknown, expected: unknown, what: string) => {
+    const [a, b] = [JSON.stringify(actual), JSON.stringify(expected)];
+    if (a !== b) throw new Error(`${what}: expected ${b} but got ${a}`);
+  };
+  /** Every row has a name that leads back to it. */
+  const checkRows = (store: ReconcilableDocumentStore, what: string) => {
+    const state = store.getSnapshot();
+    const { resident } = query.getRowCount(state);
+    same(textOf(state).split("\n").length - 1, resident, `${what}, rows`);
+    for (let row = 0; row < resident; row++) {
+      const ref = query.getRowRef(state, row);
+      if (ref === null) throw new Error(`${what}: row ${row} has no name`);
+      same((query.findRow(state, ref) as { row?: number }).row, row, `${what}, row ${row}`);
+    }
+  };
+  type Table = ReturnType<typeof restoreTable>;
+  const editTable = (store: Table, pick: (low: number, high: number) => number) => {
+    const state = store.getSnapshot();
+    const rows = query.getRowCount(state).resident;
+    const columns = query.getColumnCount(state);
+    const row = pick(0, Math.max(0, rows - 1));
+    const kind = pick(0, 7);
+    if (kind === 0) store.table.deleteRow(row, pick(1, 2));
+    else if (kind === 1) store.table.insertRow(row, ["n"], { side: "after" });
+    else if (kind === 2) store.table.insertColumn(pick(0, columns), { value: "v" });
+    else if (kind === 3) store.table.deleteColumn(pick(0, columns - 1));
+    else if (kind === 4) store.table.setCell(row, pick(0, columns - 1), ["", "s"][pick(0, 1)]!);
+    else if (kind === 5) store.dispatch(DocumentActions.redo());
+    else if (kind === 6) store.dispatch(DocumentActions.undo());
+    else {
+      const start = pick(0, state.pieceTable.totalLength);
+      store.dispatch(DocumentActions.insert(byteOffset(start), "t"));
+    }
+  };
+  /** Edit `store`. An edit that throws changes nothing, and every state can be saved. */
+  const run = (opened: Table, pick: (low: number, high: number) => number, what: string) => {
+    let store = opened;
+    for (let step = 0; step < 15; step++) {
+      const before = store.getSnapshot();
+      try {
+        editTable(store, pick);
+      } catch (error) {
+        if (!(error instanceof RangeError || error instanceof TableFormatError)) throw error;
+        if (store.getSnapshot() !== before) throw new Error(`${what}: changed and threw`);
+      }
+      checkRows(store, `${what}, step ${step}`);
+      const restored = restoreTable(save(store));
+      same(show(restored), show(store), `${what}, step ${step}, restored`);
+      if (step % 5 === 4) store = restored;
+    }
+    return store;
+  };
+
+  it("work with rows that are not valid", () => {
+    for (let seed = FIRST; seed < FIRST + runs; seed++) {
+      const rng = makeDeterministicRng(seed);
+      const pick = (low: number, high: number) => randomInt(rng, low, high);
+      const row = () => (rng() < 0.2 ? ["c", "a|b|c", "a|\u0010x"][pick(0, 2)]! : "a|b");
+      const rows = ["a|b", ...Array.from({ length: pick(1, 5) }, row)].join(" ");
+      const store = run(wholeTable(rows), pick, `seed ${seed}`);
+      while (getUndoCount(store.getSnapshot()) > 0) store.dispatch(DocumentActions.undo());
+      same(show(store), toText(rows).replaceAll(US, "|").replaceAll("\n", " ").trimEnd(), "undone");
+    }
+  });
+
+  it("work with history from before, whatever is loaded", () => {
+    let opened = 0;
+    for (let seed = FIRST; seed < FIRST + runs; seed++) {
+      const rng = makeDeterministicRng(seed);
+      const pick = (low: number, high: number) => randomInt(rng, low, high);
+      const plain = createDocumentStore(CHUNK_CONFIG);
+      plain.dispatch(DocumentActions.declareChunkMetadata(METADATA));
+      load(plain, pick(0, 2));
+      for (let i = 0; i < 8; i++) {
+        const state = plain.getSnapshot();
+        const end = state.pieceTable.totalLength;
+        const at = byteOffset(rng() < 0.5 ? 6 * pick(0, Math.floor(end / 6)) : pick(0, end));
+        const kind = pick(0, 4);
+        if (kind === 0) load(plain, pick(0, 2));
+        else if (kind === 1) plain.dispatch(DocumentActions.undo());
+        else if (kind === 2)
+          plain.dispatch(DocumentActions.setSelection([{ anchor: at, head: at }]));
+        else if (kind === 3 && at < end) {
+          plain.dispatch(DocumentActions.delete(at, byteOffset(at + 1)));
+        } else plain.dispatch(DocumentActions.insert(at, ["x", "|", "\n"][pick(0, 2)]!));
+      }
+      while (getUndoCount(plain.getSnapshot()) > 0) plain.dispatch(DocumentActions.undo());
+      let restored: Table;
+      try {
+        restored = restoreTable(save(plain));
+      } catch (error) {
+        // Undoing a delete leaves the chunk edited.
+        if (error instanceof CheckpointError && /was edited/.test(error.message)) continue;
+        throw error;
+      }
+      opened++;
+      run(restored, pick, `seed ${seed}`);
+    }
+    expect(opened).toBeGreaterThan(runs / 4);
   });
 });
 
