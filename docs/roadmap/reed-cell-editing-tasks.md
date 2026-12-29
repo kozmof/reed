@@ -140,7 +140,7 @@ Canonical form and conversion
 
 - [x] Add the delimiter constants and the encode and decode functions (§A.2.2)
 - [x] Add `planRowAlignedChunks` (§A.2.4)
-- [ ] Add `exportTable` (§A.2.4), once recorded column operations exist
+- [x] Add `exportTable` (§A.2.4)
 
 Cell index and reads
 

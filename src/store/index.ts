@@ -192,6 +192,7 @@ export type { ChunkLoader, ChunkManagerConfig, ChunkManager } from "./features/c
 // Chunk planning
 export { planFixedChunks } from "./core/chunk-layout.js";
 export { planRowAlignedChunks } from "./features/row-plan.js";
+export { exportTable, type ExportTableOptions } from "./features/table-export.js";
 export type {
   PlanRowAlignedChunksOptions,
   RowAlignedPlan,

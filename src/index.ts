@@ -202,6 +202,7 @@ export type {
   VisibleRow,
 } from "./store/index.js";
 export type {
+  ExportTableOptions,
   PlanRowAlignedChunksOptions,
   RowAlignedPlan,
   TableSource,
@@ -212,6 +213,7 @@ export {
   CELL_ESCAPE,
   decodeCell,
   encodeCell,
+  exportTable,
   planRowAlignedChunks,
   TableFormatError,
 } from "./store/index.js";
