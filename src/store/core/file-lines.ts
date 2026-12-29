@@ -117,7 +117,9 @@ function residentByte({ pieceTable }: DocumentState, offset: number): number {
  */
 export function isWholeFileLine(state: DocumentState, start: number, end: number): boolean {
   const { pieceTable } = state;
-  if (!pieceTable.chunked || pieceTable.rowAligned) return true;
+  // In a table every chunk holds whole rows, but the empty line after the last loaded
+  // row can stand for a row of a missing chunk.
+  if (!pieceTable.chunked || (pieceTable.rowAligned && end > start)) return true;
   const { root, totalLength } = pieceTable;
   const endKey = end > start ? byteKey(root, end - 1) : gapKey(root, start, "before");
   // A chunk missing just before the line may end without a line break, and then

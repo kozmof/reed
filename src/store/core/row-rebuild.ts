@@ -8,7 +8,7 @@
  */
 
 import type { ReadonlyUint8Array } from "../../types/branded.js";
-import type { ChunkColumns, ColumnRef, TableColumn } from "../../types/table.js";
+import type { ChunkColumns, ColumnRef, RowRef, TableColumn } from "../../types/table.js";
 import { LF, TableFormatError, US } from "./cell-format.js";
 import { textEncoder } from "./encoding.js";
 import { asReadonlyUint8Array, unwrapReadonlyUint8Array } from "./runtime-readonly.js";
@@ -28,8 +28,25 @@ export function sameColumns(a: readonly TableColumn[], b: readonly TableColumn[]
   return a === b || (a.length === b.length && a.every(({ ref }, i) => sameColumn(ref, b[i]!.ref)));
 }
 
-const columnIndex = (columns: readonly TableColumn[], ref: ColumnRef): number =>
-  columns.findIndex((column) => sameColumn(column.ref, ref));
+// Operation names hold no control characters, so these keys cannot collide.
+export const refKey = (ref: ColumnRef | RowRef): string =>
+  typeof ref === "number"
+    ? String(ref)
+    : typeof ref[0] === "number"
+      ? `${ref[0]}:${ref[1]}`
+      : `\n${ref[0]}\n${ref[1]}`;
+
+const columnNumbers = new WeakMap<readonly TableColumn[], ReadonlyMap<string, number>>();
+
+/** The place of column `ref` in `columns`, or -1. O(1) after a first call. */
+export function columnNumber(columns: readonly TableColumn[], ref: ColumnRef): number {
+  let numbers = columnNumbers.get(columns);
+  if (numbers === undefined) {
+    numbers = new Map(columns.map((column, i) => [refKey(column.ref), i]));
+    columnNumbers.set(columns, numbers);
+  }
+  return numbers.get(refKey(ref)) ?? -1;
+}
 
 // =============================================================================
 // Rewriting
@@ -126,7 +143,7 @@ export function rebuildRows(rows: Rows, columns: readonly TableColumn[]): Rows {
 
   const parts: Part[] = [];
   for (const { ref, value } of columns) {
-    const cell = columnIndex(rows.columns, ref);
+    const cell = columnNumber(rows.columns, ref);
     const last = parts.at(-1);
     if (cell >= 0) {
       // Copy neighbors together, with the delimiters between them.
@@ -145,10 +162,10 @@ export function rebuildRows(rows: Rows, columns: readonly TableColumn[]): Rows {
 
   const hidden = new Map<number, ReadonlyUint8Array>();
   for (const [ref, bytes] of rows.hidden) {
-    if (columnIndex(columns, ref) < 0) hidden.set(ref, bytes);
+    if (columnNumber(columns, ref) < 0) hidden.set(ref, bytes);
   }
   rows.columns.forEach(({ ref }, cell) => {
-    if (typeof ref !== "number" || columnIndex(columns, ref) >= 0) return;
+    if (typeof ref !== "number" || columnNumber(columns, ref) >= 0) return;
     const cells = write([{ bytes: rows.bytes, ends, columns: width, from: cell, to: cell }]);
     hidden.set(ref, asReadonlyUint8Array(cells));
   });
@@ -180,16 +197,30 @@ function rowBytes(bytes: Uint8Array, row: number): Uint8Array {
   return bytes.subarray(row === 0 ? 0 : ends[row - 1]! + 1, ends[row]);
 }
 
-/** Cell `cell` of the row `bytes`. */
-export function cellOfRow(bytes: Uint8Array, cell: number): Uint8Array {
-  let start = 0;
-  for (let i = 0; i < cell; i++) {
-    const delimiter = bytes.indexOf(US, start);
-    if (delimiter < 0) throw new TableFormatError(`a row has fewer than ${cell + 1} cells`);
-    start = delimiter + 1;
+// The row read last of some bytes, and where its cells start, as far as they were
+// looked up. Callers read a row cell by cell, so each row is scanned once.
+const lastRowByBytes = new WeakMap<
+  Uint8Array,
+  { readonly row: number; readonly starts: number[] }
+>();
+
+/** Cells `first` to `last` of row `row` of `bytes`, with the `US` between them. */
+function cellsBetween(bytes: Uint8Array, row: number, first: number, last: number): Uint8Array {
+  const text = rowBytes(bytes, row);
+  let known = lastRowByBytes.get(bytes);
+  if (known?.row !== row) {
+    known = { row, starts: [0] };
+    lastRowByBytes.set(bytes, known);
   }
-  const end = bytes.indexOf(US, start);
-  return bytes.subarray(start, end < 0 ? bytes.length : end);
+  const { starts } = known;
+  // The start of the cell after the last one is one past the end of the row.
+  while (starts.length <= last + 1) {
+    const start = starts.at(-1)!;
+    if (start > text.length) throw new TableFormatError(`a row has fewer than ${last + 1} cells`);
+    const delimiter = text.indexOf(US, start);
+    starts.push((delimiter < 0 ? text.length : delimiter) + 1);
+  }
+  return text.subarray(starts[first], starts[last + 1]! - 1);
 }
 
 /** Join `cells` with US. */
@@ -208,15 +239,43 @@ export function joinCells(cells: readonly Uint8Array[]): Uint8Array {
 /** What the cell of `column` in row `row` of `rows` holds, hidden or not. */
 export function cellOfRows(rows: Rows, row: number, column: TableColumn): Uint8Array {
   if (typeof column.ref !== "number") return textEncoder.encode(column.value);
-  const cell = columnIndex(rows.columns, column.ref);
-  if (cell >= 0) return cellOfRow(rowBytes(rows.bytes, row), cell);
+  const cell = columnNumber(rows.columns, column.ref);
+  if (cell >= 0) return cellsBetween(rows.bytes, row, cell, cell);
   return rowBytes(unwrapReadonlyUint8Array(rows.hidden.get(column.ref)!), row);
+}
+
+// By the new columns. Rows are read one after another, mostly from the same columns.
+const cellNumbersByColumns = new WeakMap<
+  readonly TableColumn[],
+  { readonly from: readonly TableColumn[]; readonly cells: Int32Array }
+>();
+
+/** The place in `from` of each of `columns`, or -1. */
+function cellNumbers(from: readonly TableColumn[], columns: readonly TableColumn[]): Int32Array {
+  let known = cellNumbersByColumns.get(columns);
+  if (known?.from !== from) {
+    known = { from, cells: Int32Array.from(columns, ({ ref }) => columnNumber(from, ref)) };
+    cellNumbersByColumns.set(columns, known);
+  }
+  return known.cells;
 }
 
 /** The cells of `columns` in row `row` of `rows`, joined with US. */
 export function cellsOfRow(rows: Rows, row: number, columns: readonly TableColumn[]): Uint8Array {
   if (sameColumns(rows.columns, columns)) return rowBytes(rows.bytes, row);
-  return joinCells(columns.map((column) => cellOfRows(rows, row, column)));
+  const cells = cellNumbers(rows.columns, columns);
+  const parts: Uint8Array[] = [];
+  for (let i = 0; i < columns.length; i++) {
+    const first = cells[i]!;
+    if (first < 0) {
+      parts.push(cellOfRows(rows, row, columns[i]!));
+      continue;
+    }
+    // Copy neighbors together.
+    while (cells[i + 1] === cells[i]! + 1) i++;
+    parts.push(cellsBetween(rows.bytes, row, first, cells[i]!));
+  }
+  return joinCells(parts);
 }
 
 // =============================================================================

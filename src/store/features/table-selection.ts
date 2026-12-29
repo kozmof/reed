@@ -22,7 +22,6 @@ import { isContinuationByte } from "../core/encoding.js";
 import { findLineAtPosition } from "../core/line-index-query.js";
 import { getBytes } from "../core/piece-table.js";
 import {
-  columnNumber,
   findRowPlace,
   firstLineOfBlock,
   keyOfBlock,
@@ -31,7 +30,7 @@ import {
   rowAfter,
   rowOfLine,
 } from "../core/table-state.js";
-import { sameColumn } from "../core/row-rebuild.js";
+import { columnNumber, sameColumn } from "../core/row-rebuild.js";
 import {
   anchorSelection,
   endpointSides,

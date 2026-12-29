@@ -11,7 +11,6 @@ import type {
 import { unloadedLinesThrough } from "./file-lines.js";
 import {
   blockOfRow,
-  columnNumber,
   findRowPlace,
   firstLineOfBlock,
   isVisible,
@@ -21,7 +20,7 @@ import {
   rowsOfBlock,
 } from "./table-state.js";
 import { partitionPoint } from "./binary-search.js";
-import { sameColumn } from "./row-rebuild.js";
+import { columnNumber, sameColumn } from "./row-rebuild.js";
 
 /** The name of row `row`, or null when there is no such row in memory. */
 export function getRowRef(state: DocumentState, row: number): RowRef | null {

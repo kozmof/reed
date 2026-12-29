@@ -70,6 +70,7 @@ import {
   type PieceTableEdit,
 } from "../core/piece-table.js";
 import {
+  columnNumber,
   cellOfRows,
   cellsOfRow,
   joinCells,
@@ -85,7 +86,6 @@ import {
   blockOfRow,
   carryBlockIndex,
   cellKey,
-  columnNumber,
   fileRowsOfBlock,
   findRowPlace,
   firstLineOfBlock,

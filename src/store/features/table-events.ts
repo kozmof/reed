@@ -10,9 +10,9 @@ import type { DocumentState, HistoryChange, HistoryEntry } from "../../types/sta
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 import type { CellEditChange, RowRange, TableChange } from "../../types/table.js";
 import { rowOfTable } from "../core/cell-index.js";
+import { columnNumber } from "../core/row-rebuild.js";
 import {
   blockOfRow,
-  columnNumber,
   firstLineOfBlock,
   isResident,
   isVisible,

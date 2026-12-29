@@ -46,13 +46,12 @@ import {
 } from "../core/cell-format.js";
 import { keySpan } from "../core/chunk-anchor.js";
 import { getBytes } from "../core/piece-table.js";
-import { rebuildRows, rebuiltLength, type Rows } from "../core/row-rebuild.js";
+import { columnNumber, rebuildRows, rebuiltLength, type Rows } from "../core/row-rebuild.js";
 import { asReadonlyMap, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import {
   baseChunkLengths,
   blockOfRow,
   cellKey,
-  columnNumber,
   countFirstRowCells,
   createTableState,
   fileColumnList,

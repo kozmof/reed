@@ -970,6 +970,28 @@ describe("Attentions and tables", () => {
     store.dispose();
   });
 
+  it("changes rows and columns of a table with 1 000 columns", () => {
+    const [rows, columns] = [500, 1_000];
+    const store = createDocumentStore({
+      content: `${"cell\u001f".repeat(columns - 1)}cell\n`.repeat(rows),
+      table: {},
+    });
+    store.table.insertColumn(0);
+    const changes = [
+      () => store.table.deleteRow(0, rows),
+      () => store.table.deleteColumn(1, columns / 2),
+    ];
+    for (const [i, change] of changes.entries()) {
+      const ms = bench(() => {
+        change();
+        store.dispatch(DocumentActions.undo());
+      });
+      assertPerf(`${i === 0 ? "delete all rows" : "delete 500 columns"} and undo`, ms, 1_000, 1);
+    }
+    expect(query.getColumnCount(store.getSnapshot())).toBe(columns + 1);
+    store.dispose();
+  });
+
   it("takes remote text with a long history", () => {
     const rows = 2_000;
     const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });

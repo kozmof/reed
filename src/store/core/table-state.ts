@@ -27,7 +27,7 @@ import { LF, US } from "./cell-format.js";
 import { buildLoadedChunks, byteKey, keySpan, NO_CHUNK, type LoadedNode } from "./chunk-anchor.js";
 import { knownChunkCount } from "./chunk-layout.js";
 import { findLineAtPosition } from "./line-index-query.js";
-import { rebuiltLength, sameColumn, type Rows } from "./row-rebuild.js";
+import { rebuiltLength, refKey, sameColumn, type Rows } from "./row-rebuild.js";
 import { asReadonlyMap, unwrapReadonlyUint8Array } from "./runtime-readonly.js";
 
 const EMPTY_MAP: ReadonlyMap<never, never> = asReadonlyMap(new Map<never, never>());
@@ -81,14 +81,6 @@ export function tableOf(state: DocumentState): TableState {
 // References
 // =============================================================================
 
-// Operation names hold no control characters, so these keys cannot collide.
-const refKey = (ref: ColumnRef | RowRef): string =>
-  typeof ref === "number"
-    ? String(ref)
-    : typeof ref[0] === "number"
-      ? `${ref[0]}:${ref[1]}`
-      : `\n${ref[0]}\n${ref[1]}`;
-
 const CONTROL_CHARACTERS = /\p{Cc}/u;
 
 /** Whether `id` can name an operation (see `refKey`). */
@@ -109,18 +101,6 @@ export function isVisible(
   const source = typeof ref === "number" ? ref : ref[0];
   if (typeof source === "string" && operations.get(source)!.reverted) return false;
   return deletedBy.every((id) => operations.get(id)!.reverted);
-}
-
-const columnNumbers = new WeakMap<readonly TableColumn[], ReadonlyMap<string, number>>();
-
-/** The place of column `ref` in `columns`, or -1. O(1) after a first call. */
-export function columnNumber(columns: readonly TableColumn[], ref: ColumnRef): number {
-  let numbers = columnNumbers.get(columns);
-  if (numbers === undefined) {
-    numbers = new Map(columns.map((column, i) => [refKey(column.ref), i]));
-    columnNumbers.set(columns, numbers);
-  }
-  return numbers.get(refKey(ref)) ?? -1;
 }
 
 // =============================================================================
