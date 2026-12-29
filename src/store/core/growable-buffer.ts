@@ -55,6 +55,14 @@ export class GrowableBuffer {
     Object.freeze(this);
   }
 
+  /**
+   * Where the segment that holds the newest bytes starts. A range from here on
+   * lies in one segment, so `rawSubarray` reads it without copying.
+   */
+  get lastSegmentStart(): number {
+    return this.#prefix?.length ?? 0;
+  }
+
   /** Contiguous compatibility view, materialized only when explicitly requested. */
   get bytes(): ReadonlyUint8Array {
     let bytes = flatViews.get(this);
@@ -148,8 +156,9 @@ export class GrowableBuffer {
   /**
    * Raw view for internal read paths that unwrap immediately. Avoids the
    * generator walk and readonly proxies of `subarray`, which dominate per-piece
-   * reads of fragmented documents. A piece is written by one `append`, so its
-   * bytes lie in one segment. Cross-segment ranges copy the requested bytes.
+   * reads of fragmented documents. A piece is written by one `append`, or
+   * extended only within a segment (see `extendPieceBefore`), so its bytes lie
+   * in one segment. Cross-segment ranges copy the requested bytes.
    * Callers must not mutate the result.
    */
   rawSubarray(start: number, end: number): Uint8Array {

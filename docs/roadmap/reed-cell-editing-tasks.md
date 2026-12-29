@@ -5,7 +5,7 @@ Section numbers refer to that document. Finish 6.0.1 first. 6.1.0, 6.2.0, and 6.
 
 ## Decisions
 
-- [ ] D1 — Choose how attention endpoints inside typed text behave after pieces are extended, and whether the change is minor (§5 item 24). Blocks 6.1.0
+- [x] D1 — Accept the new attention endpoints inside typed text, document them, and ship the change as minor (§5 item 24, option A)
 - [ ] D2 — Choose whether collaboration ships in 7.0.0 or in a later minor release (§5 item 25). Blocks the first 7.0.0 prerelease
 - [ ] D3 — Choose whether CSV and TSV normalization belongs in reed or in a separate package (§5 item 4). Blocks 7.0.0 conversion
 - [ ] D4 — Confirm that users accept converting TSV files before opening them in cell mode (§5 item 11). Blocks 7.0.0
@@ -15,7 +15,6 @@ Section numbers refer to that document. Finish 6.0.1 first. 6.1.0, 6.2.0, and 6.
 Evidence
 
 - [x] Move the plan and this list out of `tmp/` into a tracked directory
-- [ ] Recover or rewrite the models for §A.10.5, §A.11.7, and §A.11.8, rerun them, and commit them
 - [x] Cover the randomized history test of Appendix C (already in `chunk-history-offset.test.ts`)
 
 Performance tests
@@ -38,13 +37,13 @@ Rejected chunk loads (interim F5)
 
 ## 6.1.0 (minor) Piece-tree optimization
 
-Needs D1.
+Uses the behavior D1 accepted.
 
-- [ ] Apply the Appendix B patch
-- [ ] Fix add-buffer compaction so that `incremental-maintenance.test.ts` "reuses partially copied spans…" passes
-- [ ] Bring non-adjacent inserts within +5% of 6.0.0
-- [ ] Add the randomized comparison with attention ranges, using the result D1 defines
-- [ ] Describe the endpoint behavior in `spec/10-attention.md`
+- [x] Apply the Appendix B patch
+- [x] Fix add-buffer compaction so that `incremental-maintenance.test.ts` "reuses partially copied spans…" passes
+- [x] Bring non-adjacent inserts within +5% of 6.0.0
+- [x] Add the randomized comparison with attention ranges, using the result D1 defines
+- [x] Describe the endpoint behavior in `spec/10-attention.md`
 - [ ] Note the changes to `scan.collectPieces` results and attention ranges in the release notes
 
 Done when all tests pass, typing 20,000 characters leaves only a few pieces, and no workload reports `SLOWER`.
@@ -129,6 +128,7 @@ Needs D2, D3, and D4. Release in stages as prereleases. Break each group into sm
 
 Core changes
 
+- [ ] Recover or rewrite the models for §A.10.5, §A.11.7, and §A.11.8, rerun them, and commit them
 - [ ] Add `APPLY_EDITS`, and check edits that span chunk boundaries (§5 item 3)
 - [ ] Reimplement `store.applyEdits` on `APPLY_EDITS`
 - [ ] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)

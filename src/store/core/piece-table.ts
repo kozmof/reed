@@ -706,8 +706,24 @@ function insertAddPiece(
     });
   }
 
-  const location: LogCost<PieceLocation | null> =
-    findPieceAtPosition(state.root, position) ?? $proveCtx($beginCost("O(log n)"), null);
+  const found = findPieceAtPosition(state.root, position);
+  // Only an insert between two pieces, or at the end, can continue a piece.
+  if (found === null || found.offsetInPiece === 0) {
+    const extended = extendPieceBefore(state, position, newAddStart, length, key, addBuffer);
+    if (extended !== null) {
+      return $proveCtx($beginCost("O(n)"), {
+        state: freezePieceTableState({
+          ...state,
+          root: carryPieceIdentityIndex(state.root, extended),
+          addBuffer,
+          totalLength: state.totalLength + length,
+        }),
+        insertedByteLength: length,
+        splits: [],
+      });
+    }
+  }
+  const location: LogCost<PieceLocation | null> = found ?? $proveCtx($beginCost("O(log n)"), null);
   // Capture the split reported by the $andThen callback.
   let capturedSplit: SplitRecord | null = null;
 
@@ -783,6 +799,47 @@ function insertAddPiece(
       ),
     ),
   );
+}
+
+/**
+ * The tree with the piece that ends at `position` made `length` bytes longer,
+ * or null when the new bytes do not continue it. Typing at one place then
+ * grows one piece instead of adding one for each keystroke.
+ *
+ * The bytes continue the piece when it is an add piece under the same key that
+ * ends where the new bytes start in the add buffer. They must also lie in the
+ * same buffer segment, so that reading the piece never copies. A run of typing
+ * therefore starts a new piece when it starts a new segment.
+ * A placeholder starts at 0, where no piece ends, so it never continues one.
+ *
+ * Only a node's length changes, so the tree keeps its shape and colors. O(log n).
+ */
+function extendPieceBefore(
+  state: PieceTableState,
+  position: ByteOffset,
+  newAddStart: number,
+  length: number,
+  key: number,
+  addBuffer: PieceTableState["addBuffer"],
+): PieceNode | null {
+  if (position === 0) return null;
+  const before = findPieceAtPosition(state.root, byteOffset(position - 1));
+  if (before === null) return null;
+  const { node, path } = before;
+  if (
+    node.bufferType !== "add" ||
+    node.start + node.length !== newAddStart ||
+    node.start < addBuffer.lastSegmentStart ||
+    node.afterChunk !== key
+  ) {
+    return null;
+  }
+  let result: PieceNode = withPieceNode(node, { length: byteLength(node.length + length) });
+  for (let i = path.length - 1; i >= 0; i--) {
+    const { node: parent, direction } = path[i]!;
+    result = withPieceNode(parent, direction === "left" ? { left: result } : { right: result });
+  }
+  return result;
 }
 
 /**

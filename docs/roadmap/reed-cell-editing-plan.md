@@ -99,13 +99,18 @@ Set up measurement first, so later changes can show in numbers that nothing got 
    - A short chunk with no declared metadata loads anywhere in the file, but checkpoint restore requires the exact length once `totalFileSize` is known. reed therefore cannot restore its own checkpoint of such a document (confirmed on 6.0.0). Document this in 6.0.1 and resolve it in 6.3.0, when the validation sites change
    - Document the current behavior to resolve the mismatch between the comment and the implementation of `isChunkByteLengthValid`
 4. **Commit the evidence**
-   - Add the models behind §A.10.5, §A.11.7, and §A.11.8 to the repository. Their code is not there today
+   - Add the models behind §A.10.5, §A.11.7, and §A.11.8 to the repository. Their code is not there today, and this waits until 7.0.0, the first release that needs them
    - The randomized history test of Appendix C already has a counterpart in `src/store/features/chunk-history-offset.test.ts` ("randomized edits, loads, evictions, undo and redo")
    - The 7.0.0 tests (§A.9) repeat the same random operations against the implementation, so they need the models. Rewrite any model that cannot be recovered, and rerun it before relying on its results
 
 ### 6.1.0 (minor) Piece-tree optimization
 
-Finish and merge the prototype patch in Appendix B.
+Status: implemented. It differs from the prototype patch in Appendix B in two ways, which settle items 1 and 2 under "Required before merging".
+
+- A piece grows only within one add-buffer segment. Compaction then reuses copied spans as before and needs no change
+- The check for an extension runs only when an insert lands between two pieces. Random inserts measure within 2% of 6.0.0, and sequential typing is about 2.1 times as fast
+
+Item 3 is described in `spec/10-attention.md` §5.1.1.
 
 - **What it does**: when the piece just before the insert position is an add piece, ends at the end of the add buffer, and has the same placement key (`afterChunk`), extend that piece instead of creating a new one. The piece lookup is done once, at the position one byte before the insert
 - **Prototype measurements** (200k lines; conditions in Appendix C):
@@ -122,12 +127,12 @@ Finish and merge the prototype patch in Appendix B.
 - **Required before merging**
   1. Fix incremental add-buffer compaction, which no longer reuses already copied spans. `incremental-maintenance.test.ts` "reuses partially copied spans…" fails: the compacted buffer is 150,007 bytes instead of the expected 100,006 (the text itself is correct)
   2. Remove the slowdown on non-adjacent inserts by cutting the cost of the extend check and of rebuilding the lookup result. Keep it within +5% in the 6.0.1 performance tests
-  3. Decide what happens to attention endpoints inside typed text (§5 item 24). The prototype changes the result. In `hello world`, insert `x` at 5 and at 6, create an attention over `[0, 6)`, and insert `x` at 6. On 6.0.0 the range becomes `[0, 7)`, and with the prototype it stays `[0, 6)`
+  3. Document the new behavior of attention endpoints inside typed text (decided in §5 item 24). The prototype changes the result. In `hello world`, insert `x` at 5 and at 6, create an attention over `[0, 6)`, and insert `x` at 6. On 6.0.0 the range becomes `[0, 7)`, and with the prototype it stays `[0, 6)`
      - The cause is that 6.0.0 has a piece boundary after every keystroke. A point there belongs to the start of the next piece and moves with it. After the merge, the same point lies inside one piece and stays before the inserted text
      - On 6.0.0, text typed at a range's end extends the range when the end is a boundary between two pieces. It stays outside when the end is inside a piece or at the end of the document
      - In randomized comparisons with 6.0.0, 3,446 of 27,401 runs (12.6%) ended with different ranges. Text, selection, and undo count showed no difference in a separate 23,187 runs (Appendix C)
      - Add this comparison to the tests, with the expected result set by the decision
-- **Why minor**: actions, events, and the checkpoint format do not change. Only the number of pieces and the piece IDs allocated change. This holds only if attention ranges also stay the same, or if the change to them is accepted as minor (§5 item 24). Mention in the release notes that `scan.collectPieces` results change
+- **Why minor**: actions, events, and the checkpoint format do not change. Only the number of pieces and the piece IDs allocated change. Attention ranges can also change, which is accepted as minor (§5 item 24). Mention in the release notes that `scan.collectPieces` results change
 
 ### 6.2.0 (minor) History grouping, a simple bulk-edit helper, a byte limit for history
 
@@ -315,8 +320,8 @@ Features that reference many cells, such as formulas, are built outside reed, in
 21. Whether the column lengths kept per chunk (column count × 4 B; 4 KB per 64 KB chunk at 1,000 columns) become a problem for very wide tables
 22. When, in collaboration, the edited values of deleted rows and columns may be discarded. Until then, deleting rows or columns leaves state proportional to the edited cells (Appendix A §A.12, item 23)
 23. In collaboration, every participant has to load and keep every chunk that anyone has edited (Appendix A §A.11.8). When edits are spread over the whole document, `maxLoadedBytes` cannot be honored
-24. **Open, blocks 6.1.0.** How attention endpoints inside typed text behave once pieces are extended (6.1.0, item 3 under "Required before merging")
-    - Option A (recommended): accept the new results and describe them in `spec/10-attention.md`. The documented rule for points when a piece splits (§5.1 of that spec) does not change. As today, the result depends on where piece boundaries fall, and there are fewer of them. Decide whether the change to observable ranges is still minor
+24. **Decided: option A, as a minor change.** How attention endpoints inside typed text behave once pieces are extended (6.1.0, item 3 under "Required before merging")
+    - Option A (chosen): accept the new results and describe them in `spec/10-attention.md`. The documented rule for points when a piece splits (§5.1 of that spec) does not change. As today, the result depends on where piece boundaries fall, and there are fewer of them. The change to observable ranges ships in a minor release and goes in the release notes
     - Option B: define a rule that does not depend on pieces, for example that text typed at the end of a range always stays outside. This changes more existing results than A and is likely major
     - Option C: keep the 6.0.0 results exactly. Refusing to extend a piece at an attention point is not enough, because the attention can be created after the typed text was merged. It would mean remembering every keystroke boundary, which gives up much of the gain
 25. **Open, decide before the first 7.0.0 prerelease.** Whether to move collaboration out of 7.0.0
