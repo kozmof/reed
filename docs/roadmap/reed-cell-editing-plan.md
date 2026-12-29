@@ -262,6 +262,13 @@ Implement the spec in Appendix A. Cell mode is a new feature and does not change
   3. `table` with `validateOnLoad: "eager"`: measure the added load cost (about +46% with a naive implementation) and state it in the release notes
   4. Measure the load time of chunks with column operations to apply on load, and state it in the release notes. Also measure the time the first column operation takes to count the column lengths of the chunks already loaded
   5. Measure the added cost of sustained typing when a `table-change` handler is registered, and state it in the release notes
+- **Results** (7.0.0 against the internal 6.3.0 build, on one machine, 20 columns)
+  1. No workload of `bench/compare` was `SLOWER` once `scanLines` had a function of its own. Before that, loading 10,000 lines was 1.5 times slower, because V8 kept replacing the code of the loop. The runs were not pinned to a core, so the intervals of some workloads are wider than 5%
+  2. Lazy: loading a chunk of 72 KB takes 14% to 22% longer (0.05 to 0.1 ms), so the target of no difference is missed. The row count that rule R2 needs is the main part. Typing costs about 20% more (2 to 3 µs a character), with wide variation between runs
+  3. Eager: loading takes 42% to 59% longer
+  4. Loading a chunk with column operations to apply takes 63% to 85% longer. The first column operation costs the same as later ones (65 ms with 40,000 rows loaded)
+  5. A `table-change` handler adds about 8 to 9 µs a character
+  - Inserting a column into 100,000 rows takes about 0.5 s. That is faster than the 3.3 s above, but the target of tens of milliseconds is missed
 - Write the breaking-changes guide `docs/breaking-changes/7.0.0.md`
 
 ### After 7.0.0 (outside reed): the reference layer

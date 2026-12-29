@@ -354,6 +354,41 @@ const eager = doc.reconcileNow(); // returns a fully reconciled DocumentState
 
 See [spec/03-loading-and-history.md](spec/03-loading-and-history.md) for the chunk lifecycle.
 
+## Editing tables
+
+Pass `table: {}` to edit CSV or TSV data by rows, columns and cells. `planRowAlignedChunks` converts a file into the form that such a store holds.
+
+```ts
+import { store, query, exportTable, planRowAlignedChunks } from "@kozmof/reed";
+
+// Convert the file and load it.
+const plan = await planRowAlignedChunks(csvBytes, 65_536, { from: "csv" });
+const sheet = store.createDocumentStore({
+  table: {},
+  chunked: true,
+  totalFileSize: plan.totalFileSize,
+});
+sheet.dispatch(store.DocumentActions.declareChunkMetadata(plan.metadata, plan.columns));
+plan.sourceRanges.forEach(({ start, end }, i) => {
+  const bytes = plan.transform(i, csvBytes.subarray(start, end));
+  sheet.dispatch(store.DocumentActions.loadChunk(i, bytes));
+});
+
+// Each call is one undo step.
+sheet.table.setCell(0, 1, "new value");
+sheet.table.insertColumn(2, { value: "0" });
+sheet.table.deleteRow(3);
+
+query.getCellText(sheet.getSnapshot(), 0, 1, { decode: true }); // "new value"
+
+// Write the table as CSV again.
+for await (const bytes of exportTable(sheet.getSnapshot(), "csv")) {
+  // Append `bytes` to the file.
+}
+```
+
+For a large file, pass a loader that uses `plan.transform` to `createStreamingDocumentLoader`. Column changes also reach the chunks that are not loaded yet. See [spec/12-tables.md](spec/12-tables.md).
+
 ## Saving and restoring state
 
 Use the `checkpoint` namespace to persist an eager document state as JSON-safe data. Restore it without replaying the edits that produced it.
@@ -434,6 +469,7 @@ pnpm fmt          # oxfmt
 
 ## Documentation
 
+- [Upgrade to 7.0.0](docs/breaking-changes/7.0.0.md)
 - [Upgrade to 6.0.0](docs/breaking-changes/6.0.0.md)
 - [Upgrade to 5.0.0](docs/breaking-changes/5.0.0.md)
 - [SPEC.md](SPEC.md): current implemented surface and verification status

@@ -564,6 +564,33 @@ describe("APPLY_TABLE_CHANGES", () => {
     expect(text()).toBe("a|v|b\n|v|\ny|v|x\nc|v|d\n");
   });
 
+  it("gives the same state through the reducer as through the store", () => {
+    const { store } = wholeTable(parse("a|b c|d"));
+    let state = store.getSnapshot();
+    for (const action of [
+      DocumentActions.applyTableChanges([insert, cell(1, 0, "z")]),
+      DocumentActions.insert(byteOffset(1), "w"),
+      DocumentActions.applyTableChanges([
+        { type: "column-insert", id: "op2", before: 1, count: 1, value: "v" },
+      ]),
+      DocumentActions.applyTableChanges([{ type: "column-delete", id: "op3", columns: [0] }]),
+      DocumentActions.undo(),
+      DocumentActions.undo(),
+      DocumentActions.redo(),
+      DocumentActions.undo(),
+      DocumentActions.undo(),
+      DocumentActions.undo(),
+      DocumentActions.redo(),
+    ]) {
+      store.dispatch(action);
+      const before = state;
+      state = documentReducer(state, action);
+      expect(state).not.toBe(before);
+      expect(textOf(state)).toBe(textOf(store.getSnapshot()));
+      expect(encodeCheckpoint(state)).toBe(encodeCheckpoint(store.getSnapshot()));
+    }
+  });
+
   it("applies each change to the table that the last one left", () => {
     const { store, text } = wholeTable(parse("a|b c|d"));
     store.dispatch(

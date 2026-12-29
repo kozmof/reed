@@ -398,5 +398,6 @@ Choose the helper for the state you own.
 
 ## 6. Breaking Changes
 
+- 7.0.0: see the [7.0.0 upgrade guide](../docs/breaking-changes/7.0.0.md).
 - 6.0.0: see the [6.0.0 upgrade guide](../docs/breaking-changes/6.0.0.md).
 - 5.0.0: see the [5.0.0 upgrade guide](../docs/breaking-changes/5.0.0.md).

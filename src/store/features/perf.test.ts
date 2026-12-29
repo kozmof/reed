@@ -376,6 +376,23 @@ describe("Edits via store.dispatch", () => {
     expect(store.getSnapshot().pieceTable.totalLength).toBe(content_md.length + ITERS);
   });
 
+  it.each([1_000, 10_000])("200 inserts with %i attentions", (count) => {
+    const ITERS = 200;
+    const store = createDocumentStore({ content: content_sm });
+    const rng = makeDeterministicRng(43);
+    const position = () => Math.floor(rng() * (content_sm.length - 50));
+    for (let i = 0; i < count; i++) {
+      const start = position();
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 20)));
+    }
+    const ms = bench(() => {
+      store.dispatch(DocumentActions.insert(byteOffset(position()), "x"));
+    }, ITERS);
+    assertPerf(`insert × ${ITERS}, ${count} attentions`, ms, 3_000, ITERS);
+    expect(store.getSnapshot().attention.attentions.size).toBe(count);
+    store.dispose();
+  });
+
   it("1 000 random-position single-byte deletes", () => {
     const ITERS = 1_000;
     // Pre-build a large store so deletes can run without exhausting content

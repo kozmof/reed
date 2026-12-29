@@ -57,7 +57,9 @@ function openChunks(
 
 describe("creating a table store", () => {
   it("keeps a record only in the state of a table", () => {
-    expect("table" in createDocumentStore({ content: "a\n" }).getSnapshot()).toBe(false);
+    const plain = createDocumentStore({ content: "a\n" });
+    expect("table" in plain).toBe(false);
+    expect("table" in plain.getSnapshot()).toBe(false);
     expect(open("a|b\nc|d\n").getSnapshot().table).toMatchObject({ fileColumns: 2, fileRows: 2 });
     expect(open("").getSnapshot().table).toMatchObject({ fileColumns: 0, fileRows: 0 });
   });

@@ -574,9 +574,7 @@ function readKeyDeltas(
     const pair = readPair(raw, `${what}[${i}]`, budget);
     const key = readPlacementKey(pair[0], `${what}[${i}][0]`);
     if (key <= last || key >= pieceTable.nextExpectedChunk) {
-      if (key !== -1 || key <= last) {
-        fail("HISTORY_INVALID", `${what} must have ascending keys of chunks that were loaded`);
-      }
+      fail("HISTORY_INVALID", `${what} must have ascending keys of chunks that were loaded`);
     }
     last = key;
     return Object.freeze([key, readInteger(pair[1], `${what}[${i}][1]`)] as const);

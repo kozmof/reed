@@ -44,7 +44,7 @@ Uses the behavior D1 accepted.
 - [x] Bring non-adjacent inserts within +5% of 6.0.0
 - [x] Add the randomized comparison with attention ranges, using the result D1 defines
 - [x] Describe the endpoint behavior in `spec/10-attention.md`
-- [ ] Note the changes to `scan.collectPieces` results and attention ranges in the release notes
+- [x] Note the changes to `scan.collectPieces` results and attention ranges in the release notes
 
 Done when all tests pass, typing 20,000 characters leaves only a few pieces, and no workload reports `SLOWER`.
 
@@ -179,9 +179,9 @@ Collaboration (in a minor release after 7.0.0, by D2)
 
 Release
 
-- [ ] Run the §A.9 tests, including the committed models, against the implementation
-- [ ] Measure the five configurations listed under the 7.0.0 acceptance criteria
-- [ ] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
+- [x] Run the §A.9 tests, including the committed models, against the implementation
+- [x] Measure the five configurations listed under the 7.0.0 acceptance criteria
+- [x] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
   - 7.0.0: `HistoryChange` includes the changes of a table, and the selections of a history entry can name cells. `HistoryTextChange` is the old type
   - 6.1.0: `scan.collectPieces` returns fewer pieces, and attention ranges follow D1
   - 7.0.0: `isTextEditAction` and `ContentChangeAction` include `APPLY_EDITS`, which has no `start` property
