@@ -2,7 +2,8 @@
  * Checkpoint version migration.
  *
  * Add one migration step per new version to keep older checkpoints readable.
- * Version 2 added chunk placement keys and anchored history positions.
+ * Version 2 added chunk placement keys and anchored history positions. Version 3
+ * replaced `chunkSize` with `chunked`.
  *
  * Design decisions (see `docs/adr/001-checkpoint-compatibility.md`):
  *
@@ -1060,6 +1061,25 @@ function anchorV1Positions(data: CheckpointWireData): CheckpointWireData {
   return { ...data, pieceTable: { ...table, pieces: migratedPieces }, history };
 }
 
+// =============================================================================
+// v2 -> v3: `chunked` in place of `chunkSize`
+// =============================================================================
+
+/**
+ * Version 2 told chunked mode by `chunkSize`, or by declared metadata when it was
+ * 0. This step drops the size, and restore declares the chunks it gave (see
+ * `declareFixedChunks` in `checkpoint.ts`). A `chunkSize` that is not a count
+ * moves over as it is, for the validators to report.
+ */
+function migrateV2ToV3(data: CheckpointWireData): CheckpointWireData {
+  const table = data.pieceTable;
+  if (typeof table !== "object" || table === null) return data;
+  const { chunkSize, ...rest } = table as Record<string, unknown>;
+  const declares = Array.isArray(rest.chunkMetadata) && rest.chunkMetadata.length > 0;
+  const chunked = isInt(chunkSize) && chunkSize >= 0 ? chunkSize > 0 || declares : chunkSize;
+  return { ...data, pieceTable: { ...rest, chunked } };
+}
+
 /**
  * The shipped migration registry, ordered by `from`.
  *
@@ -1068,6 +1088,7 @@ function anchorV1Positions(data: CheckpointWireData): CheckpointWireData {
  */
 export const CHECKPOINT_MIGRATIONS: readonly CheckpointMigration[] = Object.freeze([
   Object.freeze({ from: 1, to: 2, migrate: migrateV1ToV2 }),
+  Object.freeze({ from: 2, to: 3, migrate: migrateV2ToV3 }),
 ]);
 
 /**

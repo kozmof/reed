@@ -87,7 +87,7 @@ it("matches independent line decoding for arbitrary bytes split across pieces", 
       return seed >>> 24;
     });
     bytes.set([0xf0, 0x9f, 0x98, 0x80, 13, 10, 0xe0, 0xa0, 13, 0xff, 10], 5);
-    let state = createInitialState({ chunkSize: 3 });
+    let state = createInitialState({ chunked: true });
     for (let start = 0; start < bytes.length; start += 3)
       state = documentReducer(
         state,

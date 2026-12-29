@@ -8,7 +8,7 @@ describe("loaded-chunk lengths", () => {
     const chunkSize = 4;
     const chunkCount = 24;
     const s = createDocumentStore({
-      chunkSize,
+      chunked: true,
       totalFileSize: chunkSize * chunkCount - 1,
       reconcileMode: "none",
     });

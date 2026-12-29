@@ -95,9 +95,12 @@ from the same document. An add piece key is always below
 
 `chunkOffsets` is `null` or a complete layout. A complete layout has metadata for every chunk
 from 0. `chunkOffsets[i + 1] - chunkOffsets[i]` equals the declared `byteLength` of chunk `i`,
-and the last offset equals `totalFileSize`. It is set at most once, before any chunk loads.
+and the last offset equals `totalFileSize`. It is set by the declaration that
+completes it, and does not change after that. No chunk past its end has ever loaded, so
+`nextExpectedChunk` is at most the number of chunks.
 
-A document with `chunked: true`, `chunkSize: 0`, and no layout holds no chunks and no metadata.
+The length of a loaded chunk equals its declared `byteLength`, if it has one. Declared lengths
+never add up to more than a known `totalFileSize`.
 
 ### 1.6 UTF-8 boundaries
 
@@ -297,7 +300,7 @@ This section is the single source of truth for the three monotonic counters on
 `state.revision` is a global state revision, not a content version. It
 increments by exactly 1 for the following actions when they change state.
 
-- content edits — `INSERT`, `DELETE`, `REPLACE`, `APPLY_REMOTE`
+- content edits — `INSERT`, `DELETE`, `REPLACE`, `APPLY_EDITS`, `APPLY_REMOTE`
 - `SET_SELECTION`
 - `HISTORY_CLEAR`, `UNDO`, `REDO` (including the drop described below)
 - `MARK_SAVED`
@@ -398,7 +401,8 @@ Every anchored history position is checked against its placement key (`readAncho
 must be `-1` or name a chunk that has loaded at least once. A change position must resolve to a non-negative offset
 in the restored chunk layout. A selection position is clamped into the document when it is
 restored, so it only needs a bound that holds whichever chunks are loaded. That is minus the
-file offset where chunk `key + 1` starts, or `-(key + 1) * chunkSize` without a declared layout.
+file offset where chunk `key + 1` starts. Without a declared layout it is minus `totalFileSize`,
+or no bound when the file size is not known.
 History offsets can exceed the current document length because an undo entry
 describes an older revision.
 

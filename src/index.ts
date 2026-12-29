@@ -98,6 +98,7 @@ export type {
   InsertAction,
   DeleteAction,
   ReplaceAction,
+  ApplyEditsAction,
   SetSelectionAction,
   UndoAction,
   RedoAction,
@@ -148,7 +149,33 @@ export { createChunkManager } from "./store/index.js";
 
 // Streaming document loader types
 export type { StreamingDocumentLoaderConfig, StreamingDocumentLoader } from "./store/index.js";
-export { createStreamingDocumentLoader } from "./store/index.js";
+export { createStreamingDocumentLoader, planFixedChunks } from "./store/index.js";
+
+// Tables
+export type {
+  CellCount,
+  CellLocation,
+  CellRange,
+  CellTextOptions,
+  CellViewportConfig,
+  RowCount,
+  VisibleCell,
+  VisibleRow,
+} from "./store/index.js";
+export type {
+  PlanRowAlignedChunksOptions,
+  RowAlignedPlan,
+  TableSource,
+  TableSourceFormat,
+} from "./store/index.js";
+export {
+  CELL_DELIMITER,
+  CELL_ESCAPE,
+  decodeCell,
+  encodeCell,
+  planRowAlignedChunks,
+  TableFormatError,
+} from "./store/index.js";
 
 // Reconciliation scheduler
 export type {

@@ -6,7 +6,7 @@
 
 - Streaming full text via generator:
   - `scan.getValueStream(state.pieceTable, options)`
-  - supports `bufferSize`, `start`, `end`, and `chunkSize` as a deprecated name for `bufferSize`
+  - supports `bufferSize`, `start`, and `end`
 - Add-buffer usage introspection:
   - `query.getBufferStats`
 - Core piece-table compaction:
@@ -37,12 +37,17 @@ Fully implemented:
 
 ### 1.3 Chunk lengths
 
-A chunked store gets the length of each chunk in one of two ways.
+Create the store with `chunked: true` to load chunks. Declaring their lengths is optional, and lengths can vary.
 
-- Declared layout — one `DECLARE_CHUNK_METADATA` covers every chunk from 0 before the first load, and the lengths add up to `totalFileSize`. Lengths can vary. Only the declared length of each chunk loads, and the layout does not change. `pieceTable.chunkOffsets` holds the start of each chunk followed by the file size
-- Fixed size — every chunk holds `chunkSize` bytes except the last. Declaring is optional. This way is deprecated and goes away in 7.0.0
+- Declared chunk — only the declared length loads. `lineCount` is optional, and a later declaration can add a missing one. No other value changes once declared
+- Undeclared chunk — any length loads, up to `totalFileSize` when that is known. Declaring the chunk while it is loaded requires its actual length
+- Declared layout — set once every chunk from 0 is declared and the lengths add up to a known `totalFileSize`, in one `DECLARE_CHUNK_METADATA` or several. The store then knows the chunk count and rejects any other chunk. `pieceTable.chunkOffsets` holds the start of each chunk followed by the file size, and is `null` without a layout
 
-Create the store with `chunked: true` and `totalFileSize` to use a declared layout without `chunkSize`. The store refuses loads and partial declarations until the layout is declared. A store with `chunkSize` also accepts a declared layout, and then ignores `chunkSize` when it checks lengths.
+The store refuses a declaration when the lengths add up to more than `totalFileSize`, or when they make up the file with fewer chunks than have already loaded.
+
+`planFixedChunks(totalFileSize, chunkSize)` returns the metadata for a file cut into chunks of one size. It holds no line counts.
+
+`createStreamingDocumentLoader` requires metadata for every chunk. The lengths must add up to `totalFileSize` when that is known.
 
 ### 1.4 Lines of the whole file
 
@@ -182,7 +187,7 @@ History boundaries:
 
 A transaction begun with `{ groupHistory: true }` records its edits as one undo entry.
 
-- `beginTransaction` and `withTransaction` take the option. `store.applyEdits` uses it.
+- `beginTransaction` and `withTransaction` take the option. An `APPLY_EDITS` action is always recorded as a group of its own, and joins an open one.
 - The group opens with the outermost transaction that asks for it and closes when that transaction ends. Nested transactions join it. Rolling one back removes only its edits from the group.
 - A grouped transaction inside a plain one opens its own group.
 - Undo restores the selection from when the group opened. If the first edit carries a selection, undo restores that one.

@@ -93,7 +93,7 @@ it("keeps reads, Unicode metrics, and compaction local after branching a large a
   expect(lineCharToByte(branch, 0, branch.totalLength, 1)).toBe(3);
   expect(lineByteToChar(branch, 0, branch.totalLength, 8)).toBe(4);
   expect(
-    [...getValueStream(branch, { start: original.totalLength, chunkSize: 3 })]
+    [...getValueStream(branch, { start: original.totalLength, bufferSize: 3 })]
       .map((c) => c.content)
       .join(""),
   ).toBe("branch😀");
@@ -117,7 +117,7 @@ it("retains column checkpoints across more than 64 chunk-backed long lines", asy
   const line = "漢😀x".repeat(2048) + "\n";
   const bytes = new TextEncoder().encode(line.repeat(80));
   const state = documentReducer(
-    createInitialState({ chunkSize: bytes.length }),
+    createInitialState({ chunked: true }),
     DocumentActions.loadChunk(0, bytes),
   );
   const width = new TextEncoder().encode(line).length;
@@ -142,7 +142,7 @@ it("evicts the least recently queried lines when the checkpoint budget fills", a
   const pieces = await import("./piece-table.js");
   const bytes = new TextEncoder().encode("abc\n".repeat(8200));
   const state = documentReducer(
-    createInitialState({ chunkSize: bytes.length }),
+    createInitialState({ chunked: true }),
     DocumentActions.loadChunk(0, bytes),
   );
   function query(line: number): void {
@@ -165,7 +165,7 @@ it("preserves lazy column indexes across edit chains, compaction, and snapshot b
   const line = "漢😀x".repeat(4000) + "\n";
   const bytes = new TextEncoder().encode(line.repeat(4));
   const original = documentReducer(
-    createInitialState({ chunkSize: bytes.length }),
+    createInitialState({ chunked: true }),
     DocumentActions.loadChunk(0, bytes),
   );
   const width = new TextEncoder().encode(line).length;

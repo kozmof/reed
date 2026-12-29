@@ -2,7 +2,7 @@
  * Test migration dispatch with synthetic versions.
  *
  * Injected fixtures test routing, failure, ordering, and field preservation
- * independently of the shipped registry, which migrates version 1 to 2.
+ * independently of the shipped registry.
  */
 
 import { describe, expect, it } from "vitest";
@@ -22,6 +22,7 @@ import { byteOffset } from "../../types/branded.js";
 import type { DocumentState } from "../../types/state.js";
 import { documentReducer } from "./reducer.js";
 import { getValue } from "../core/piece-table.js";
+import { withChunkSize } from "../../../test-utils/old-checkpoint.js";
 
 /** v1 -> v2: renames a field, to show payload rewriting works. */
 const oneToTwo: CheckpointMigration = {
@@ -126,9 +127,12 @@ describe("migrateCheckpointData", () => {
 });
 
 describe("shipped registry", () => {
-  it("ships the version 1 to 2 step", () => {
-    expect(CHECKPOINT_MIGRATIONS.map(({ from, to }) => [from, to])).toEqual([[1, 2]]);
-    expect(CHECKPOINT_VERSION).toBe(2);
+  it("ships a step from each older version", () => {
+    expect(CHECKPOINT_MIGRATIONS.map(({ from, to }) => [from, to])).toEqual([
+      [1, 2],
+      [2, 3],
+    ]);
+    expect(CHECKPOINT_VERSION).toBe(3);
     expect(minimumSupportedVersion()).toBe(1);
   });
 
@@ -148,7 +152,7 @@ describe("shipped registry", () => {
     }
   });
 
-  it("still restores an exact v1 checkpoint unchanged", () => {
+  it("restores a checkpoint of the current version unchanged", () => {
     const store = createDocumentStore({ content: "reed\ncheckpoint\nmigration" });
     const checkpoint = createCheckpoint(store.reconcileNow());
     const restored = restoreCheckpoint(checkpoint);
@@ -165,7 +169,11 @@ describe("restore limits before migration", () => {
     store.dispatch(DocumentActions.insert(byteOffset(4), "!"));
     const checkpoint = createCheckpoint(store.reconcileNow());
     store.dispose();
-    return { ...checkpoint, version: 1 } as Record<string, unknown>;
+    return {
+      ...checkpoint,
+      version: 1,
+      pieceTable: withChunkSize(checkpoint.pieceTable),
+    } as Record<string, unknown>;
   }
 
   const codeOf = (fn: () => unknown): { code: string; message: string } => {
@@ -218,9 +226,11 @@ describe("restore limits before migration", () => {
     store.dispatch(DocumentActions.insert(byteOffset(4), "!"));
     store.dispatch(DocumentActions.replace(byteOffset(1), byteOffset(3), "oa"));
     store.dispatch(DocumentActions.undo());
+    const current = createCheckpoint(store.reconcileNow());
     const checkpoint = {
-      ...createCheckpoint(store.reconcileNow()),
+      ...current,
       version: 1,
+      pieceTable: withChunkSize(current.pieceTable),
     } as Record<string, unknown>;
     store.dispose();
     const table = checkpoint.pieceTable as { pieces: unknown[][] };
@@ -299,7 +309,7 @@ describe("version 1 migration of large or hostile input", { timeout: 30_000 }, (
    */
   function v1WithMissingChunk(chunk: string, changes: readonly unknown[]) {
     const store = createDocumentStore({
-      chunkSize: chunk.length,
+      chunked: true,
       totalFileSize: chunk.length,
       reconcileMode: "none",
     });
@@ -316,6 +326,7 @@ describe("version 1 migration of large or hostile input", { timeout: 30_000 }, (
     return {
       ...v2,
       version: 1,
+      pieceTable: withChunkSize(v2.pieceTable),
       history: {
         limit: Math.max(v2.history.limit, changes.length),
         coalesceTimeout: v2.history.coalesceTimeout,
@@ -370,7 +381,7 @@ describe("version 1 migration of large or hostile input", { timeout: 30_000 }, (
     const chunk0 = "c" + "a".repeat(49) + "x" + "a".repeat(9) + "yz" + "a".repeat(38);
     const chunk1 = "b".repeat(chunk0.length);
     const store = createDocumentStore({
-      chunkSize: chunk0.length,
+      chunked: true,
       totalFileSize: 2 * chunk0.length,
       reconcileMode: "none",
     });
@@ -384,6 +395,7 @@ describe("version 1 migration of large or hostile input", { timeout: 30_000 }, (
       const v1 = {
         ...v2,
         version: 1,
+        pieceTable: withChunkSize(v2.pieceTable),
         history: {
           limit: v2.history.limit,
           coalesceTimeout: v2.history.coalesceTimeout,
@@ -537,5 +549,157 @@ describe("version 1 history that had already gone stale", () => {
     store.dispose();
     checkpoint.history.undo[0].changes[0] = ["i", 12, "X"];
     expect(() => restoreCheckpoint(checkpoint)).toThrow(/past the end of the 4-byte document/);
+  });
+});
+
+describe("version 2, which stored chunkSize", () => {
+  /**
+   * Saved by version 2 with chunkSize 8 for a 20-byte file: declare chunk 1,
+   * load chunks 0 and 2, insert "X" in chunk 2, insert "Y" in chunk 0, undo.
+   */
+  const savedV2 = () => ({
+    format: "reed-checkpoint",
+    version: 2,
+    mode: "exact",
+    revision: 5,
+    selectionRevision: 0,
+    pieceTable: {
+      nextPieceID: 6,
+      totalLength: 13,
+      originalBuffer: "",
+      addBuffer: "WA==",
+      chunkSize: 8,
+      nextExpectedChunk: 3,
+      totalFileSize: 20,
+      loadedChunks: [0, 2],
+      chunks: [
+        [0, "YWFhYWFhYQo="],
+        [2, "Y2NjYw=="],
+      ],
+      chunkMetadata: [[1, 8, 1]],
+      pieces: [
+        ["p0", "c", 0, 3, 0],
+        ["p5", "c", 3, 5, 0],
+        ["p1", "c", 0, 1, 2],
+        ["p2", "a", 0, 1, 1],
+        ["p3", "c", 1, 3, 2],
+      ],
+    },
+    lineIndex: {
+      maxDirtyRanges: 32,
+      unloadedLineCounts: [[1, 1]],
+      lines: [
+        [8, 8],
+        [5, 5],
+      ],
+    },
+    selection: { ranges: [[0, 0]], primaryIndex: 0 },
+    history: {
+      limit: 1000,
+      coalesceTimeout: 0,
+      evictionPolicy: "pin-bounded",
+      undo: [
+        {
+          changes: [["i", 1, "X", 1]],
+          selectionBefore: { ranges: [[0, 0]], primaryIndex: 0 },
+          selectionAfter: { ranges: [[0, 0]], primaryIndex: 0 },
+          timestamp: 1798511077046,
+        },
+      ],
+      redo: [
+        {
+          changes: [["i", 3, "Y"]],
+          selectionBefore: { ranges: [[0, 0]], primaryIndex: 0 },
+          selectionAfter: { ranges: [[0, 0]], primaryIndex: 0 },
+          timestamp: 1798511077047,
+        },
+      ],
+    },
+    metadata: {
+      encoding: "utf-8",
+      lineEnding: "lf",
+      normalizeInsertedLineEndings: false,
+      isDirty: true,
+    },
+    attention: { nextID: 0, attentions: [] },
+  });
+
+  it("declares the chunks that chunkSize gave, and replays the history", () => {
+    const raw = savedV2();
+    const s = createDocumentStoreFromCheckpoint(raw, { reconcileMode: "none" });
+    const { pieceTable, lineIndex } = s.getSnapshot();
+    expect(pieceTable).toMatchObject({ chunked: true, chunkOffsets: [0, 8, 16, 20] });
+    expect(lineIndex.unloadedLineCount).toBe(1);
+    const text = () => getValue(s.getSnapshot().pieceTable);
+    expect(text()).toBe("aaaaaaa\ncXccc");
+    s.dispatch(DocumentActions.loadChunk(1, new TextEncoder().encode("bbbbbbb\n")));
+    s.dispatch(DocumentActions.redo());
+    expect(text()).toBe("aaaYaaaa\nbbbbbbb\ncXccc");
+    s.dispatch(DocumentActions.undo());
+    s.dispatch(DocumentActions.undo());
+    expect(text()).toBe("aaaaaaa\nbbbbbbb\ncccc");
+  });
+
+  it.each<[string, object]>([
+    ["the file size is not known", { totalFileSize: 0 }],
+    ["a loaded chunk has another length", { chunkSize: 9, chunkMetadata: [] }],
+    ["there would be too many chunks", { totalFileSize: 2 ** 50 }],
+  ])("leaves the chunks undeclared when %s", (_, table) => {
+    const raw = savedV2();
+    const payload = { ...raw, pieceTable: { ...raw.pieceTable, ...table } };
+    if ("chunkMetadata" in table) payload.lineIndex.unloadedLineCounts = [];
+    const { pieceTable } = restoreCheckpoint(payload);
+    expect(pieceTable).toMatchObject({ chunked: true, chunkOffsets: null });
+    expect(getValue(pieceTable)).toBe("aaaaaaa\ncXccc");
+  });
+
+  it("declares at most as many chunks as maxCollectionItems", () => {
+    const { pieceTable, ...rest } = createCheckpoint(
+      createDocumentStore({ chunked: true, totalFileSize: 8000 }).getEagerSnapshot(),
+    );
+    // One byte per chunk, since none is loaded.
+    const payload = { ...rest, version: 2, pieceTable: withChunkSize(pieceTable) };
+    const offsets = (maxCollectionItems: number) =>
+      restoreCheckpoint(payload, { maxCollectionItems }).pieceTable.chunkOffsets;
+    expect(offsets(7999)).toBeNull();
+    expect(offsets(8000)).toHaveLength(8001);
+  });
+
+  it("does not count the declared chunks toward the restore limits", () => {
+    // The payload alone holds this many array elements.
+    const count = (value: unknown): number =>
+      typeof value !== "object" || value === null
+        ? 0
+        : (Array.isArray(value) ? value.length : 0) +
+          Object.values(value).reduce((sum: number, item) => sum + count(item), 0);
+    const raw = savedV2();
+    const { pieceTable } = restoreCheckpoint(raw, { maxCollectionItems: count(raw) });
+    expect(pieceTable.chunkOffsets).toEqual([0, 8, 16, 20]);
+  });
+
+  it.each([
+    ["chunkSize", 8, [], true],
+    ["declared chunks alone", 0, [[0, 5, 0]], true],
+    ["neither", 0, [], false],
+  ])("tells chunked mode by %s", (_, chunkSize, chunkMetadata, chunked) => {
+    const { data } = migrateCheckpointData(
+      { version: 2, pieceTable: { chunkSize, chunkMetadata, kept: 1 } },
+      2,
+    );
+    expect(data).toEqual({ version: 3, pieceTable: { chunkMetadata, kept: 1, chunked } });
+  });
+
+  it.each([[-1], ["8"], [undefined], [1.5]])("rejects chunkSize %s", (chunkSize) => {
+    const raw = savedV2();
+    const payload = { ...raw, pieceTable: { ...raw.pieceTable, chunkSize } };
+    expect(() => restoreCheckpoint(payload)).toThrow(
+      expect.objectContaining({ code: "MALFORMED" }),
+    );
+  });
+
+  it("rejects history that does not replay", () => {
+    const raw = savedV2();
+    raw.history.undo[0]!.changes = [["i", 12, "X", 1]];
+    expect(() => restoreCheckpoint(raw)).toThrow(CheckpointError);
   });
 });

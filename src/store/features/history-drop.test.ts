@@ -11,7 +11,6 @@ import { createChunkManager } from "./chunk-manager.js";
 import { getRedoCount } from "./history.js";
 import { byteOffset } from "../../types/branded.js";
 import type { HistoryDropEvent } from "./events.js";
-import { ignoreChunkSizeNotice } from "../../../test-utils/logger.js";
 
 const CHUNK_SIZE = 8;
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -19,11 +18,11 @@ const encode = (text: string) => new TextEncoder().encode(text);
 /** A store with chunks 0 and 1 loaded and a redo entry that points into chunk 0. */
 function pinnedStore(warn: (message: string) => void = () => {}) {
   const store = createDocumentStoreWithEvents({
-    chunkSize: CHUNK_SIZE,
+    chunked: true,
     totalFileSize: CHUNK_SIZE * 2,
     historyEvictionPolicy: "pin-bounded",
     reconcileMode: "none",
-    logger: { warn: ignoreChunkSizeNotice(warn) },
+    logger: { warn: warn },
   });
   store.dispatch(DocumentActions.loadChunk(0, encode("aaaaaaaa")));
   store.dispatch(DocumentActions.loadChunk(1, encode("bbbbbbbb")));
@@ -145,7 +144,7 @@ describe("eviction warning", () => {
   it("reports a logger that throws instead of throwing from dispatch", () => {
     const error = vi.fn();
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 2,
       historyEvictionPolicy: "pin-bounded",
       reconcileMode: "none",

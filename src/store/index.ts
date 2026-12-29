@@ -111,7 +111,7 @@ export {
   setValueWithDiff,
   setValueAuto,
 } from "./features/diff.js";
-export type { TextEdit } from "./features/apply-edits.js";
+export type { TextEdit } from "../types/actions.js";
 export type { HistoryDropReason } from "./features/history-group.js";
 export type { DiffEdit, DiffResult, SetValueOptions } from "./features/diff.js";
 
@@ -186,6 +186,37 @@ export {
 // Asynchronous chunk loading
 export { createChunkManager } from "./features/chunk-manager.js";
 export type { ChunkLoader, ChunkManagerConfig, ChunkManager } from "./features/chunk-manager.js";
+
+// Chunk planning
+export { planFixedChunks } from "./core/chunk-layout.js";
+export { planRowAlignedChunks } from "./features/row-plan.js";
+export type {
+  PlanRowAlignedChunksOptions,
+  RowAlignedPlan,
+  TableSource,
+} from "./features/row-plan.js";
+export type { TableSourceFormat } from "./features/row-converter.js";
+
+// Cells of a table
+export type {
+  CellCount,
+  CellLocation,
+  CellRange,
+  CellTextOptions,
+  CellViewportConfig,
+  RowCount,
+  VisibleCell,
+  VisibleRow,
+} from "./core/cell-index.js";
+
+// Canonical form of a table
+export {
+  CELL_DELIMITER,
+  CELL_ESCAPE,
+  decodeCell,
+  encodeCell,
+  TableFormatError,
+} from "./core/cell-format.js";
 
 // Streaming document lifecycle
 export { createStreamingDocumentLoader } from "./features/streaming-loader.js";

@@ -2,6 +2,7 @@
  * Read visible lines, calculate viewport bounds, and convert document positions.
  */
 
+import { allLinesResident } from "../core/chunk-layout.js";
 import type { DocumentState, SelectionRange, CharSelectionRange } from "../../types/state.js";
 import { byteOffset, charOffset, addByteOffset, type ByteOffset } from "../../types/branded.js";
 import {
@@ -88,7 +89,10 @@ export interface VisibleLinesResult {
   readonly totalLines: number;
   /** Lines represented by the current resident piece/line trees. */
   readonly residentLineCount: number;
-  /** Whether all declared chunk lines are resident. */
+  /**
+   * Whether every declared chunk is resident. Without a declared layout, chunks
+   * declared without a line count are left out.
+   */
   readonly isComplete: boolean;
   /** `lines[*].lineNumber`, `firstLine`, and `lastLine` use resident coordinates. */
   readonly coordinateSpace: "resident";
@@ -330,7 +334,7 @@ export function getVisibleLines(
       lastLine,
       totalLines,
       residentLineCount,
-      isComplete: state.lineIndex.unloadedLineCount === 0,
+      isComplete: allLinesResident(state),
       coordinateSpace: "resident" as const,
     }),
   );

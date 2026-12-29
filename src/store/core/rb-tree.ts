@@ -603,6 +603,31 @@ export function joinBalanced<N extends RBNode<N>>(
 }
 
 /**
+ * The nodes of `list` in order as one red-black tree. Each keeps its payload,
+ * and its own colour and children are replaced.
+ *
+ * Splitting at the median makes the tree nearly complete. Only the deepest
+ * level, whose nodes have no children, is red, which gives every path the same
+ * black height.
+ */
+export function buildBalanced<N extends RBNode<N>>(
+  list: readonly N[],
+  withNode: WithNodeFn<N>,
+): N | null {
+  const deepest = Math.floor(Math.log2(list.length));
+  const build = (start: number, end: number, depth: number): N | null => {
+    if (start >= end) return null;
+    const middle = (start + end - 1) >>> 1;
+    return withNode(list[middle]!, {
+      left: build(start, middle, depth + 1),
+      right: build(middle + 1, end, depth + 1),
+      color: depth > 0 && depth === deepest ? "red" : "black",
+    });
+  };
+  return build(0, list.length, 0);
+}
+
+/**
  * Concatenate two trees whose key ranges do not overlap.
  *
  * The minimum of the right tree becomes the join key, so the black deficit its

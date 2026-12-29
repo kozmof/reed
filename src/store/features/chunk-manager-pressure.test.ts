@@ -28,7 +28,7 @@ const loader = {
 describe("ChunkManager eviction pressure warning", () => {
   it("does not visit the piece tree again while the document stays as it was", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       reconcileMode: "none",
     });

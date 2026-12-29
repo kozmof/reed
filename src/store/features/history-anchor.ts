@@ -375,6 +375,60 @@ export function moveSelectionPastEdit(
   return ranges ? freezeSelection(ranges, selection.primaryIndex) : selection;
 }
 
+/** One edit of `moveSelectionPastEdits`: [start, end) became `length` bytes. */
+export interface AppliedEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly length: number;
+}
+
+/**
+ * `moveSelectionPastEdit` for several edits applied together, giving
+ * `pieceTable`. Offsets refer to the document `selection` describes. The edits
+ * are in ascending order and none starts where the one before it ends, so each
+ * endpoint is next to at most one of them and the rest only shift it.
+ */
+export function moveSelectionPastEdits(
+  pieceTable: PieceTableState,
+  selection: SelectionState,
+  edits: readonly AppliedEdit[],
+): SelectionState {
+  // shifts[i] is how far the edits before edit i move what follows them.
+  const shifts = [0];
+  for (const { start, end, length } of edits) {
+    shifts.push(shifts[shifts.length - 1]! + length - (end - start));
+  }
+  const moverAt = (offset: number): readonly [mover: RangeMover | null, shift: number] => {
+    let low = 0;
+    let high = edits.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (edits[middle]!.end < offset) low = middle + 1;
+      else high = middle;
+    }
+    const shift = shifts[low]!;
+    const edit = edits[low];
+    if (edit === undefined || edit.start > offset) return [null, shift];
+    const start = edit.start + shift;
+    const end = edit.end + shift;
+    return [new RangeMover(pieceTable, start, end, edit.length, false), shift];
+  };
+  const ranges = selection.ranges.map((range) => {
+    const [anchorMover, anchorShift] = moverAt(range.anchor);
+    const [headMover, headShift] = moverAt(range.head);
+    const [anchor, head] = moveEndpoints(
+      range,
+      { offset: byteOffset(range.anchor + anchorShift), key: range.anchorAfterChunk },
+      { offset: byteOffset(range.head + headShift), key: range.headAfterChunk },
+      anchorMover,
+      headMover,
+      false,
+    );
+    return selectionRange(pieceTable, anchor.offset, head.offset, anchor.key, head.key);
+  });
+  return freezeSelection(ranges, selection.primaryIndex);
+}
+
 /**
  * True when both endpoints of `range` lie before `offset`. Such a range stays
  * across an edit or a chunk load at `offset` or later, and its stored keys
@@ -424,7 +478,7 @@ class RangeMover {
    * The endpoint's new offset and key. A key fits only the offset it was
    * stored for, so a snapped endpoint drops it.
    */
-  #move(offset: ByteOffset, key: number | undefined): MovedEndpoint {
+  move(offset: ByteOffset, key: number | undefined): MovedEndpoint {
     const start = this.#start;
     if (offset < start) return { offset, key };
     const landing = this.#landing;
@@ -440,11 +494,11 @@ class RangeMover {
    * key was stored for its old offset, so it keeps the key only when that
    * offset was `start`.
    */
-  #stay(offset: ByteOffset, key: number | undefined): MovedEndpoint {
+  stay(offset: ByteOffset, key: number | undefined): MovedEndpoint {
     const start = this.#start;
     if (offset === start) return { offset, key };
     if (offset > start && offset < this.#end) return { offset: byteOffset(start), key: undefined };
-    return this.#move(offset, key);
+    return this.move(offset, key);
   }
 
   #nextToEdit(offset: number, key: number | undefined): boolean {
@@ -452,21 +506,14 @@ class RangeMover {
   }
 
   moveRange(range: SelectionRange): SelectionRange {
-    const forward = range.anchor < range.head;
-    const backward = range.anchor > range.head;
-    const remoteCaret = this.#remote && range.anchor === range.head;
-    let anchor =
-      remoteCaret || backward
-        ? this.#stay(range.anchor, range.anchorAfterChunk)
-        : this.#move(range.anchor, range.anchorAfterChunk);
-    let head =
-      remoteCaret || forward
-        ? this.#stay(range.head, range.headAfterChunk)
-        : this.#move(range.head, range.headAfterChunk);
-    // A range wholly inside the removed range: its start moved past the
-    // inserted text and its end to before it. Collapse it to a caret there.
-    if (forward && head.offset < anchor.offset) head = anchor;
-    if (backward && anchor.offset < head.offset) anchor = head;
+    const [anchor, head] = moveEndpoints(
+      range,
+      { offset: range.anchor, key: range.anchorAfterChunk },
+      { offset: range.head, key: range.headAfterChunk },
+      this,
+      this,
+      this.#remote,
+    );
     const unmoved = anchor.offset === range.anchor && head.offset === range.head;
     // The stored keys of an unmoved range may no longer be the ones
     // `selectionRange` keeps (see above), but only next to the edit. Keys
@@ -484,6 +531,39 @@ class RangeMover {
     const next = selectionRange(this.#pieceTable, anchor.offset, head.offset, anchor.key, head.key);
     return unmoved && sameRange(next, range) ? range : next;
   }
+}
+
+/**
+ * The endpoints of `range`, each moved past the edit its mover stands for.
+ * Without a mover an endpoint stays. `anchor` and `head` are where the edits
+ * before those put them, which can be in another order than in `range` when
+ * such an edit removed the bytes between them. The end of a non-empty range stays before
+ * inserted text, and so does a caret with `remote` (see `moveSelectionPastEdit`).
+ */
+function moveEndpoints(
+  range: SelectionRange,
+  anchor: MovedEndpoint,
+  head: MovedEndpoint,
+  anchorMover: RangeMover | null,
+  headMover: RangeMover | null,
+  remote: boolean,
+): readonly [anchor: MovedEndpoint, head: MovedEndpoint] {
+  const forward = range.anchor < range.head;
+  const backward = range.anchor > range.head;
+  const remoteCaret = remote && !forward && !backward;
+  const move = (endpoint: MovedEndpoint, mover: RangeMover | null, stays: boolean) => {
+    if (mover === null) return endpoint;
+    return stays
+      ? mover.stay(endpoint.offset, endpoint.key)
+      : mover.move(endpoint.offset, endpoint.key);
+  };
+  const movedAnchor = move(anchor, anchorMover, remoteCaret || backward);
+  const movedHead = move(head, headMover, remoteCaret || forward);
+  // A range wholly inside the removed range: its start moved past the
+  // inserted text and its end to before it. Collapse it to a caret there.
+  if (forward && movedHead.offset < movedAnchor.offset) return [movedAnchor, movedAnchor];
+  if (backward && movedAnchor.offset < movedHead.offset) return [movedHead, movedHead];
+  return [movedAnchor, movedHead];
 }
 
 /**

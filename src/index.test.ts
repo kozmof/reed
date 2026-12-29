@@ -79,7 +79,7 @@ describe("public package entry point", () => {
     expect(store.didEvict(state, state, 0)).toBe(false);
     documentStore.dispose();
 
-    const chunkStore = store.createDocumentStore({ chunkSize: 8, reconcileMode: "none" });
+    const chunkStore = store.createDocumentStore({ chunked: true, reconcileMode: "none" });
     chunkStore.dispatch(store.DocumentActions.loadChunk(0, new TextEncoder().encode("abcdefgh")));
     const beforeEviction = chunkStore.getSnapshot();
     chunkStore.dispatch(store.DocumentActions.evictChunk(0));

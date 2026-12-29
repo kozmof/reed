@@ -50,31 +50,34 @@ open transaction, so that state becomes its committed baseline.
 
 ## 3. Format
 
-The envelope is `{ format: 'reed-checkpoint', version: 2, mode, ... }`. Restore rejects an
-unknown `format` and unsupported versions. A migration registry routes supported older versions before validation. Versions `1` and `2` are supported. See [the migration policy](../docs/adr/001-checkpoint-compatibility.md#decision-1--migration-policy-accepted-implemented).
+The envelope is `{ format: 'reed-checkpoint', version: 3, mode, ... }`. Restore rejects an
+unknown `format` and unsupported versions. A migration registry routes supported older versions before validation. Versions `1` to `3` are supported. See [the migration policy](../docs/adr/001-checkpoint-compatibility.md#decision-1--migration-policy-accepted-implemented).
 
-Version 2 stores chunk placement keys and anchors for history positions.
+Version 3 stores `chunked` in place of `chunkSize`, adds `history.maxBytes`, and leaves out the line count of a chunk declared without one. Version 2 added chunk placement keys and anchors for history positions.
 
 - An add piece tuple may carry a fifth element, its placement key (`afterChunk`). It is omitted when the key is `-1`.
 - A history change tuple ends with its placement key, omitted when `-1`. Its position is an anchored position and may be negative.
 - A history change may carry the exact bytes undo restores, encoded as base64 after the placement key. The tuple shapes are `["i" | "d", position, text, afterChunk, bytes]` or `["r", position, text, oldText, afterChunk, bytes | null, oldBytes]`. `null` holds the place of `bytes` only when `oldBytes` follows, and restore rejects a tuple with more elements than these. They are present only when the text does not encode back to those bytes (malformed UTF-8 or a byte order mark), and the key is then written even when `-1`. Restore takes the byte length from them and counts them toward the decoded-bytes limit.
-- A history placement key must be at most `nextExpectedChunk - 1`. Without chunking, the only valid key is `-1`. A change's anchored position with key `K` must resolve to a non-negative offset in the restored layout, so it is at least minus the lengths of the loaded chunks at or below `K`. A history selection is clamped when undo or redo restores it, so its positions need only be at least minus the file offset where chunk `K + 1` starts. That is `-(K + 1) * chunkSize` without a declared layout. Positions with key `-1` are non-negative. Restore also replays each stack from its newest entry, undo last change first and redo first change first, by the rule `UNDO` and `REDO` apply. It rejects a change that removes bytes past the end of the document it applies to, or whose placement key does not fit there for the text either direction inserts.
-- `UNDO` and `REDO` never apply a change that does not replay by that rule. They drop the entry and the rest of its stack, leave the document unchanged, and emit `history-drop` (see [the public API](05-public-api.md)). A restored version 2 stack replays in full, so this only happens after later loads, evictions, or edits. During version 1 migration, replay keeps the newest valid entries on each stack. It drops the first entry that fails and every older entry.
+- A history placement key must be at most `nextExpectedChunk - 1`. Without chunking, the only valid key is `-1`. A change's anchored position with key `K` must resolve to a non-negative offset in the restored layout, so it is at least minus the lengths of the loaded chunks at or below `K`. A history selection is clamped when undo or redo restores it, so its positions need only be at least minus the file offset where chunk `K + 1` starts. Without a declared layout that is minus `totalFileSize`, or no bound when the file size is not known. Positions with key `-1` are non-negative. Restore also replays each stack from its newest entry, undo last change first and redo first change first, by the rule `UNDO` and `REDO` apply. It rejects a change that removes bytes past the end of the document it applies to, or whose placement key does not fit there for the text either direction inserts.
+- `UNDO` and `REDO` never apply a change that does not replay by that rule. They drop the entry and the rest of its stack, leave the document unchanged, and emit `history-drop` (see [the public API](05-public-api.md)). A stack restored from version 2 or later replays in full, so this only happens after later loads, evictions, or edits. During version 1 migration, replay keeps the newest valid entries on each stack. It drops the first entry that fails and every older entry.
 - A history selection range is `[anchor, head]` or `[anchor, head, anchorAfterChunk, headAfterChunk]`.
 - A live selection range is `[anchor, head]` byte offsets, or `[anchor, head, anchorAfterChunk, headAfterChunk]` when it stores a placement key (see `SelectionRange.anchorAfterChunk`). `null` stands for a key the range does not store. Every action that changes the document moves the selection with it, so a captured key fits its offset. Restore ignores a key that does not fit, as the live selection does.
 - `history.limit` is a non-negative integer. Reed 6.1 and earlier reject a checkpoint whose limit is `0`.
-- No field records a [declared layout](03-loading-and-history.md#13-chunk-lengths). Restore infers one when `chunkMetadata` covers every chunk from 0 and its lengths add up to `totalFileSize`. A store without `chunkSize` saves `chunkSize: 0`, which restore accepts with a declared layout. Capture throws `LAYOUT_UNDECLARED` for such a store until its layout is declared. Reed 6.2 and earlier reject a checkpoint with chunks of varying length, or with chunks and `chunkSize: 0`.
-- Restore checks each chunk's length by the rule `LOAD_CHUNK` applies, so every chunk that loads also restores. Reed 6.2 and earlier reject a chunk shorter than `chunkSize` with no declared metadata when `totalFileSize` is known, unless it is the last chunk at its exact length.
+- No field records a [declared layout](03-loading-and-history.md#13-chunk-lengths). Restore sets one when `chunkMetadata` covers every chunk from 0 and its lengths add up to `totalFileSize`.
+- Restore checks each chunk's length by the rule `LOAD_CHUNK` applies, so every chunk that loads also restores.
+- `history.maxBytes` is the store's `historyMaxBytes`, omitted when there is none.
 - `history.evictionPolicy` is `'pin'`, `'drop'` or `'pin-bounded'`. Restore treats a missing value as `'pin-bounded'`, the default.
 
 The version 1 migration derives each key in the document layout where its history entry applies. It replays undo backward and redo forward from the captured document to recover the original chunk placement. Documents without chunks need no change.
+
+The version 2 migration sets `chunked` when `chunkSize` is positive or chunks are declared. When the file size is known, restore then declares the chunks that `chunkSize` gave, without line counts. It leaves them undeclared when a loaded chunk has another length, or when there are more than 262,144 chunks or more than `maxCollectionItems`. Dispatch `DECLARE_CHUNK_METADATA` after the restore to declare them then.
 
 Byte buffers are base64. Both trees are stored as flat in-order lists. The following example illustrates the wire shape. Its placeholder buffers and abbreviated lists are not a restorable payload.
 
 ```jsonc
 {
   "format": "reed-checkpoint",
-  "version": 2,
+  "version": 3,
   "mode": "exact",
   "revision": 42,
   "selectionRevision": 7,
@@ -83,7 +86,7 @@ Byte buffers are base64. Both trees are stored as flat in-order lists. The follo
     "totalLength": 12345,
     "originalBuffer": "<base64>",
     "addBuffer": "<base64>",
-    "chunkSize": 0,
+    "chunked": false,
     "nextExpectedChunk": 0,
     "totalFileSize": 0,
     "loadedChunks": [],
@@ -204,7 +207,6 @@ string code units. Omitted limits remain unrestricted for backward compatibility
 | `HISTORY_INVALID`        | Bad limit, bad coalesce timeout, a stack deeper than its limit, a history placement key naming a chunk that has not been loaded, or a history change that cannot replay in its document layout |
 | `ATTENTION_DANGLING`     | An attention names an unknown piece or an out-of-range boundary                                                                                                                                |
 | `CHUNKED_NORMALIZE`      | `normalized` capture requested for a chunked document                                                                                                                                          |
-| `LAYOUT_UNDECLARED`      | A document chunked without `chunkSize` was captured before its layout was declared                                                                                                             |
 | `RESOURCE_LIMIT`         | A configured restore resource limit was exceeded                                                                                                                                               |
 
 Error messages name the failing field by path, for example

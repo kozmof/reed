@@ -6,9 +6,9 @@ Section numbers refer to that document. Finish 6.0.1 first. 6.1.0, 6.2.0, and 6.
 ## Decisions
 
 - [x] D1 — Accept the new attention endpoints inside typed text, document them, and ship the change as minor (§5 item 24, option A)
-- [ ] D2 — Choose whether collaboration ships in 7.0.0 or in a later minor release (§5 item 25). Blocks the first 7.0.0 prerelease
-- [ ] D3 — Choose whether CSV and TSV normalization belongs in reed or in a separate package (§5 item 4). Blocks 7.0.0 conversion
-- [ ] D4 — Confirm that users accept converting TSV files before opening them in cell mode (§5 item 11). Blocks 7.0.0
+- [x] D2 — Ship collaboration for table operations in a minor release after 7.0.0 (§5 item 25)
+- [x] D3 — Keep CSV and TSV conversion inside reed (§5 item 4)
+- [x] D4 — Accept converting CSV and TSV files before opening them in cell mode (§5 item 11)
 
 ## 6.0.1 (patch) Groundwork
 
@@ -124,26 +124,29 @@ Done when the 6.3.0 tests in §A.9 pass, and stores with fixed-size chunks repor
 
 ## 7.0.0 (major) Cell mode and logical history
 
-Needs D2, D3, and D4. Release in stages as prereleases. Break each group into smaller tasks when it starts.
+Release in stages as prereleases. Break each group into smaller tasks when it starts.
 
 Core changes
 
-- [ ] Recover or rewrite the models for §A.10.5, §A.11.7, and §A.11.8, rerun them, and commit them
-- [ ] Add `APPLY_EDITS`, and check edits that span chunk boundaries (§5 item 3)
-- [ ] Reimplement `store.applyEdits` on `APPLY_EDITS`
-- [ ] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)
-- [ ] Remove `chunkSize` from `getValueStream`
+- [ ] Rewrite the models for §A.10.5 and §A.11.7 from the rules in the plan, run them, and commit them. The original code is lost
+- [x] Add `APPLY_EDITS`, and check edits that span chunk boundaries (§5 item 3)
+- [x] Reimplement `store.applyEdits` on `APPLY_EDITS`
+- [x] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)
+- [x] Remove `chunkSize` from `getValueStream`
+- [x] Move checkpoints to version 3, with `chunked` in place of `chunkSize`
 
 Canonical form and conversion
 
-- [ ] Add the delimiter constants and the encode and decode functions (§A.2.2)
-- [ ] Add `planRowAlignedChunks` (§A.2.4)
-- [ ] Add `exportTable` (§A.2.4)
+- [x] Add the delimiter constants and the encode and decode functions (§A.2.2)
+- [x] Add `planRowAlignedChunks` (§A.2.4)
+- [ ] Add `exportTable` (§A.2.4), once recorded column operations exist
 
 Cell index and reads
 
-- [ ] Add the `WeakMap` cell index and lazy validation (§A.3)
-- [ ] Add the `query` and `rendering` read functions (§A.4)
+- [x] Add the `WeakMap` cell index (§A.3)
+- [ ] Check loaded rows when their cell index is built (§A.3.2), in stores with `table`
+- [x] Add the `query` and `rendering` read functions for rows and cells (§A.4)
+- [ ] Add the read functions for row and column references, and take the column count from the table record (§A.4)
 
 Cell mode
 
@@ -166,8 +169,9 @@ Checkpoints
 - [ ] Save the new state, and convert old checkpoints (§A.8.9, §A.11.6)
 - [ ] Reject restoring recorded operations or logical entries into a store without `table`
 
-Collaboration (moves to a later release if D2 says so)
+Collaboration (in a minor release after 7.0.0, by D2)
 
+- [ ] Rewrite the model for §A.11.8, run it, and commit it
 - [ ] Add `doc.table.applyRemote` with its checks and the sequence number (§A.11.8)
 - [ ] Add `transform`, and test convergence in the implementation (§A.11.8)
 
@@ -177,6 +181,10 @@ Release
 - [ ] Measure the five configurations listed under the 7.0.0 acceptance criteria
 - [ ] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
   - 6.1.0: `scan.collectPieces` returns fewer pieces, and attention ranges follow D1
+  - 7.0.0: `isTextEditAction` and `ContentChangeAction` include `APPLY_EDITS`, which has no `start` property
+  - 7.0.0: `chunkSize` is gone from the store config, `PieceTableState` and `getValueStream`. Chunks load without a declaration and are only checked against one, so a `chunkSize` with a `totalFileSize` becomes `planFixedChunks`
+  - 7.0.0: `ChunkMetadata.lineCount` is optional, and `isComplete` is false for a declared layout with missing chunks
+  - 7.0.0: checkpoints use version 3, which older versions of Reed cannot restore. They also store `historyMaxBytes`
   - 6.2.0: a store wrapper must pass on the `beginTransaction` argument, and Reed 6.0 cannot restore a checkpoint with `historyLimit: 0`
   - 6.3.0: Reed 6.0 cannot restore a checkpoint with varying chunk lengths or without `chunkSize`, and `PieceTableState` gained `chunked` and `chunkOffsets`
 

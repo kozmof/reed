@@ -201,7 +201,7 @@ describe("EventOrigin on store events", () => {
 
   it("names the chunk load that moved the selection", () => {
     const store = createDocumentStoreWithEvents({
-      chunkSize: 8,
+      chunked: true,
       totalFileSize: 16,
       reconcileMode: "none",
     });
@@ -239,7 +239,7 @@ describe("EventOrigin on store events", () => {
     ],
   ])("reports the events of %s", (_label, setup, expected) => {
     const store = createDocumentStoreWithEvents({
-      chunkSize: 8,
+      chunked: true,
       totalFileSize: 16,
       historyEvictionPolicy: "pin-bounded",
       reconcileMode: "none",

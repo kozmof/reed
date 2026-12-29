@@ -135,7 +135,7 @@ describe("line node identity", () => {
       const rng = makeDeterministicRng(seed * 7919);
       const store = createDocumentStore({
         reconcileMode: "none",
-        ...(chunked ? { chunkSize: CHUNK_SIZE, totalFileSize: bytes.length } : { content: FILE }),
+        ...(chunked ? { chunked: true, totalFileSize: bytes.length } : { content: FILE }),
       });
       const tracker = createNodeTracker();
       tracker.record(store.getSnapshot());

@@ -8,18 +8,20 @@ import { createDocumentStore, createDocumentStoreWithEvents, withTransaction } f
 import { DocumentActions } from "./actions.js";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint.js";
 import { getValue } from "../core/piece-table.js";
-import { ignoreChunkSizeNotice } from "../../../test-utils/logger.js";
+import { planFixedChunks } from "../core/chunk-layout.js";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 
-function chunkedStore(create: typeof createDocumentStore = createDocumentStore) {
+/** A store for a 20-byte file, in chunks of 8, 8 and 4 bytes when `declared`. */
+function chunkedStore(create: typeof createDocumentStore = createDocumentStore, declared = true) {
   const warn = vi.fn();
   const store = create({
-    chunkSize: 8,
+    chunked: true,
     totalFileSize: 20,
     reconcileMode: "none",
-    logger: { warn: ignoreChunkSizeNotice(warn) },
+    logger: { warn },
   });
+  if (declared) store.dispatch(DocumentActions.declareChunkMetadata(planFixedChunks(20, 8)));
   return { store, warn };
 }
 
@@ -34,7 +36,7 @@ describe("rejected chunk loads", () => {
     expect(warn.mock.calls).toEqual([
       [
         "[Reed] LOAD_CHUNK was rejected and loaded nothing: chunk 2 has 5 bytes, which violates " +
-          "the declared file geometry (chunkSize=8, totalFileSize=20).",
+          "the declared file geometry (declared chunks=3, declared byteLength=4, totalFileSize=20).",
       ],
     ]);
   });
@@ -59,9 +61,6 @@ describe("rejected chunk loads", () => {
 
   it("gives the declared length when the bytes contradict it", () => {
     const { store, warn } = chunkedStore();
-    store.dispatch(
-      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 8, lineCount: 0 }]),
-    );
     store.dispatch(DocumentActions.loadChunk(0, encode("abc")));
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0]![0]).toContain("declared byteLength=8");
@@ -112,9 +111,9 @@ describe("rejected chunk loads", () => {
   });
 });
 
-describe("short chunks without declared metadata", () => {
+describe("chunks without declared metadata", () => {
   it("load, and the checkpoint holding them restores", () => {
-    const { store, warn } = chunkedStore();
+    const { store, warn } = chunkedStore(createDocumentStore, false);
     store.dispatch(DocumentActions.loadChunk(0, encode("abc")));
     expect(warn).not.toHaveBeenCalled();
     const checkpoint = createCheckpoint(store.getEagerSnapshot());
@@ -122,20 +121,18 @@ describe("short chunks without declared metadata", () => {
     expect(getValue(restored.pieceTable)).toBe("abc");
   });
 
-  it.each([
-    ["longer than chunkSize", 0, "123456789"],
-    ["past the end of the file", 2, "12345"],
-  ])("are refused by loading and by restore alike when %s", (_, chunkIndex, text) => {
-    const { store, warn } = chunkedStore();
-    store.dispatch(DocumentActions.loadChunk(chunkIndex, encode(text)));
+  it("are refused by loading and by restore alike when longer than the file", () => {
+    const text = "x".repeat(21);
+    const { store, warn } = chunkedStore(createDocumentStore, false);
+    store.dispatch(DocumentActions.loadChunk(0, encode(text)));
     expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toContain("(totalFileSize=20)");
 
-    const { store: source } = chunkedStore();
-    source.dispatch(DocumentActions.loadChunk(chunkIndex, encode("abc")));
-    const saved = createCheckpoint(source.getEagerSnapshot());
+    store.dispatch(DocumentActions.loadChunk(0, encode("abc")));
+    const saved = createCheckpoint(store.getEagerSnapshot());
     const altered = {
       ...saved,
-      pieceTable: { ...saved.pieceTable, chunks: [[chunkIndex, btoa(text)]] },
+      pieceTable: { ...saved.pieceTable, chunks: [[0, btoa(text)]] },
     };
     expect(() => restoreCheckpoint(altered)).toThrow(
       "incompatible with the declared file geometry",

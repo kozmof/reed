@@ -210,7 +210,7 @@ describe("StreamingDocumentLoader randomized stress", () => {
       it(`stays consistent across load/evict/reload — ${config.name} (seed ${seed})`, async () => {
         const fixture = buildFixture({ ...config.content, seed, chunkSize: config.chunkSize });
         const store = createDocumentStore({
-          chunkSize: config.chunkSize,
+          chunked: true,
           totalFileSize: encoder.encode(fixture.fullContent).length,
         });
         const loader = createStreamingDocumentLoader(

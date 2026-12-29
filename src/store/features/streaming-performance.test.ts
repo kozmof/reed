@@ -31,7 +31,7 @@ function added(node: LineIndexNode | null, before: Set<LineIndexNode>): number {
 describe("incremental streaming work", () => {
   it("shares existing lines and scans only incoming bytes plus seam context", () => {
     const bytes = new TextEncoder().encode("abc\r\n".repeat(400));
-    let state = createInitialState({ chunkSize: bytes.length });
+    let state = createInitialState({ chunked: true });
     const scans = vi.spyOn(metrics, "scanPieceLines");
     const reads = vi.spyOn(pieces, "getText");
     let scanned = 0;
@@ -66,7 +66,7 @@ describe("incremental streaming work", () => {
     const text = "漢😀".repeat(100_000) + "\r\n";
     const bytes = new TextEncoder().encode(text);
     const original = documentReducer(
-      createInitialState({ chunkSize: bytes.length }),
+      createInitialState({ chunked: true }),
       DocumentActions.loadChunk(0, bytes),
     );
     const reads = vi.spyOn(pieces, "getText");
@@ -106,7 +106,7 @@ describe("incremental streaming work", () => {
     for (const size of [1, 2, 3, 5]) {
       const chunks: Uint8Array[] = [];
       for (let i = 0; i < bytes.length; i += size) chunks.push(bytes.slice(i, i + size));
-      let state = createInitialState({ chunkSize: size });
+      let state = createInitialState({ chunked: true });
       const resident = new Set<number>();
       const order = chunks.map((_, i) => i).reverse();
       function check() {

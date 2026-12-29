@@ -441,7 +441,7 @@ describe("normalized mode", () => {
   });
 
   it("refuses a chunked document", () => {
-    const state = createInitialState({ chunkSize: 64 }) as DocumentState<"eager">;
+    const state = createInitialState({ chunked: true }) as DocumentState<"eager">;
     expect(() => createCheckpoint(state, { mode: "normalized" })).toThrow(CheckpointError);
     try {
       createCheckpoint(state, { mode: "normalized" });
@@ -486,7 +486,7 @@ describe("chunked documents", () => {
     const chunkSize = 16;
     const chunks = ["alpha line one\n\n", "beta line two!!\n", "gamma line thr\n\n"];
     let state: DocumentState = createInitialState({
-      chunkSize,
+      chunked: true,
       totalFileSize: chunkSize * chunks.length,
     });
     state = documentReducer(
@@ -510,7 +510,7 @@ describe("chunked documents", () => {
     const restored = restoreCheckpoint(createCheckpoint(state));
 
     expect(getValue(restored.pieceTable)).toBe(getValue(state.pieceTable));
-    expect(restored.pieceTable.chunkSize).toBe(state.pieceTable.chunkSize);
+    expect(restored.pieceTable.chunked).toBe(state.pieceTable.chunked);
     expect(restored.pieceTable.chunkMap.size).toBe(state.pieceTable.chunkMap.size);
     expect([...restored.pieceTable.loadedChunks]).toEqual([...state.pieceTable.loadedChunks]);
     expect(restored.pieceTable.nextExpectedChunk).toBe(state.pieceTable.nextExpectedChunk);
@@ -708,8 +708,7 @@ describe("restoring into a live store", () => {
   });
 
   it("keeps a chunked document loadable after restoring into a store", () => {
-    const chunkSize = 16;
-    const source = createDocumentStore({ chunkSize, reconcileMode: "none" });
+    const source = createDocumentStore({ chunked: true, reconcileMode: "none" });
     source.dispatch(DocumentActions.loadChunk(0, textEncoder.encode("sixteen bytes!!\n")));
 
     const restored = createDocumentStoreFromCheckpoint(
@@ -719,7 +718,7 @@ describe("restoring into a live store", () => {
     restored.dispatch(DocumentActions.loadChunk(1, textEncoder.encode("another chunk!!\n")));
 
     expect(getValue(restored.getSnapshot().pieceTable)).toBe("sixteen bytes!!\nanother chunk!!\n");
-    expect(restored.getSnapshot().pieceTable.chunkSize).toBe(chunkSize);
+    expect(restored.getSnapshot().pieceTable.chunked).toBe(true);
 
     restored.dispose();
     source.dispose();
@@ -730,7 +729,7 @@ describe("restore rejects untrustworthy payloads", () => {
   const base = createCheckpoint(editedStore().getEagerSnapshot());
 
   function loadedChunkCheckpoint(): DocumentCheckpoint {
-    let state: DocumentState = createInitialState({ chunkSize: 16 });
+    let state: DocumentState = createInitialState({ chunked: true });
     state = documentReducer(
       state,
       DocumentActions.loadChunk(0, textEncoder.encode("sixteen bytes!!\n")),
@@ -1030,7 +1029,7 @@ describe("restore rejects untrustworthy payloads", () => {
   });
 
   it("rejects a chunk piece whose chunk is absent", () => {
-    let state: DocumentState = createInitialState({ chunkSize: 16 });
+    let state: DocumentState = createInitialState({ chunked: true });
     state = documentReducer(
       state,
       DocumentActions.loadChunk(0, textEncoder.encode("sixteen bytes!!\n")),
@@ -1066,7 +1065,7 @@ describe("restore rejects untrustworthy payloads", () => {
   });
 
   it("rejects a chunk piece reading past its chunk", () => {
-    let state: DocumentState = createInitialState({ chunkSize: 16 });
+    let state: DocumentState = createInitialState({ chunked: true });
     state = documentReducer(
       state,
       DocumentActions.loadChunk(0, textEncoder.encode("sixteen bytes!!\n")),
@@ -1084,7 +1083,7 @@ describe("restore rejects untrustworthy payloads", () => {
   });
 
   it("rejects chunk pieces that are out of index order", () => {
-    let state: DocumentState = createInitialState({ chunkSize: 16 });
+    let state: DocumentState = createInitialState({ chunked: true });
     state = documentReducer(
       state,
       DocumentActions.loadChunk(0, textEncoder.encode("sixteen bytes!!\n")),
@@ -1272,7 +1271,7 @@ describe("checkpoint line content validation", () => {
 
   it("validates UTF-8 and CRLF across chunk pieces", () => {
     const bytes = textEncoder.encode("é🎉\r\n日本語\r\nx");
-    const store = createDocumentStore({ chunkSize: 1, reconcileMode: "none" });
+    const store = createDocumentStore({ chunked: true, reconcileMode: "none" });
     store.dispatch(
       DocumentActions.loadChunks(
         Array.from(bytes, (byte, chunkIndex) => ({
@@ -1316,7 +1315,7 @@ describe("checkpoint line content validation", () => {
           data: new Uint8Array(bytes.slice(i * chunkSize, (i + 1) * chunkSize)),
         });
       }
-      const store = createDocumentStore({ chunkSize, reconcileMode: "none" });
+      const store = createDocumentStore({ chunked: true, reconcileMode: "none" });
       store.dispatch(DocumentActions.loadChunks(chunks));
       const checkpoint = createCheckpoint(store.getEagerSnapshot());
 

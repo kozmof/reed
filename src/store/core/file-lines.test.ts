@@ -154,7 +154,7 @@ describe("file-wide lines", () => {
   });
 
   it("gives null after an unloaded chunk with no declared line count", () => {
-    const store = createDocumentStore({ chunkSize: 2, reconcileMode: "none" });
+    const store = createDocumentStore({ chunked: true, reconcileMode: "none" });
     store.dispatch(DocumentActions.loadChunk(0, encode("a\n")));
     const state = store.dispatch(DocumentActions.loadChunk(2, encode("c\n")));
     expect(query.toFileLine(state, 0)).toEqual({ startLine: 0, endLine: 0, complete: true });

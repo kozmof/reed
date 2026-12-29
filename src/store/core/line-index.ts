@@ -468,6 +468,86 @@ function updateLineLengthLazy(
   });
 }
 
+/** A change to the length of the line that holds byte `position`. */
+export interface LineLengthChange {
+  readonly position: number;
+  readonly byteDelta: number;
+  readonly charDelta: number;
+}
+
+/**
+ * Apply `changes`, in ascending order of position, in one pass. Positions refer
+ * to `state`. No line is added or removed, and later offsets stay lazy as after
+ * `updateLineLengthLazy`. k changes in n lines cost O(k log(n/k + 1)).
+ */
+export function changeLineLengthsLazy(
+  state: LineIndexState,
+  changes: readonly LineLengthChange[],
+): LineIndexState {
+  if (state.root === null || changes.length === 0) return state;
+  const dirty: DirtyLineRangeEntry[] = [];
+  const visit = (
+    node: LineIndexNode,
+    base: number,
+    firstLine: number,
+    from: number,
+    to: number,
+  ): LineIndexNode => {
+    if (from >= to) return node;
+    const lineStart = base + (node.left?.subtreeByteLength ?? 0);
+    const lineEnd = lineStart + node.lineLength;
+    const line = firstLine + (node.left?.subtreeLineCount ?? 0);
+    // Like `updateLineLengthInTree`: a position at the end of the last line of
+    // the document belongs to that line.
+    const own = node.left === null ? from : firstAtOrAfter(changes, lineStart, from, to);
+    const after = node.right === null ? to : firstAtOrAfter(changes, lineEnd, own, to);
+    const left = node.left === null ? null : visit(node.left, base, firstLine, from, own);
+    let byteDelta = 0;
+    let charDelta = 0;
+    for (let i = own; i < after; i++) {
+      byteDelta += changes[i]!.byteDelta;
+      charDelta += changes[i]!.charDelta;
+    }
+    if (byteDelta !== 0 && line + 1 < state.lineCount) {
+      dirty.push(createDirtyRange(line + 1, END_OF_DOCUMENT, byteDelta));
+    }
+    const right = node.right === null ? null : visit(node.right, lineEnd, line + 1, after, to);
+    return withLineIndexNode(node, {
+      left,
+      right,
+      lineLength: node.lineLength + byteDelta,
+      charLength: node.charLength + charDelta,
+    });
+  };
+  const root = visit(state.root, 0, 0, 0, changes.length);
+  if (dirty.length === 0) return withLineIndexState(state, { root });
+  return withLineIndexState(state, {
+    root,
+    dirtyRanges:
+      state.dirtyRanges === "full-rebuild-needed"
+        ? state.dirtyRanges
+        : mergeDirtyRanges([...state.dirtyRanges, ...dirty], state.maxDirtyRanges),
+    rebuildPending: true,
+  });
+}
+
+/** First of `changes` in [from, to) at or after `position`. */
+function firstAtOrAfter(
+  changes: readonly LineLengthChange[],
+  position: number,
+  from: number,
+  to: number,
+): number {
+  let low = from;
+  let high = to;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (changes[middle]!.position < position) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
 /**
  * Update line length in the tree at the given position.
  *

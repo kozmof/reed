@@ -40,7 +40,6 @@ import { collectPieces, compactAddBuffer, getBytes } from "../core/piece-table.j
 import { collectLines } from "../core/line-index.js";
 import { resolveAllAttentions } from "../core/attention.js";
 import { encodeBase64 } from "../core/base64.js";
-import { awaitsChunkLayout } from "../core/chunk-layout.js";
 import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { scanPieceLines } from "../core/decoded-metrics.js";
 
@@ -80,7 +79,10 @@ function captureChunkMetadata(
 ): CheckpointChunkMetadata[] {
   const entries: CheckpointChunkMetadata[] = [];
   for (const metadata of chunkMetadata.values()) {
-    entries.push([metadata.chunkIndex, metadata.byteLength, metadata.lineCount]);
+    const { chunkIndex, byteLength, lineCount } = metadata;
+    entries.push(
+      lineCount === undefined ? [chunkIndex, byteLength] : [chunkIndex, byteLength, lineCount],
+    );
   }
   return entries.sort((a, b) => a[0] - b[0]);
 }
@@ -91,7 +93,7 @@ function capturePieceTable(pieceTable: PieceTableState): CheckpointPieceTable {
     totalLength: pieceTable.totalLength,
     originalBuffer: encodeBase64(unwrapReadonlyUint8Array(pieceTable.originalBuffer)),
     addBuffer: encodeBase64(unwrapReadonlyUint8Array(pieceTable.addBuffer.bytes)),
-    chunkSize: pieceTable.chunkSize,
+    chunked: pieceTable.chunked,
     nextExpectedChunk: pieceTable.nextExpectedChunk,
     totalFileSize: pieceTable.totalFileSize,
     loadedChunks: [...pieceTable.loadedChunks].sort((a, b) => a - b),
@@ -201,6 +203,7 @@ function captureHistory(history: HistoryState): CheckpointHistory {
     limit: history.limit,
     coalesceTimeout: history.coalesceTimeout,
     evictionPolicy: history.evictionPolicy,
+    ...(history.maxBytes !== undefined && { maxBytes: history.maxBytes }),
     undo: pstackToArray(history.undoStack).map(captureHistoryEntry),
     redo: pstackToArray(history.redoStack).map(captureHistoryEntry),
   };
@@ -276,7 +279,7 @@ function captureNormalizedCheckpoint(state: DocumentState<"eager">): DocumentChe
       totalLength: bytes.length,
       originalBuffer: encodeBase64(bytes),
       addBuffer: "",
-      chunkSize: 0,
+      chunked: false,
       nextExpectedChunk: 0,
       totalFileSize: 0,
       loadedChunks: [],
@@ -306,8 +309,7 @@ function captureNormalizedCheckpoint(state: DocumentState<"eager">): DocumentChe
  * @param state - Fully reconciled state to capture
  * @param options - Capture fidelity and add-buffer compaction
  * @throws CheckpointError with code `CHUNKED_NORMALIZE` for a normalized capture
- *         of a chunked document, or `LAYOUT_UNDECLARED` for a chunked document that
- *         has neither a `chunkSize` nor a declared layout
+ *         of a chunked document
  */
 export function createCheckpoint(
   state: DocumentState<"eager">,
@@ -318,14 +320,6 @@ export function createCheckpoint(
 
   if (mode === "normalized") {
     return captureNormalizedCheckpoint(state);
-  }
-  // The format has no field for chunked mode. Restore recognizes it by chunkSize
-  // or a declared layout, and would take this state for a document without chunks.
-  if (awaitsChunkLayout(state.pieceTable)) {
-    fail(
-      "LAYOUT_UNDECLARED",
-      "a chunked document without chunkSize has no checkpoint until its layout is declared: dispatch DECLARE_CHUNK_METADATA for every chunk first",
-    );
   }
 
   let source = state;

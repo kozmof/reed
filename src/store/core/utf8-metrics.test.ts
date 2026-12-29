@@ -75,7 +75,7 @@ it("keeps decoder-based offsets correct across loaded chunk seams and edits", as
   const text = "漢😀x".repeat(4000);
   const bytes = new TextEncoder().encode(text);
   const size = 4097; // splits UTF-8 sequences
-  let state = createInitialState({ chunkSize: size, totalFileSize: bytes.length });
+  let state = createInitialState({ chunked: true, totalFileSize: bytes.length });
   const chunks = [];
   for (let start = 0; start < bytes.length; start += size) {
     chunks.push({ chunkIndex: start / size, data: bytes.slice(start, start + size) });
@@ -98,7 +98,7 @@ it("carries chunk checkpoints through shifted lines and preserves snapshot branc
   const text = "first\n" + "漢😀x".repeat(4000) + "\nlast";
   const bytes = new TextEncoder().encode(text);
   const original = documentReducer(
-    createInitialState({ chunkSize: bytes.length }),
+    createInitialState({ chunked: true }),
     DocumentActions.loadChunk(0, bytes),
   );
   const end = 6 + 32001;

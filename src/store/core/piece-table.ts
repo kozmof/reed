@@ -41,6 +41,7 @@ import {
 } from "./state.js";
 import { unwrapReadonlyUint8Array } from "./runtime-readonly.js";
 import {
+  buildBalanced,
   ensureBlackRoot,
   fixInsertWithPath,
   joinBalanced,
@@ -74,40 +75,22 @@ export type { DocumentChunk, StreamOptions } from "./piece-table-stream.js";
 
 /**
  * Validate that a chunk's byte length is consistent with the declared file
- * geometry. Reject a chunk whose length contradicts
- * `ChunkMetadata.byteLength`, exceeds `chunkSize`, or extends past a known
- * `totalFileSize`. These lengths are inconsistent with backing-file offsets.
- * Returns true when the length is acceptable, including when the relevant
- * geometry is unknown (no declared metadata, `totalFileSize === 0`).
+ * geometry. A chunk with declared metadata must have the declared length. With
+ * a declared layout, only a chunk in the layout is accepted. Without one, a
+ * chunk with no metadata only has to fit in a known `totalFileSize`.
  *
- * With a declared layout, only the declared length is accepted, and only for a
- * chunk in the layout. The rest applies without one.
- *
- * Chunk `i` is taken to start at byte `i * chunkSize` of the file, so with a
- * known `totalFileSize` it must end at or before that size. Chunks of varying
- * length packed one after another therefore fail near the end of the file.
- *
- * This check does not require every chunk but the last to be full. A shorter
- * chunk with no declared metadata passes, and checkpoint restore accepts it by
- * this same check. DECLARE_CHUNK_METADATA is stricter when `totalFileSize` is
- * known, and requires the exact length,
- * `min(chunkSize, totalFileSize - i * chunkSize)`.
+ * Loading and checkpoint restore share this check, so every chunk that loads
+ * also restores.
  */
 export function isChunkByteLengthValid(
-  pieceTable: Pick<
-    PieceTableState,
-    "chunkSize" | "chunkOffsets" | "totalFileSize" | "chunkMetadata"
-  >,
+  pieceTable: Pick<PieceTableState, "chunkOffsets" | "totalFileSize" | "chunkMetadata">,
   chunkIndex: number,
   byteLength: number,
 ): boolean {
-  const { chunkSize, chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
+  const { chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
   const declared = chunkMetadata.get(chunkIndex);
-  if (chunkOffsets !== null) return declared !== undefined && byteLength === declared.byteLength;
-  if (declared !== undefined && byteLength !== declared.byteLength) return false;
-  if (chunkSize > 0 && byteLength > chunkSize) return false;
-  if (totalFileSize > 0 && chunkIndex * chunkSize + byteLength > totalFileSize) return false;
-  return true;
+  if (declared !== undefined) return byteLength === declared.byteLength;
+  return chunkOffsets === null && (totalFileSize === 0 || byteLength <= totalFileSize);
 }
 
 /** The declared geometry `isChunkByteLengthValid` checks a chunk against, for messages. */
@@ -115,15 +98,13 @@ export function describeChunkGeometry(
   pieceTable: Parameters<typeof isChunkByteLengthValid>[0],
   chunkIndex: number,
 ): string {
-  const { chunkSize, chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
+  const { chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
   const declared = chunkMetadata.get(chunkIndex);
-  return (
-    (chunkOffsets === null
-      ? `chunkSize=${chunkSize}`
-      : `declared chunks=${chunkOffsets.length - 1}`) +
-    (declared !== undefined ? `, declared byteLength=${declared.byteLength}` : "") +
-    (totalFileSize > 0 ? `, totalFileSize=${totalFileSize}` : "")
-  );
+  return [
+    ...(chunkOffsets !== null ? [`declared chunks=${chunkOffsets.length - 1}`] : []),
+    ...(declared !== undefined ? [`declared byteLength=${declared.byteLength}`] : []),
+    ...(totalFileSize > 0 ? [`totalFileSize=${totalFileSize}`] : []),
+  ].join(", ");
 }
 
 // =============================================================================
@@ -1114,6 +1095,145 @@ export function pieceTableDelete(
       nextPieceID,
     }),
   );
+}
+
+/** One edit of `pieceTableApplyEdits`: replace [start, end) with `length` bytes. */
+export interface PieceTableEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly length: number;
+  /** Placement key of the inserted bytes. */
+  readonly key: FittedKey;
+}
+
+/**
+ * Apply `edits` to the document in one pass. Their offsets refer to `state`,
+ * in ascending order, and they must not overlap. `inserted` holds the bytes they
+ * insert, one edit after the other.
+ *
+ * Attention points are not migrated, so only use this when there are none.
+ *
+ * Each subtree takes the edits that fall in it and is returned as it is without
+ * any, so k edits in m pieces cost O(k log(m/k + 1)) instead of copying a whole
+ * path for each edit.
+ */
+export function pieceTableApplyEdits(
+  state: PieceTableState,
+  edits: readonly PieceTableEdit[],
+  inserted: Uint8Array,
+): PieceTableState {
+  let nextPieceID = state.nextPieceID;
+  const allocatePieceID = (): PieceID => pieceID(`p${nextPieceID++}`);
+  const { totalLength } = state;
+
+  const insertedPieces: (PieceNode | null)[] = [];
+  let addStart = state.addBuffer.length;
+  let nextLength = totalLength;
+  for (const { start, end, length, key } of edits) {
+    insertedPieces.push(
+      length === 0
+        ? null
+        : createPieceNode(
+            "add",
+            byteOffset(addStart),
+            byteLength(length),
+            "black",
+            null,
+            null,
+            allocatePieceID(),
+            key,
+          ),
+    );
+    addStart += length;
+    nextLength += length - (end - start);
+  }
+
+  /** First edit of [from, to) that starts at or after `offset`. */
+  const firstStartingAt = (offset: number, from: number, to: number): number => {
+    let low = from;
+    let high = to;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (edits[middle]!.start < offset) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+
+  // Rebuild the subtree at document offset `base` with edits [from, to), which
+  // are those that start inside it or remove bytes from it. Text goes in where
+  // its edit starts, before the byte there.
+  const rebuild = (
+    node: PieceNode | null,
+    base: number,
+    from: number,
+    to: number,
+  ): PieceNode | null => {
+    if (node === null || from >= to) return node;
+    const nodeStart = base + (node.left?.subtreeLength ?? 0);
+    const nodeEnd = nodeStart + node.length;
+    const ownFrom = firstStartingAt(nodeStart, from, to);
+    const ownTo = firstStartingAt(nodeEnd, ownFrom, to);
+    // The edit before each bound can also remove bytes past it.
+    const reaches = (edit: number, offset: number): boolean =>
+      edit >= from && edits[edit]!.end > offset;
+    const left = rebuild(node.left, base, from, ownFrom);
+    const right = rebuild(node.right, nodeEnd, reaches(ownTo - 1, nodeEnd) ? ownTo - 1 : ownTo, to);
+
+    const pieces: PieceNode[] = [];
+    let kept = nodeStart;
+    let id: PieceID | null = node.id;
+    const keepUntil = (offset: number): void => {
+      if (offset > kept) {
+        pieces.push(
+          offset - kept === node.length
+            ? node
+            : makePiece(
+                node,
+                byteOffset(node.start + kept - nodeStart),
+                byteLength(offset - kept),
+                id ?? allocatePieceID(),
+              ),
+        );
+        id = null;
+      }
+    };
+    for (let i = reaches(ownFrom - 1, nodeStart) ? ownFrom - 1 : ownFrom; i < ownTo; i++) {
+      const { start, end } = edits[i]!;
+      if (start >= nodeStart) {
+        keepUntil(start);
+        const piece = insertedPieces[i];
+        if (piece) pieces.push(piece);
+      }
+      kept = Math.max(kept, Math.min(end, nodeEnd), start);
+    }
+    keepUntil(nodeEnd);
+
+    if (pieces.length === 0) return joinTrees(left, right, withPiece);
+    if (pieces.length === 1) return joinBalanced(left, pieces[0]!, right, withPiece);
+    const middle = buildBalanced(pieces.slice(1, -1), withPiece);
+    return joinBalanced(
+      joinBalanced(left, pieces[0]!, middle, withPiece),
+      pieces[pieces.length - 1]!,
+      right,
+      withPiece,
+    );
+  };
+
+  // Text at the end of the document starts inside no piece.
+  const atEnd = firstStartingAt(totalLength, 0, edits.length);
+  let root = rebuild(state.root, 0, 0, atEnd);
+  for (let i = atEnd; i < edits.length; i++) {
+    const piece = insertedPieces[i];
+    if (piece) root = joinBalanced(root, piece, null, withPiece);
+  }
+  return freezePieceTableState({
+    ...state,
+    root: carryPieceIdentityIndex(state.root, root && ensureBlackRoot(root, withPiece)),
+    addBuffer: state.addBuffer.append(inserted),
+    totalLength: nextLength,
+    nextPieceID,
+  });
 }
 
 // =============================================================================

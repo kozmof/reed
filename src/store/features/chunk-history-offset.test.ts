@@ -36,7 +36,7 @@ import { getTextForAttention } from "../core/attention.js";
 import { query } from "../../api/query.js";
 import { lineByteToChar, lineCharToByte } from "../core/line-offsets.js";
 import { rebuildLineIndexFromPieceTableState } from "./edit.js";
-import { CheckpointError } from "../../types/checkpoint.js";
+import { CHECKPOINT_VERSION, CheckpointError } from "../../types/checkpoint.js";
 import { collectLines, rebuildLineIndex } from "../core/line-index.js";
 import * as lineIndexModule from "../core/line-index.js";
 import { getUndoCount, getRedoCount } from "./history.js";
@@ -54,6 +54,7 @@ import { applyUntrackedEdit, historyPush, makeDeleteChange, makeInsertChange } f
 import type { DocumentAction } from "../../types/actions.js";
 import { validateAction } from "../../types/actions.js";
 import { makeDeterministicRng } from "../../../test-utils/large-content.js";
+import { withChunkSize } from "../../../test-utils/old-checkpoint.js";
 
 /** A history selection holding one cursor at anchored `position` with key `key`. */
 function anchoredCursor(key: number, position: number): HistorySelectionState {
@@ -83,7 +84,7 @@ function makeStore(
   undoGroupTimeout = 0,
 ) {
   return createDocumentStore({
-    chunkSize: CHUNK_SIZE,
+    chunked: true,
     totalFileSize: CHUNK_SIZE * chunkCount,
     reconcileMode: "none",
     historyEvictionPolicy,
@@ -487,7 +488,7 @@ describe("checkpoints carry placement keys and anchors", () => {
     s.dispatch(DocumentActions.insert(byteOffset(4), "Y"));
     s.dispatch(DocumentActions.undo());
     const checkpoint = createCheckpoint(s.reconcileNow());
-    expect(checkpoint.version).toBe(2);
+    expect(checkpoint.version).toBe(CHECKPOINT_VERSION);
 
     let state: DocumentState = restoreCheckpoint(JSON.parse(JSON.stringify(checkpoint)));
     state = documentReducer(state, DocumentActions.loadChunk(0, enc(CHUNK0)));
@@ -529,7 +530,7 @@ describe("checkpoints carry placement keys and anchors", () => {
       ...v2,
       version: 1,
       pieceTable: {
-        ...v2.pieceTable,
+        ...withChunkSize(v2.pieceTable),
         pieces: v2.pieceTable.pieces.map((p: unknown[]) => (p[1] === "a" ? p.slice(0, 4) : p)),
       },
       history: {
@@ -597,7 +598,7 @@ describe("randomized edits, loads, evictions, undo and redo", () => {
         const random = rng(seed * 7919 + (policy === "drop" ? 1 : 0));
         const pick = (n: number) => Math.floor(random() * n);
         let state = createInitialState({
-          chunkSize: CHUNK_SIZE,
+          chunked: true,
           totalFileSize: CHUNK_SIZE * CHUNKS.length,
           historyEvictionPolicy: policy,
         });
@@ -702,7 +703,7 @@ describe("history selections that pointed into an evicted chunk", () => {
 describe("events for chunk loads and evictions", () => {
   function makeEventStore(policy: HistoryEvictionPolicy) {
     return createDocumentStoreWithEvents({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 2,
       reconcileMode: "none",
       historyEvictionPolicy: policy,
@@ -835,11 +836,11 @@ describe("checkpoint restore validates history anchors", () => {
     expect(() => restoreCheckpoint(atKey(1, -8))).toThrow(/placement keys out of document order/);
     expect(() => restoreCheckpoint(atKey(1, -9))).toThrow(/at least -8/);
     // A selection is clamped on restore, so it keeps the bound that holds in
-    // any layout: one chunk length per chunk at or below its key.
+    // any layout. No chunk is declared, so that is the length of the file.
     const selectionAt = (position: number) =>
       editUndo(checkpoint, (entry) => (entry.selectionBefore.ranges[0] = [position, 2, 0, 0]));
-    expect(() => restoreCheckpoint(selectionAt(-8))).not.toThrow();
-    expect(() => restoreCheckpoint(selectionAt(-9))).toThrow(/at least -8/);
+    expect(() => restoreCheckpoint(selectionAt(-16))).not.toThrow();
+    expect(() => restoreCheckpoint(selectionAt(-17))).toThrow(/at least -16/);
   });
 
   it("rejects a history selection range with one placement key", () => {
@@ -875,7 +876,7 @@ describe("Byte preservation when undoing deletes", () => {
     // Chunk 0 ends with the lead byte of "é" and chunk 1 starts with its
     // continuation byte. With chunk 1 evicted, 0xC3 is an incomplete character
     // that decodes to U+FFFD (three bytes), and the delete splits at the hole.
-    const s = createDocumentStore({ chunkSize: 4, totalFileSize: 12, reconcileMode: "none" });
+    const s = createDocumentStore({ chunked: true, totalFileSize: 12, reconcileMode: "none" });
     const bytes = [
       new Uint8Array([0x61, 0x62, 0x63, 0xc3]),
       new Uint8Array([0xa9, 0x66, 0x67, 0x68]),
@@ -907,7 +908,7 @@ describe("Byte preservation when undoing deletes", () => {
   it("restores a deleted byte order mark so older entries stay aligned", () => {
     // Decoding drops the BOM, so the deleted text is shorter than the bytes.
     const s = createDocumentStore({
-      chunkSize: 8,
+      chunked: true,
       totalFileSize: 16,
       reconcileMode: "none",
     });
@@ -991,7 +992,7 @@ describe("Deleted bytes, cursor placement, and checkpoint restore", () => {
     // Chunk 0 ends with the first three bytes of a four-byte emoji. With chunk
     // 1 not loaded they decode to one U+FFFD, which is also three bytes.
     const s = createDocumentStore({
-      chunkSize: 8,
+      chunked: true,
       totalFileSize: 16,
       reconcileMode: "none",
       undoGroupTimeout: 60_000,
@@ -1070,7 +1071,7 @@ describe("Deleted bytes, cursor placement, and checkpoint restore", () => {
     const v2 = JSON.parse(JSON.stringify(createCheckpoint(s.reconcileNow())));
     // Version 1 stored no eviction policy.
     const { evictionPolicy: _, ...history } = v2.history;
-    const v1 = { ...v2, version: 1, history };
+    const v1 = { ...v2, version: 1, pieceTable: withChunkSize(v2.pieceTable), history };
 
     const pinned = createDocumentStoreFromCheckpoint(v1);
     expect(pinned.getSnapshot().history.evictionPolicy).toBe("pin-bounded");
@@ -1260,7 +1261,7 @@ describe("Checkpoint migration and selection anchors", () => {
       ...v2,
       version: 1,
       pieceTable: {
-        ...v2.pieceTable,
+        ...withChunkSize(v2.pieceTable),
         pieces: v2.pieceTable.pieces.map((p: unknown[]) => (p[1] === "a" ? p.slice(0, 4) : p)),
       },
       history: { limit: v2.history.limit, coalesceTimeout: v2.history.coalesceTimeout, ...history },
@@ -1390,7 +1391,7 @@ describe("History replay across placement keys and UTF-8 seams", () => {
   });
 
   it("counts the lines of a delete over several runs from the runs' joined text", () => {
-    const s = createDocumentStore({ chunkSize: 8, totalFileSize: 16, reconcileMode: "none" });
+    const s = createDocumentStore({ chunked: true, totalFileSize: 16, reconcileMode: "none" });
     s.dispatch(DocumentActions.loadChunk(0, enc("ab\né\nc\n")));
     s.dispatch(DocumentActions.loadChunk(1, enc("d\n😀e\n")));
     // Bytes from chunk 0 and chunk 1 have different keys: two runs, each of
@@ -1495,7 +1496,7 @@ describe("History replay across placement keys and UTF-8 seams", () => {
       for (const seed of [1, 2, 3, 4, 5, 6]) {
         it(`policy ${policy}, seed ${seed}`, () => {
           const s = createDocumentStore({
-            chunkSize: SIZE,
+            chunked: true,
             totalFileSize: FILE.length,
             reconcileMode: "none",
             historyEvictionPolicy: policy,
@@ -1845,7 +1846,7 @@ describe("Selection updates, byte order marks, and eviction guards", () => {
     const SIZE = 400;
     const store = (chunks: Uint8Array[]) => {
       const s = createDocumentStore({
-        chunkSize: SIZE,
+        chunked: true,
         totalFileSize: SIZE * chunks.length,
         reconcileMode: "none",
       });
@@ -1890,7 +1891,7 @@ describe("Selection updates, byte order marks, and eviction guards", () => {
     it("moves to the nearer end of a run just over leftover length", () => {
       const bytes = Uint8Array.from([0x61, 0x80, 0x80, 0x80, 0x80, 0x62]);
       const s = createDocumentStore({
-        chunkSize: bytes.length,
+        chunked: true,
         totalFileSize: bytes.length,
         reconcileMode: "none",
       });
@@ -1907,7 +1908,7 @@ describe("Selection updates, byte order marks, and eviction guards", () => {
       // Three continuation bytes with no lead byte, as an eviction leaves them.
       const bytes = Uint8Array.from([0x61, 0x80, 0x80, 0x80, 0x62]);
       const s = createDocumentStore({
-        chunkSize: bytes.length,
+        chunked: true,
         totalFileSize: bytes.length,
         reconcileMode: "none",
       });
@@ -1921,7 +1922,7 @@ describe("Selection updates, byte order marks, and eviction guards", () => {
       // continuation byte of é belongs to it, so the run is three long.
       const bytes = Uint8Array.from([0x61, 0xc3, 0xa9, 0x9f, 0x98, 0x80, 0x62]);
       const s = createDocumentStore({
-        chunkSize: bytes.length,
+        chunked: true,
         totalFileSize: bytes.length,
         reconcileMode: "none",
       });
@@ -1950,7 +1951,7 @@ describe("Selection updates, byte order marks, and eviction guards", () => {
       for (const [raw, expected] of cases) {
         const bytes = Uint8Array.from(raw);
         const s = createDocumentStore({
-          chunkSize: bytes.length,
+          chunked: true,
           totalFileSize: bytes.length,
           reconcileMode: "none",
         });
@@ -1965,7 +1966,7 @@ describe("Selection updates, byte order marks, and eviction guards", () => {
       // A complete 4-byte character, then three leftovers, then "b".
       const bytes = Uint8Array.from([0xf0, 0x9f, 0x98, 0x80, 0x9f, 0x98, 0x80, 0x62]);
       const s = createDocumentStore({
-        chunkSize: bytes.length,
+        chunked: true,
         totalFileSize: bytes.length,
         reconcileMode: "none",
       });
@@ -2038,7 +2039,7 @@ describe("Caret boundaries on insert and load, and selection restoration on redo
   // 世 and chunk 1 starts with its two continuation bytes.
   const SPLIT = enc("abcdefg世hijklmn");
   const splitStore = () =>
-    createDocumentStore({ chunkSize: 8, totalFileSize: SPLIT.length, reconcileMode: "none" });
+    createDocumentStore({ chunked: true, totalFileSize: SPLIT.length, reconcileMode: "none" });
   const loadSplit = (s: Store, i: number) =>
     s.dispatch(DocumentActions.loadChunk(i, SPLIT.slice(i * 8, (i + 1) * 8)));
   const atBoundary = (s: Store) => {
@@ -2113,7 +2114,7 @@ describe("Legacy checkpoint validation and edit selection boundaries", () => {
       ...v2,
       version: 1,
       pieceTable: {
-        ...v2.pieceTable,
+        ...withChunkSize(v2.pieceTable),
         pieces: v2.pieceTable.pieces.map((p: unknown[]) => (p[1] === "a" ? p.slice(0, 4) : p)),
       },
       history: { limit: v2.history.limit, coalesceTimeout: v2.history.coalesceTimeout, ...history },
@@ -2203,7 +2204,7 @@ describe("Legacy checkpoint validation and edit selection boundaries", () => {
     // continuation bytes.
     const split = enc("abcdefg世hijklmn");
     const s = createDocumentStore({
-      chunkSize: 8,
+      chunked: true,
       totalFileSize: split.length,
       reconcileMode: "none",
     });
@@ -2274,7 +2275,7 @@ describe("Placement keys in migrated version 1 history", () => {
       ...v2,
       version: 1,
       pieceTable: {
-        ...v2.pieceTable,
+        ...withChunkSize(v2.pieceTable),
         pieces: v2.pieceTable.pieces.map((p: unknown[]) => (p[1] === "a" ? p.slice(0, 4) : p)),
       },
       history: {
@@ -2295,7 +2296,7 @@ describe("Placement keys in migrated version 1 history", () => {
 
   it("gives a migrated undo the key of the chunk its deleted bytes came from", () => {
     const chunks = ["abcdef", "\nghijk", "lmnopq"];
-    const s = createDocumentStore({ chunkSize: 6, totalFileSize: 18, reconcileMode: "none" });
+    const s = createDocumentStore({ chunked: true, totalFileSize: 18, reconcileMode: "none" });
     s.dispatch(DocumentActions.loadChunk(0, enc(chunks[0]!)));
     s.dispatch(DocumentActions.loadChunk(2, enc(chunks[2]!)));
     // "l", the first byte of chunk 2, which chunk 1 loads before.
@@ -2310,7 +2311,7 @@ describe("Placement keys in migrated version 1 history", () => {
 
   it("tells apart bytes a migrated undo cut from either side of the gap", () => {
     const chunks = ["abcdef", "\nghijk", "lmnopq"];
-    const s = createDocumentStore({ chunkSize: 6, totalFileSize: 18, reconcileMode: "none" });
+    const s = createDocumentStore({ chunked: true, totalFileSize: 18, reconcileMode: "none" });
     s.dispatch(DocumentActions.loadChunk(0, enc(chunks[0]!)));
     s.dispatch(DocumentActions.loadChunk(2, enc(chunks[2]!)));
     // "f" ends chunk 0 and "lm" starts chunk 2, deleted one at a time.
@@ -2375,7 +2376,7 @@ describe("Placement keys in migrated version 1 history", () => {
     // Distinct bytes, so where each deleted run came from is not a guess.
     const DISTINCT = ["abcdef", "\nghijk", "lmnopq"];
     const distinct = (steps: (s: ReturnType<typeof createDocumentStore>) => void) => {
-      const s = createDocumentStore({ chunkSize: 6, totalFileSize: 18, reconcileMode: "none" });
+      const s = createDocumentStore({ chunked: true, totalFileSize: 18, reconcileMode: "none" });
       s.dispatch(DocumentActions.loadChunk(0, enc(DISTINCT[0]!)));
       s.dispatch(DocumentActions.loadChunk(2, enc(DISTINCT[2]!)));
       steps(s);
@@ -2457,7 +2458,7 @@ describe("Placement keys in migrated version 1 history", () => {
      */
     const session = (seed: number, typing: boolean) => {
       const s = createDocumentStore({
-        chunkSize: SIZE,
+        chunked: true,
         totalFileSize: FILE.length,
         reconcileMode: "none",
         historyEvictionPolicy: "pin",
@@ -2845,7 +2846,7 @@ describe("EVICT_CHUNKS", () => {
 
   it("emits history-drop when it discards entries", () => {
     const s = createDocumentStoreWithEvents({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 2,
       reconcileMode: "none",
       historyEvictionPolicy: "pin-bounded",
@@ -2974,7 +2975,7 @@ describe("Byte order marks in text reads, UTF-8 splices, and batch eviction acti
     for (let round = 0; round < 2000; round++) {
       const bytes = Uint8Array.from({ length: 1 + Math.floor(rng() * 7) }, () => pick(bytePool));
       const s = createDocumentStore({
-        chunkSize: bytes.length,
+        chunked: true,
         totalFileSize: bytes.length,
         reconcileMode: "none",
       });
@@ -3320,7 +3321,7 @@ describe("Replay placement validation, history events, and eviction defaults", (
     const SIZE = 400;
     const tail = Uint8Array.of(0x82, 0xac, 0x80, 0x80);
     const s = createDocumentStore({
-      chunkSize: SIZE,
+      chunked: true,
       totalFileSize: SIZE * 2 + tail.length,
       reconcileMode: "none",
     });
@@ -3387,7 +3388,7 @@ describe("Primary range when setting selection ranges", () => {
 describe("History-drop event snapshots during listener dispatch", () => {
   it("describes the eviction in history-drop, not a listener's dispatch during it", () => {
     const s = createDocumentStoreWithEvents({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 2,
       reconcileMode: "none",
       historyEvictionPolicy: "drop",
@@ -3424,7 +3425,7 @@ describe("History-drop event snapshots during listener dispatch", () => {
 
 describe("Byte order marks in streamed text", () => {
   const streamed = (s: Store, start = 0, chunkSize = 2) =>
-    [...getValueStream(s.getSnapshot().pieceTable, { start, chunkSize })]
+    [...getValueStream(s.getSnapshot().pieceTable, { start, bufferSize: chunkSize })]
       .map((chunk) => chunk.content)
       .join("");
 

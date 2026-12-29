@@ -3,6 +3,7 @@
  * Unit tests for reducer, state factories, action creators, and invariants.
  */
 
+import { planFixedChunks } from "../core/chunk-layout.js";
 import { describe, it, expect, vi } from "vitest";
 import {
   pstackSize,
@@ -148,16 +149,11 @@ describe("State Factories", () => {
   });
 
   describe("assertValidDocumentStoreConfig validation throws", () => {
-    it("throws for negative chunkSize", () => {
-      expect(() => createInitialState({ chunkSize: -1 })).toThrow(
-        "chunkSize must be a non-negative integer",
-      );
-    });
-
-    it("throws for fractional chunkSize", () => {
-      expect(() => createInitialState({ chunkSize: 0.5 })).toThrow(
-        "chunkSize must be a non-negative integer",
-      );
+    it("throws for chunkSize, which 7.0.0 removed", () => {
+      for (const chunkSize of [0, 64]) {
+        expect(() => createInitialState({ chunkSize } as object)).toThrow("pass chunked: true");
+      }
+      expect(() => createInitialState({ chunkSize: undefined } as object)).not.toThrow();
     });
 
     it("throws for negative totalFileSize", () => {
@@ -1532,7 +1528,7 @@ describe("Immutability", () => {
   });
 
   it("should not allow piece-table collection mutation", () => {
-    const state = createInitialState({ chunkSize: 4 });
+    const state = createInitialState({ chunked: true });
 
     expect(() => {
       (state.pieceTable.loadedChunks as unknown as Set<number>).add(1);
@@ -1580,7 +1576,7 @@ describe("Immutability", () => {
 
   it("should defensively copy chunk bytes before storing them in state", () => {
     const bytes = new Uint8Array([0x41, 0x42, 0x43]);
-    const state0 = createInitialState({ chunkSize: 3, totalFileSize: 3 });
+    const state0 = createInitialState({ chunked: true, totalFileSize: 3 });
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
 
     bytes[0] = 0x58;
@@ -1642,14 +1638,14 @@ import { getText } from "../core/piece-table.js";
 import { reconcileFull } from "../core/line-index.js";
 
 describe("LOAD_CHUNK", () => {
-  it("is a no-op when chunkSize is 0 (non-chunked mode)", () => {
-    const state = createInitialState({ content: "hello" }); // no chunkSize → 0
+  it("is a no-op when the store is not in chunked mode", () => {
+    const state = createInitialState({ content: "hello" });
     const next = documentReducer(state, DocumentActions.loadChunk(0, textEncoder.encode("world")));
     expect(next).toBe(state);
   });
 
   it("accepts out-of-order chunk loads (random-access support)", () => {
-    const state = createInitialState({ chunkSize: 64 });
+    const state = createInitialState({ chunked: true });
     // Accept chunk 1 as the first load even though chunk 0 is not loaded yet.
     const bytes = textEncoder.encode("hello");
     const next = documentReducer(state, DocumentActions.loadChunk(1, bytes));
@@ -1661,7 +1657,7 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("is a no-op for a duplicate load of the same chunk", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const state1 = documentReducer(
       state0,
       DocumentActions.loadChunk(0, textEncoder.encode("hello")),
@@ -1675,20 +1671,20 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("is a no-op when data is empty", () => {
-    const state = createInitialState({ chunkSize: 64 });
+    const state = createInitialState({ chunked: true });
     const next = documentReducer(state, DocumentActions.loadChunk(0, new Uint8Array(0)));
     expect(next).toBe(state);
   });
 
   it("increases totalLength by the chunk byte length", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("Hello\nWorld\n");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     expect(state1.pieceTable.totalLength).toBe(bytes.length);
   });
 
   it("makes chunk content readable via getText", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const content = "Hello\nWorld\n";
     const bytes = textEncoder.encode(content);
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
@@ -1697,7 +1693,7 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("advances nextExpectedChunk after a successful load", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const state1 = documentReducer(
       state0,
       DocumentActions.loadChunk(0, textEncoder.encode("chunk0")),
@@ -1706,7 +1702,7 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("loads a batch atomically and advances revision by the number loaded", () => {
-    const state0 = createInitialState({ chunkSize: 8 });
+    const state0 = createInitialState({ chunked: true });
     const state1 = documentReducer(
       state0,
       DocumentActions.loadChunks([
@@ -1721,7 +1717,8 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("rejects an entire batch when one chunk violates geometry", () => {
-    const state = createInitialState({ chunkSize: 8, totalFileSize: 16 });
+    let state = createInitialState({ chunked: true, totalFileSize: 16 });
+    state = documentReducer(state, DocumentActions.declareChunkMetadata(planFixedChunks(16, 8)));
     const next = documentReducer(
       state,
       DocumentActions.loadChunks([
@@ -1733,7 +1730,7 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("loads two sequential chunks and concatenates their content", () => {
-    const state0 = createInitialState({ chunkSize: 8 });
+    const state0 = createInitialState({ chunked: true });
     const bytes0 = textEncoder.encode("Hello\n");
     const bytes1 = textEncoder.encode("World\n");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes0));
@@ -1750,7 +1747,7 @@ describe("LOAD_CHUNK", () => {
 
   it("keeps UTF-16 line metrics correct when UTF-8 sequences span chunks", () => {
     const bytes = textEncoder.encode("🎉");
-    const state0 = createInitialState({ chunkSize: 2 });
+    const state0 = createInitialState({ chunked: true });
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes.slice(0, 2)));
     const state2 = documentReducer(state1, DocumentActions.loadChunk(1, bytes.slice(2)));
 
@@ -1768,7 +1765,7 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("updates the line index with the new chunk lines", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("line1\nline2\nline3\n");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     // After reconciliation, line count should include the new lines (4: 3 + trailing empty)
@@ -1777,7 +1774,7 @@ describe("LOAD_CHUNK", () => {
   });
 
   it("bumps the revision on a successful load", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const state1 = documentReducer(
       state0,
       DocumentActions.loadChunk(0, textEncoder.encode("data")),
@@ -1788,13 +1785,13 @@ describe("LOAD_CHUNK", () => {
 
 describe("EVICT_CHUNK", () => {
   it("is a no-op when the chunk is not loaded", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const next = documentReducer(state0, DocumentActions.evictChunk(0));
     expect(next).toBe(state0);
   });
 
   it("decreases totalLength after eviction", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("Hello World");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     const state2 = documentReducer(state1, DocumentActions.evictChunk(0));
@@ -1802,7 +1799,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("removes chunk from chunkMap after eviction", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("Hello World");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     const state2 = documentReducer(state1, DocumentActions.evictChunk(0));
@@ -1810,7 +1807,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("makes evicted content unreadable (tree empty after clean eviction)", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("Hello World");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     const state2 = documentReducer(state1, DocumentActions.evictChunk(0));
@@ -1818,7 +1815,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("is blocked when user edits exist in the chunk range", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("Hello World");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     // Insert a user edit within the loaded chunk
@@ -1829,7 +1826,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("is blocked when bytes have been deleted from the chunk with no add pieces remaining", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("abcdef");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     const state2 = documentReducer(state1, DocumentActions.delete(byteOffset(2), byteOffset(4)));
@@ -1841,7 +1838,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("bumps the revision on a successful eviction", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("data");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     const state2 = documentReducer(state1, DocumentActions.evictChunk(0));
@@ -1849,7 +1846,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("evicting chunk 0 then loading chunk 0 again is allowed (re-load of evicted chunk)", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes = textEncoder.encode("data");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
     const state2 = documentReducer(state1, DocumentActions.evictChunk(0));
@@ -1861,7 +1858,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("accepts gap-then-fill out-of-order loading (chunk 0, chunk 2, then chunk 1)", () => {
-    const state0 = createInitialState({ chunkSize: 8 });
+    const state0 = createInitialState({ chunked: true });
     const b0 = textEncoder.encode("aaaa");
     const b1 = textEncoder.encode("bbbb");
     const b2 = textEncoder.encode("cccc");
@@ -1876,7 +1873,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("re-loaded chunk content appears at the correct document position", () => {
-    const state0 = createInitialState({ chunkSize: 64 });
+    const state0 = createInitialState({ chunked: true });
     const bytes0 = textEncoder.encode("AAA");
     const bytes1 = textEncoder.encode("BBB");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes0));
@@ -1893,7 +1890,7 @@ describe("EVICT_CHUNK", () => {
   });
 
   it("preserves red-black invariants when eviction leaves four pieces", () => {
-    let state = createInitialState({ chunkSize: 1 });
+    let state = createInitialState({ chunked: true });
     for (let i = 0; i < 5; i++) {
       state = documentReducer(state, DocumentActions.loadChunk(i, new Uint8Array([65 + i])));
     }
@@ -1906,7 +1903,7 @@ describe("EVICT_CHUNK", () => {
   it("preserves red-black invariants across varied chunk counts and evictions", () => {
     for (let chunkCount = 2; chunkCount <= 24; chunkCount++) {
       for (let evicted = 0; evicted < chunkCount; evicted++) {
-        let state = createInitialState({ chunkSize: 1 });
+        let state = createInitialState({ chunked: true });
         for (let i = 0; i < chunkCount; i++) {
           state = documentReducer(state, DocumentActions.loadChunk(i, new Uint8Array([65])));
         }

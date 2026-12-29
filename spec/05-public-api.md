@@ -21,6 +21,8 @@ Additional flat runtime exports:
 
 - `createChunkManager`
 - `createStreamingDocumentLoader`
+- `planFixedChunks`
+- `planRowAlignedChunks`, `encodeCell`, `decodeCell`, `CELL_DELIMITER`, `CELL_ESCAPE`, and `TableFormatError` (see [tables](12-tables.md))
 - `createReconciliationScheduler`
 
 Not present in current codebase:
@@ -60,8 +62,7 @@ Supported config fields (`DocumentStoreConfig`):
 - `logger` — optional diagnostics sink. Without a store logger, callback failures are reported through `console.error`. The store warns through it when `EVICT_CHUNKS`, which ChunkManager sends, discards undo or redo history, after the eviction commits. Outside a transaction it warns immediately. Inside a transaction it waits for the outermost commit. Rollback discards the warning. It also warns when it refuses a `LOAD_CHUNK`, `LOAD_CHUNKS` or `DECLARE_CHUNK_METADATA`, at once even inside a transaction. Without it, a refused action gives no warning, and the store gives the warning for an eviction a ChunkManager dispatched to that manager's `logger`, if it has one
 - `historyLimit` — maximum undo entries (default 1000). `0` records no history
 - `historyMaxBytes` — maximum estimated size of the undo history in bytes, none by default (see [history limits](03-loading-and-history.md#32-history-limits))
-- `chunked` — load the content as chunks. Without `chunkSize`, it requires `totalFileSize` and a [declared layout](03-loading-and-history.md#13-chunk-lengths)
-- `chunkSize` — deprecated, and removed in 7.0.0. The store's `logger` receives a warning when it is passed
+- `chunked` — load the content as chunks, default `false`. Requires empty `content` (see [chunk lengths](03-loading-and-history.md#13-chunk-lengths)). Passing `chunkSize`, which it replaces, throws a `TypeError`
 - `encoding` — currently only `'utf-8'` is supported
 - `lineEnding`
 - `undoGroupTimeout`
@@ -134,7 +135,7 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 ### 2.7 Additional store namespace exports
 
 - `store.withTransaction(store, fn, options?)` — takes the options of `beginTransaction`
-- `store.applyEdits(store, edits)` — apply `{ start, end, text }` edits as one undo entry and return the new state. Offsets refer to the document before any edit. Throws `RangeError` and changes nothing when edits overlap, are out of order, or reach outside the document
+- `store.applyEdits(store, edits)` — apply `{ start, end, text }` edits with one `APPLY_EDITS` action, as one undo entry, and return the new state. Offsets refer to the document before any edit. Throws `RangeError` and changes nothing when edits overlap, are out of order, or reach outside the document
 - `store.isDocumentStore(value)`
 - `store.dispatchValidated(store, value)`
 - `store.setValue(store, newContent, options?)`
@@ -146,7 +147,7 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 - `store.unsafe.*` reconciliation helpers (`reconcileRange`, `reconcileFull`, `reconcileViewport`)
 - action validators/guards (`isDocumentAction`, `validateAction`, etc.)
 
-Import `createChunkManager`, `createStreamingDocumentLoader`, and `createReconciliationScheduler` directly from the package. These functions are flat runtime exports.
+Import `createChunkManager`, `createStreamingDocumentLoader`, `planFixedChunks`, and `createReconciliationScheduler` directly from the package. These functions are flat runtime exports.
 
 ## 3. Event Semantics
 
@@ -162,7 +163,9 @@ Supported event types:
 
 Auto-emitted by `store.createDocumentStoreWithEvents`:
 
-- `content-change` (`INSERT/DELETE/REPLACE/APPLY_REMOTE`)
+- `content-change` (`INSERT/DELETE/REPLACE/APPLY_EDITS/APPLY_REMOTE`).
+  `APPLY_EDITS` fires one event, whose `affectedRanges` holds the range of each
+  edit's text after the change. An edit that only deletes has an empty range.
 - `selection-change` fires when an action replaces the selection. This includes
   explicit selection changes and changes caused by edits, undo or redo, chunk
   loads, and chunk evictions. The event's `origin` names the action (see
@@ -256,6 +259,7 @@ doc.addEventListener("selection-change", (e) => {
     case "INSERT":
     case "DELETE":
     case "REPLACE":
+    case "APPLY_EDITS":
     case "APPLY_REMOTE":
       return followEdit(e);
     default:
@@ -266,7 +270,7 @@ doc.addEventListener("selection-change", (e) => {
 ```
 
 Check `origin.types` for what else the action did. Only `INSERT`, `DELETE`,
-`REPLACE`, and `APPLY_REMOTE` list `content-change`. An `UNDO` or `REDO` that
+`REPLACE`, `APPLY_EDITS`, and `APPLY_REMOTE` list `content-change`. An `UNDO` or `REDO` that
 applies an entry changes the text but lists `history-change` instead. One whose
 entry no longer replays lists `history-drop`.
 

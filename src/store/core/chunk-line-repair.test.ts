@@ -24,7 +24,7 @@ function decoderLineMetrics(bytes: readonly number[]): Array<[number, number]> {
 }
 
 function loadInChunks(bytes: readonly number[], chunkSize: number, order: readonly number[]) {
-  const store = createDocumentStore({ chunkSize, reconcileMode: "none" });
+  const store = createDocumentStore({ chunked: true, reconcileMode: "none" });
   for (const index of order) {
     const data = new Uint8Array(bytes.slice(index * chunkSize, (index + 1) * chunkSize));
     store.dispatch(DocumentActions.loadChunk(index, data));

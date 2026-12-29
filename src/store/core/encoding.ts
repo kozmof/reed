@@ -22,7 +22,7 @@ function replacementCharCount(text: string): number {
 }
 
 /** Number of UTF-8 encoded U+FFFD sequences (EF BF BD) in `bytes`. */
-function encodedReplacementCount(bytes: Uint8Array): number {
+export function encodedReplacementCount(bytes: Uint8Array): number {
   let count = 0;
   for (let i = bytes.indexOf(0xef); i >= 0; i = bytes.indexOf(0xef, i + 1)) {
     if (bytes[i + 1] === 0xbf && bytes[i + 2] === 0xbd) count++;

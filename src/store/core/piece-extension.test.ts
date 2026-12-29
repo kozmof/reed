@@ -82,7 +82,7 @@ describe("piece extension", () => {
 
   it("does not extend a piece under another placement key", () => {
     const store = createDocumentStore({
-      chunkSize: 4,
+      chunked: true,
       totalFileSize: 12,
       reconcileMode: "none",
     });

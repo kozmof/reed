@@ -57,13 +57,15 @@ import { inOrderPieces } from "../core/piece-table-stream.js";
 import { decodedCharLength, joinDecoded, type DecodedSummary } from "../core/decoded-metrics.js";
 import { utf8ByteLength } from "../core/encoding.js";
 import { loadedLengthAtOrBelow } from "../core/chunk-anchor.js";
-import { declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
+import { declaredChunkOffsets, knownChunkCount, planFixedChunks } from "../core/chunk-layout.js";
 import {
   describeChunkGeometry,
   isChunkByteLengthValid,
   pieceTableDelete,
   pieceTableInsertPlaceholder,
 } from "../core/piece-table.js";
+import { DocumentActions } from "./actions.js";
+import { declareChunkMetadata } from "./chunk-actions.js";
 import { changeReplayFailure, nextBoundary, selectionRange } from "./history-anchor.js";
 import { insertedLength, removedLength } from "./history-entry.js";
 import { GrowableBuffer } from "../core/growable-buffer.js";
@@ -469,52 +471,45 @@ function restorePieceTable(
   const source = readObject(raw, "pieceTable");
   const originalBuffer = readBytes(source.originalBuffer, "pieceTable.originalBuffer", budget);
   const addBytes = readBytes(source.addBuffer, "pieceTable.addBuffer", budget);
-  const chunkSize = readCount(source.chunkSize, "pieceTable.chunkSize");
+  const chunked = readBoolean(source.chunked, "pieceTable.chunked");
   const nextExpectedChunk = readCount(source.nextExpectedChunk, "pieceTable.nextExpectedChunk");
   const totalFileSize = readCount(source.totalFileSize, "pieceTable.totalFileSize");
 
-  // Read the metadata first. A checkpoint saves no flag for a declared layout,
-  // so whether the chunk lengths may vary is inferred from the metadata.
+  // Read the metadata first, since the chunks are checked against it.
   const chunkMetadata = new Map<number, ChunkMetadata>();
   const rawMetadata = readArray(source.chunkMetadata, "pieceTable.chunkMetadata", budget);
   let lastMetadataIndex = -1;
+  let declaredBytes = 0;
   for (let i = 0; i < rawMetadata.length; i++) {
     const what = `pieceTable.chunkMetadata[${i}]`;
     const tuple = readArray(rawMetadata[i], what, budget);
     const chunkIndex = readCount(tuple[0], `${what}[0]`);
     const byteLengthValue = readCount(tuple[1], `${what}[1]`);
-    const lineCount = readCount(tuple[2], `${what}[2]`);
+    const lineCount = tuple.length > 2 ? readCount(tuple[2], `${what}[2]`) : undefined;
     if (chunkIndex <= lastMetadataIndex) {
       fail("MALFORMED", `${what}[0] must be unique and strictly ascending`);
     }
     if (byteLengthValue === 0) fail("MALFORMED", `${what}[1] must be positive`);
     chunkMetadata.set(
       chunkIndex,
-      Object.freeze({ chunkIndex, byteLength: byteLengthValue, lineCount }),
+      Object.freeze({
+        chunkIndex,
+        byteLength: byteLengthValue,
+        ...(lineCount !== undefined && { lineCount }),
+      }),
     );
     lastMetadataIndex = chunkIndex;
+    declaredBytes += byteLengthValue;
+  }
+  if (totalFileSize > 0 && declaredBytes > totalFileSize) {
+    fail(
+      "MALFORMED",
+      `pieceTable.chunkMetadata declares ${declaredBytes} bytes, above totalFileSize ${totalFileSize}`,
+    );
   }
   const chunkOffsets = declaredChunkOffsets(chunkMetadata, totalFileSize);
-  const chunked = chunkSize > 0 || chunkOffsets !== null;
-  const geometry = { chunked, chunkSize, chunkOffsets, totalFileSize, chunkMetadata };
+  const geometry = { chunkOffsets, totalFileSize, chunkMetadata };
   const expectedChunkCount = knownChunkCount(geometry);
-
-  // Without a declared layout, each declared length is the one chunkSize gives.
-  if (chunkOffsets === null) {
-    for (const { chunkIndex, byteLength: length } of chunkMetadata.values()) {
-      const what = `pieceTable.chunkMetadata for chunk ${chunkIndex}`;
-      if (length > chunkSize) {
-        fail("MALFORMED", `${what} is incompatible with chunkSize ${chunkSize}`);
-      }
-      if (
-        expectedChunkCount !== undefined &&
-        (chunkIndex >= expectedChunkCount ||
-          length !== Math.min(chunkSize, totalFileSize - chunkIndex * chunkSize))
-      ) {
-        fail("MALFORMED", `${what} is incompatible with the declared file geometry`);
-      }
-    }
-  }
 
   const chunkMap = new Map<number, Uint8Array>();
   const rawChunks = readArray(source.chunks, "pieceTable.chunks", budget);
@@ -528,7 +523,7 @@ function restorePieceTable(
     }
     const bytes = readBytes(tuple[1], `${what}[1]`, budget);
     if (!chunked || bytes.length === 0) {
-      fail("MALFORMED", `${what} has ${bytes.length} bytes but chunkSize is ${chunkSize}`);
+      fail("MALFORMED", `${what} has ${bytes.length} bytes and chunked is ${chunked}`);
     }
     // The check LOAD_CHUNK makes, so every chunk that loads also restores.
     if (!isChunkByteLengthValid(geometry, chunkIndex, bytes.length)) {
@@ -625,7 +620,6 @@ function restorePieceTable(
     totalLength,
     chunkMap: readonlyChunkMap,
     chunked,
-    chunkSize,
     chunkOffsets,
     nextExpectedChunk,
     loadedChunks,
@@ -914,7 +908,7 @@ function restoreSelection(
  * - `"selection"`: a selection is clamped into the document when restored,
  *   so it only needs the bound that holds whichever chunks are loaded: minus the
  *   file offset where the chunk after its key starts. Without a declared layout
- *   that is at most `(key + 1) * chunkSize`.
+ *   that offset is at most `totalFileSize`, or unknown when that is not declared.
  *
  * Both are `0` for key `-1`.
  */
@@ -934,13 +928,13 @@ function readAnchor(
       `${keyWhat} is placement key ${afterChunk} but only chunks up to ${maxKey} have been loaded`,
     );
   }
-  const { chunkOffsets, chunkSize } = pieceTable;
+  const { chunkOffsets, totalFileSize } = pieceTable;
   const maxLengthBefore =
     kind === "change"
       ? loadedLengthAtOrBelow(pieceTable, afterChunk)
-      : chunkOffsets !== null
-        ? chunkOffsets[afterChunk + 1]!
-        : Math.min((afterChunk + 1) * chunkSize, Number.MAX_SAFE_INTEGER);
+      : afterChunk < 0
+        ? 0
+        : (chunkOffsets?.[afterChunk + 1] ?? (totalFileSize || Number.MAX_SAFE_INTEGER));
   return { position: readInteger(rawPosition, positionWhat, -maxLengthBefore), afterChunk };
 }
 
@@ -1186,6 +1180,11 @@ function restoreHistory(
           budget,
         );
 
+  const maxBytes =
+    source.maxBytes === undefined
+      ? undefined
+      : readInteger(source.maxBytes, "history.maxBytes", 1, "a positive safe integer");
+
   const rawUndo = readArray(source.undo, "history.undo", budget);
   const rawRedo = readArray(source.redo, "history.redo", budget);
   assertResourceLimit(rawUndo.length + rawRedo.length, limits.maxHistoryEntries, "history entries");
@@ -1215,6 +1214,7 @@ function restoreHistory(
     limit,
     coalesceTimeout,
     evictionPolicy,
+    ...(maxBytes !== undefined && { maxBytes }),
   });
 }
 
@@ -1399,6 +1399,31 @@ function migrate(source: Record<string, unknown>, version: number): Record<strin
   }
 }
 
+/** The most chunks `declareFixedChunks` declares, since a payload can name any size. */
+const MAX_CONVERTED_CHUNKS = 1 << 18;
+
+/**
+ * Declare the chunks that `chunkSize` gave a file of known size in versions 1
+ * and 2, so the document keeps its chunk count and length checks. The document
+ * stays as it is when a chunk in memory has another length, or when there are
+ * more chunks than `maxChunks`.
+ */
+function declareFixedChunks(
+  state: DocumentState<"eager">,
+  source: Record<string, unknown>,
+  maxChunks: number,
+): DocumentState<"eager"> {
+  const { chunkSize } = source.pieceTable as { chunkSize: number };
+  const { totalFileSize, chunkOffsets } = state.pieceTable;
+  if (chunkSize === 0 || totalFileSize === 0 || chunkOffsets !== null) return state;
+  if (Math.ceil(totalFileSize / chunkSize) > maxChunks) return state;
+  const metadata = planFixedChunks(totalFileSize, chunkSize);
+  return declareChunkMetadata(
+    state,
+    DocumentActions.declareChunkMetadata(metadata),
+  ) as DocumentState<"eager">;
+}
+
 /**
  * Rebuild a document state from a checkpoint.
  *
@@ -1444,16 +1469,23 @@ export function restoreCheckpoint(
   const lineIndex = restoreLineIndex(migrated.lineIndex, pieceTable, revision, budget);
   validateChunkLineIndex(pieceTable, lineIndex);
 
-  return Object.freeze({
+  const state: DocumentState<"eager"> = Object.freeze({
     revision,
     selectionRevision: readCount(migrated.selectionRevision, "checkpoint.selectionRevision"),
     pieceTable,
     lineIndex,
     selection: restoreSelection(migrated.selection, "selection", pieceTable, budget),
-    history: restoreHistory(migrated.history, pieceTable, budget, version !== CHECKPOINT_VERSION),
+    // Only version 1 can hold history that does not replay (see migrateV1ToV2).
+    history: restoreHistory(migrated.history, pieceTable, budget, version === 1),
     metadata: restoreMetadata(migrated.metadata, budget),
     attention: restoreAttention(migrated.attention, lengthByID, budget),
   });
+  if (version > 2) return state;
+  return declareFixedChunks(
+    state,
+    source,
+    Math.min(MAX_CONVERTED_CHUNKS, limits.maxCollectionItems),
+  );
 }
 
 /**

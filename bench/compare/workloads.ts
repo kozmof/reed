@@ -98,6 +98,10 @@ function store(R: ReedModule, content: string, reconcileMode: "idle" | "sync" | 
 
 type Store = ReturnType<typeof store>;
 
+/** Store options for chunked loading. Builds before 7.0.0 need a `chunkSize`. */
+const chunkedConfig = (R: ReedModule, chunkSize: number): { chunked: true } =>
+  "planFixedChunks" in R ? { chunked: true } : ({ chunkSize } as unknown as { chunked: true });
+
 const off = (n: number) => n as Reed.ByteOffset;
 
 /**
@@ -214,6 +218,25 @@ export const workloads: readonly Workload[] = [
       return () => docChecksum(R, s.getSnapshot());
     },
     cleanup: disposeStore,
+  },
+  {
+    name: "apply-edits",
+    covers: "APPLY_EDITS, one edit in each line",
+    sizes: [10_000, 100_000],
+    unit: "lines (one edit in each)",
+    prepare(R, n) {
+      const text = prose(n);
+      const edits = [];
+      for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) {
+        edits.push({ start: off(at), end: off(at), text: "," });
+      }
+      return { s: store(R, text), edits };
+    },
+    run(R, { s, edits }) {
+      R.store.applyEdits(s, edits);
+      return () => docChecksum(R, s.getSnapshot());
+    },
+    cleanup: ({ s }) => disposeStore(s),
   },
   {
     name: "batch-insert",
@@ -524,7 +547,7 @@ export const workloads: readonly Workload[] = [
     prepare(R, n) {
       const chunkSize = 4_096;
       const s = R.store.createDocumentStore({
-        chunkSize,
+        ...chunkedConfig(R, chunkSize),
         totalFileSize: n * chunkSize,
         reconcileMode: "none",
       });
@@ -550,7 +573,10 @@ export const workloads: readonly Workload[] = [
     sizes: [8, 32],
     unit: "chunks of 128 bytes (one fetch delayed by 40 ms)",
     prepare(R, n) {
-      const s = R.store.createDocumentStore({ chunkSize: 128, reconcileMode: "none" });
+      const s = R.store.createDocumentStore({
+        ...chunkedConfig(R, 128),
+        reconcileMode: "none",
+      });
       const chunks = Array.from({ length: n }, (_, i) =>
         new TextEncoder().encode(String.fromCharCode(65 + (i % 26)).repeat(127) + "\n"),
       );
@@ -623,7 +649,10 @@ export const workloads: readonly Workload[] = [
     unit: "prefetched chunks per viewport side (one visible chunk, 128-byte chunks)",
     prepare(R, n) {
       const total = 2 * n + 1;
-      const s = R.store.createDocumentStore({ chunkSize: 128, reconcileMode: "none" });
+      const s = R.store.createDocumentStore({
+        ...chunkedConfig(R, 128),
+        reconcileMode: "none",
+      });
       const chunks = Array.from({ length: total }, (_, i) =>
         new TextEncoder().encode(String.fromCharCode(65 + (i % 26)).repeat(127) + "\n"),
       );
@@ -673,7 +702,10 @@ export const workloads: readonly Workload[] = [
     prepare(R, n) {
       const line = "漢😀x".repeat(2048) + "\n";
       const bytes = new TextEncoder().encode(line.repeat(n));
-      const s = R.store.createDocumentStore({ chunkSize: bytes.length, reconcileMode: "none" });
+      const s = R.store.createDocumentStore({
+        ...chunkedConfig(R, bytes.length),
+        reconcileMode: "none",
+      });
       s.dispatch(R.store.DocumentActions.loadChunk(0, bytes));
       for (let i = 0; i < n; i++) {
         if (R.rendering.lineColumnToPosition(s.getSnapshot(), i, 6000) === null)
@@ -708,7 +740,7 @@ export const workloads: readonly Workload[] = [
     prepare(R, n) {
       const chunk = new TextEncoder().encode("1234567\n".repeat(8));
       const s = R.store.createDocumentStore({
-        chunkSize: 64,
+        ...chunkedConfig(R, 64),
         totalFileSize: n * 64,
         reconcileMode: "none",
       });

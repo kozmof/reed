@@ -308,7 +308,7 @@ concatenating every chunk buffer into `originalBuffer` and retagging all
 
 1. `start` offsets must be remapped. Each chunk piece's `start` is relative to its
    own chunk buffer. After concatenation the correct offset would be
-   `chunkIndex × chunkSize + oldStart`. Every chunk piece node in the entire tree must be
+   the file offset of the chunk plus `oldStart`. Every chunk piece node in the entire tree must be
    rewritten, which is an O(n) pass with no safe shortcut.
 
 2. Eviction becomes permanently impossible. The `chunkIndex` field is the only handle

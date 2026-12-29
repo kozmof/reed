@@ -10,7 +10,8 @@ import {
   createDocumentStoreWithEvents,
   withTransaction,
 } from "./store.js";
-import { applyEdits, type TextEdit } from "./apply-edits.js";
+import { applyEdits } from "./apply-edits.js";
+import type { TextEdit } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
 import { createCheckpoint } from "./checkpoint.js";
 import { getRedoCount, getUndoCount } from "./history.js";
@@ -19,7 +20,7 @@ import { getValue } from "../core/piece-table.js";
 import { byteOffset } from "../../types/branded.js";
 import type { DocumentStoreConfigBase } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore } from "../../types/store.js";
-import type { HistoryDropEvent } from "./events.js";
+import type { ContentChangeEvent, HistoryDropEvent } from "./events.js";
 
 const text = (store: DocumentStore) => getValue(store.getSnapshot().pieceTable);
 const undoCount = (store: DocumentStore) => getUndoCount(store.getSnapshot());
@@ -345,14 +346,23 @@ describe("applyEdits", () => {
     expect(undoCount(store)).toBe(3);
   });
 
-  it("notifies once and emits one content-change for each edit", () => {
-    const store = make("abcd");
+  it("notifies once and emits one content-change with a range for each edit", () => {
+    const store = make("abcdef");
     let notified = 0;
-    let changes = 0;
+    const events: ContentChangeEvent[] = [];
     store.subscribe(() => notified++);
-    store.addEventListener("content-change", () => changes++);
-    applyEdits(store, [edit(0, 0, "x"), edit(2, 2, "y")]);
-    expect([notified, changes]).toEqual([1, 2]);
+    store.addEventListener("content-change", (event) => events.push(event));
+    applyEdits(store, [edit(0, 0, "é"), edit(1, 3, ""), edit(3, 3, ""), edit(4, 5, "yz")]);
+    expect(text(store)).toBe("éadyzf");
+    expect(notified).toBe(1);
+    expect(events.map((event) => event.affectedRanges)).toEqual([
+      [
+        [0, 2],
+        [3, 3],
+        [4, 6],
+      ],
+    ]);
+    expect(events[0]!.action.type).toBe("APPLY_EDITS");
   });
 
   it.each([
@@ -535,13 +545,18 @@ describe("history limits", () => {
     ]);
   });
 
-  it("takes historyMaxBytes again on restore, and trims on the next edit", () => {
+  it("saves historyMaxBytes, and trims to one given on restore at the next edit", () => {
     const { store } = withDrops({ historyMaxBytes: ONE * 10 });
     for (let i = 0; i < 5; i++) insert(store, 0, "x");
     const checkpoint = createCheckpoint(store.getEagerSnapshot());
-    expect(JSON.stringify(checkpoint)).not.toContain("maxBytes");
-    const without = createDocumentStoreFromCheckpoint(checkpoint);
-    expect(without.getSnapshot().history.maxBytes).toBeUndefined();
+    const same = createDocumentStoreFromCheckpoint(checkpoint);
+    expect(same.getSnapshot().history.maxBytes).toBe(ONE * 10);
+    for (const maxBytes of [0, 1.5, "9"]) {
+      const history = { ...checkpoint.history, maxBytes };
+      expect(() => createDocumentStoreFromCheckpoint({ ...checkpoint, history })).toThrow(
+        "history.maxBytes must be a positive safe integer",
+      );
+    }
     const restored = createDocumentStoreFromCheckpoint(checkpoint, { historyMaxBytes: ONE * 2 });
     expect(undoCount(restored)).toBe(5);
     insert(restored, 0, "x");
@@ -556,7 +571,7 @@ describe("eviction inside a group", () => {
   const CHUNK = 8;
   const make = () => {
     const store = createDocumentStoreWithEvents({
-      chunkSize: CHUNK,
+      chunked: true,
       totalFileSize: CHUNK * 2,
       reconcileMode: "none",
     });
@@ -641,7 +656,7 @@ describe("randomized groups", () => {
         const store = createDocumentStore(
           chunked
             ? {
-                chunkSize: CHUNK,
+                chunked: true,
                 totalFileSize: FILE.length,
                 historyEvictionPolicy: "pin",
                 reconcileMode: "none",

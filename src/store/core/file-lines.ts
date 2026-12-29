@@ -112,6 +112,29 @@ function residentByte({ pieceTable }: DocumentState, offset: number): number {
 }
 
 /**
+ * Whether the resident line that takes up `start` to `end` is known to be one whole
+ * line of the file. O(log n) with K chunks counted in n.
+ */
+export function isWholeFileLine(state: DocumentState, start: number, end: number): boolean {
+  const { pieceTable } = state;
+  if (!pieceTable.chunked) return true;
+  const { root, totalLength } = pieceTable;
+  const endKey = end > start ? byteKey(root, end - 1) : gapKey(root, start, "before");
+  // A chunk missing just before the line may end without a line break, and then
+  // hold the beginning of this line.
+  const previousKey = start > 0 ? byteKey(root, start - 1) : NO_CHUNK;
+  // An LF ends the file line whatever follows. A CR may be half of a CRLF pair,
+  // so it needs the byte that follows, or the end of the file, to be known.
+  const endsWithLf = end > start && residentByte(state, end - 1) === LF;
+  const nextKey =
+    end < totalLength ? byteKey(root, end) : (knownChunkCount(pieceTable) ?? Infinity) - 1;
+  return (
+    chunksLoadedBetween(state, previousKey, endKey) &&
+    (endsWithLf || chunksLoadedBetween(state, endKey, nextKey))
+  );
+}
+
+/**
  * The file lines that resident line `line` covers. Null when the line does not
  * exist, or when an unloaded chunk before its end has no known line count.
  *
@@ -124,7 +147,7 @@ export function toFileLine(state: DocumentState, line: number): FileLineRange | 
   const { pieceTable } = state;
   if (!pieceTable.chunked) return Object.freeze({ startLine: line, endLine: line, complete: true });
 
-  const { root, totalLength } = pieceTable;
+  const { root } = pieceTable;
   const start: number = range.start;
   const end = start + range.length;
   const startKey = end > start ? byteKey(root, start) : gapKey(root, start, "before");
@@ -133,20 +156,10 @@ export function toFileLine(state: DocumentState, line: number): FileLineRange | 
   const through = endKey === startKey ? before : unloadedLinesThrough(state, endKey);
   if (before === null || through === null) return null;
 
-  // A chunk missing just before the line may end without a line break, and then
-  // hold the beginning of this line.
-  const previousKey = start > 0 ? byteKey(root, start - 1) : NO_CHUNK;
-  // An LF ends the file line whatever follows. A CR may be half of a CRLF pair,
-  // so it needs the byte that follows, or the end of the file, to be known.
-  const endsWithLf = end > start && residentByte(state, end - 1) === LF;
-  const nextKey =
-    end < totalLength ? byteKey(root, end) : (knownChunkCount(pieceTable) ?? Infinity) - 1;
   return Object.freeze({
     startLine: line + before,
     endLine: line + through,
-    complete:
-      chunksLoadedBetween(state, previousKey, endKey) &&
-      (endsWithLf || chunksLoadedBetween(state, endKey, nextKey)),
+    complete: isWholeFileLine(state, start, end),
   });
 }
 

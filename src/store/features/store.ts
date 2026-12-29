@@ -71,17 +71,7 @@ export function createDocumentStore(config: DocumentStoreConfig = {}): Reconcila
 }
 
 function createStoreFromConfig(config: DocumentStoreConfig): StoreCore {
-  const core = createStoreOverState(createInitialState(config), config);
-  if (config.chunkSize !== undefined) {
-    warnSafely(
-      config.logger,
-      "[Reed] chunkSize is deprecated, and Reed 7.0.0 removes it. Pass chunked: true with " +
-        "totalFileSize and declare every chunk instead. Keep chunkSize for now to load a file " +
-        "without declaring its chunks. From 7.0.0, chunked: true alone is enough for that.",
-      "The logger threw while warning that chunkSize is deprecated",
-    );
-  }
-  return core;
+  return createStoreOverState(createInitialState(config), config);
 }
 
 /**
@@ -824,11 +814,10 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
  * piece-table or line-index invariants raise `CheckpointError`.
  *
  * Only runtime configuration is accepted. Content, history limit, line ending,
- * chunk size, and the rest of the state-bearing options come from the
- * checkpoint. `historyEvictionPolicy` is the exception: when given, it replaces
- * the checkpoint's policy. Checkpoints do not store `historyMaxBytes`, so pass it
- * again to keep it (see `DocumentStoreRestoreConfig`). The new store starts with empty listener and transaction state
- * and a fresh reconciliation scheduler. A caller restoring a
+ * chunk layout, and the rest of the state-bearing options come from the
+ * checkpoint. `historyEvictionPolicy` and `historyMaxBytes` are the exceptions: when
+ * given, they replace the checkpoint's values (see `DocumentStoreRestoreConfig`).
+ * The new store starts with empty listener and transaction state and a fresh reconciliation scheduler. A caller restoring a
  * chunked document rebuilds its `ChunkManager` as well.
  *
  * Pass resource limits as the third argument when the checkpoint comes from

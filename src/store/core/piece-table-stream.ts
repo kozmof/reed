@@ -71,11 +71,6 @@ export interface StreamOptions {
    * @throws RangeError when the value is non-positive or non-integral.
    */
   bufferSize?: number;
-  /**
-   * Earlier name of `bufferSize`, ignored when `bufferSize` is given.
-   * @deprecated Reed 7.0.0 removes it. Use `bufferSize`.
-   */
-  chunkSize?: number;
   /** Start offset in document (default: 0) */
   start?: number;
   /** End offset in document (default: end of document) */
@@ -127,12 +122,10 @@ export function getValueStream(
   state: PieceTableState,
   options: StreamOptions = {},
 ): Generator<DocumentChunk, void, undefined> {
-  const { start = 0, end = state.totalLength } = options;
-  const name = options.bufferSize === undefined ? "chunkSize" : "bufferSize";
-  const bufferSize = options[name] ?? 64 * 1024; // 64KB default
+  const { start = 0, end = state.totalLength, bufferSize = 64 * 1024 } = options;
 
   if (!Number.isInteger(bufferSize) || bufferSize <= 0) {
-    throw new RangeError(`getValueStream: ${name} must be a positive integer`);
+    throw new RangeError("getValueStream: bufferSize must be a positive integer");
   }
 
   if (state.root === null || start >= end || start < 0) {
@@ -145,7 +138,7 @@ export function getValueStream(
 function* streamChunks(
   state: PieceTableState,
   pieceGen: Generator<{ piece: PieceNode; docOffset: number }, void, undefined>,
-  chunkSize: number,
+  bufferSize: number,
   start: number,
   end: number,
 ): Generator<DocumentChunk, void, undefined> {
@@ -165,7 +158,7 @@ function* streamChunks(
   if (currentEntry === null) return;
 
   let documentPosition = start;
-  let chunkBuffer = new Uint8Array(chunkSize);
+  let chunkBuffer = new Uint8Array(bufferSize);
   let chunkOffset = 0;
   let chunkStartPosition = documentPosition;
   // Preserve decoder state across yielded byte chunks because a boundary can fall
@@ -181,7 +174,7 @@ function* streamChunks(
 
     const pieceRemaining = piece.length - offsetInCurrentPiece;
     const documentRemaining = end - documentPosition;
-    const chunkRemaining = chunkSize - chunkOffset;
+    const chunkRemaining = bufferSize - chunkOffset;
     const bytesToRead = Math.min(pieceRemaining, documentRemaining, chunkRemaining);
 
     chunkBuffer.set(
@@ -206,7 +199,7 @@ function* streamChunks(
     }
 
     const isLast = documentPosition >= end || currentEntry === null;
-    if (chunkOffset >= chunkSize || isLast) {
+    if (chunkOffset >= bufferSize || isLast) {
       yield {
         content: decoder.decode(chunkBuffer.subarray(0, chunkOffset), { stream: !isLast }),
         byteOffset: chunkStartPosition,
@@ -215,7 +208,7 @@ function* streamChunks(
       };
 
       if (!isLast) {
-        chunkBuffer = new Uint8Array(chunkSize);
+        chunkBuffer = new Uint8Array(bufferSize);
         chunkOffset = 0;
         chunkStartPosition = documentPosition;
       }
