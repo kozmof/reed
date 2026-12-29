@@ -6,9 +6,9 @@ Section numbers refer to that document. Finish 6.0.1 first. 6.1.0, 6.2.0, and 6.
 ## Decisions
 
 - [x] D1 — Accept the new attention endpoints inside typed text, document them, and ship the change as minor (§5 item 24, option A)
-- [ ] D2 — Choose whether collaboration ships in 7.0.0 or in a later minor release (§5 item 25). Blocks the first 7.0.0 prerelease
-- [ ] D3 — Choose whether CSV and TSV normalization belongs in reed or in a separate package (§5 item 4). Blocks 7.0.0 conversion
-- [ ] D4 — Confirm that users accept converting TSV files before opening them in cell mode (§5 item 11). Blocks 7.0.0
+- [x] D2 — Ship collaboration for table operations in a minor release after 7.0.0 (§5 item 25)
+- [x] D3 — Keep CSV and TSV conversion inside reed (§5 item 4)
+- [x] D4 — Accept converting CSV and TSV files before opening them in cell mode (§5 item 11)
 
 ## 6.0.1 (patch) Groundwork
 
@@ -124,11 +124,11 @@ Done when the 6.3.0 tests in §A.9 pass, and stores with fixed-size chunks repor
 
 ## 7.0.0 (major) Cell mode and logical history
 
-Needs D2, D3, and D4. Release in stages as prereleases. Break each group into smaller tasks when it starts.
+Release in stages as prereleases. Break each group into smaller tasks when it starts.
 
 Core changes
 
-- [ ] Recover or rewrite the models for §A.10.5, §A.11.7, and §A.11.8, rerun them, and commit them
+- [ ] Rewrite the models for §A.10.5 and §A.11.7 from the rules in the plan, run them, and commit them. The original code is lost
 - [ ] Add `APPLY_EDITS`, and check edits that span chunk boundaries (§5 item 3)
 - [ ] Reimplement `store.applyEdits` on `APPLY_EDITS`
 - [ ] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)
@@ -166,8 +166,9 @@ Checkpoints
 - [ ] Save the new state, and convert old checkpoints (§A.8.9, §A.11.6)
 - [ ] Reject restoring recorded operations or logical entries into a store without `table`
 
-Collaboration (moves to a later release if D2 says so)
+Collaboration (in a minor release after 7.0.0, by D2)
 
+- [ ] Rewrite the model for §A.11.8, run it, and commit it
 - [ ] Add `doc.table.applyRemote` with its checks and the sequence number (§A.11.8)
 - [ ] Add `transform`, and test convergence in the implementation (§A.11.8)
 

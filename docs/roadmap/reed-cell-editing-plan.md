@@ -300,14 +300,14 @@ Features that reference many cells, such as formulas, are built outside reed, in
 1. After the compaction fix in 6.1.0, can the slowdown on non-adjacent inserts (about 6%) be brought within +5%?
 2. The `WeakMap` approach in 7.0.0 relies on the line-node invariant. Randomized runs on 6.0.0 found 0 violations (item 2 of 6.0.1). What remains unchecked is the chunk rebuild added in 7.0.0. If the invariant does not hold there, switch to caching the line length and a content hash and checking them on lookup
 3. Can 7.0.0's `APPLY_EDITS` correctly handle, within a single pass, edits that span chunk boundaries and must be recorded per placement key (the 5.0.0 rule)?
-4. Whether the normalization (such as interpreting CSV quotes) belongs in reed itself or in a separate package
+4. ~~Whether the normalization (such as interpreting CSV quotes) belongs in reed itself or in a separate package~~ → Decided: in reed, so it always matches the canonical form
 5. Collaborative undo of ordinary typing (text edits inside cells) (F8) is out of scope for this roadmap. Undo of `doc.table.*` operations (row/column operations, `setCell`, `pasteCells`) survives remote changes starting in 7.0.0 (Appendix A §A.11.8). In an app that commits each cell edit with `setCell`, every committed edit can be undone
 6. R1 requires scanning the whole file once before the first load. For 14.8 MB this took 26 ms for planning and about 90 ms including normalization (Appendix A §A.2.4), but the time to first display for GB-scale files is not measured
 7. Whether the checkpoint-restore check that infers fixed vs. declared layout from the metadata has gaps
 8. ~~Whether to allow R3 (a line longer than `chunkSize`)~~ → Decided: cell mode ships in 7.0.0, which removes `chunkSize`, so there is no limit check. A line longer than the target size gets a chunk of its own (Appendix A §A.8.1)
 9. ~~How to resolve references to rows that are not loaded yet~~ → Decided: `RowRef` holds the chunk number and the row number within it, so a row can be identified before it is loaded. `query.findRow` returns deleted rows and rows not loaded as different results (Appendix A §A.4, §A.10)
 10. Whether the `validateOnLoad: "eager"` load cost (+46% with a naive implementation) can be reduced by folding the check into the scan that builds the line index (Appendix A §A.12, item 9)
-11. With a mandatory canonical form, a plain TSV cannot be opened directly in cell mode. Whether users accept the conversion step
+11. ~~With a mandatory canonical form, a plain TSV cannot be opened directly in cell mode. Whether users accept the conversion step~~ → Decided: accepted
 12. ~~Whether to generalize the ID-to-position index~~ → Decided: no. References and numbers are converted with the row table (Appendix A §A.11.6), and the piece table's index is left alone (Appendix A §A.10.6)
 13. Whether to improve the attention migration cost (F11) in reed itself. It would also speed up cursor and comment anchors outside cell mode, but it changes attention internals, so it is verified as an item separate from the cell features (Appendix A §A.12, item 12)
 14. ~~Consistency when logical history and text history are mixed in one undo stack~~ → Decided: kept by five rules and pinned by randomized tests. 20,000 randomized runs on a model gave 0 failures (Appendix A §A.11.7, Appendix C)
@@ -324,7 +324,7 @@ Features that reference many cells, such as formulas, are built outside reed, in
     - Option A (chosen): accept the new results and describe them in `spec/10-attention.md`. The documented rule for points when a piece splits (§5.1 of that spec) does not change. As today, the result depends on where piece boundaries fall, and there are fewer of them. The change to observable ranges ships in a minor release and goes in the release notes
     - Option B: define a rule that does not depend on pieces, for example that text typed at the end of a range always stays outside. This changes more existing results than A and is likely major
     - Option C: keep the 6.0.0 results exactly. Refusing to extend a piece at an attention point is not enough, because the attention can be created after the typed text was merged. It would mean remembering every keystroke boundary, which gives up much of the gain
-25. **Open, decide before the first 7.0.0 prerelease.** Whether to move collaboration out of 7.0.0
+25. **Decided: yes, to a minor release after 7.0.0.** Whether to move collaboration out of 7.0.0. Wherever this plan places `applyRemote`, `transform`, and `collaboration: true` in 7.0.0, read that later release
     - It is an opt-in setting with its own functions, so adding it later is minor under §2. It carries the open items 22 and 23 above and item 25 of §A.12
     - 7.0.0 would still ship what cannot be added later without a format change: operation IDs, row and column references, deletion marks that are never discarded, and a `table-change` event whose shape already fits collaboration
     - Values that a store with `collaboration: false` has already discarded cannot be recovered, so a document would have to start with the setting on
