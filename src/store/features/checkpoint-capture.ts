@@ -8,7 +8,6 @@ import type {
   HistoryState,
   HistoryEntry,
   HistoryChange,
-  HistorySelectionState,
   DocumentMetadata,
   ChunkMetadata,
 } from "../../types/state.js";
@@ -42,6 +41,7 @@ import { resolveAllAttentions } from "../core/attention.js";
 import { encodeBase64 } from "../core/base64.js";
 import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { scanPieceLines } from "../core/decoded-metrics.js";
+import { isTextChange } from "./history-entry.js";
 
 function fail(code: CheckpointErrorCode, message: string): never {
   throw new CheckpointError(code, message);
@@ -125,8 +125,16 @@ function captureSelection(selection: SelectionState): CheckpointSelection {
 }
 
 /** Capture a history selection, whose key -1 means no chunk (see `HistoryAnchor`). */
-function captureHistorySelection(selection: HistorySelectionState): CheckpointHistorySelection {
+function captureHistorySelection(
+  selection: HistoryEntry["selectionBefore"],
+): CheckpointHistorySelection {
+  if (!("ranges" in selection)) return failTable();
   return captureRanges(selection, -1);
+}
+
+/** A checkpoint has no place for the record of a table yet. */
+function failTable(): never {
+  return fail("HISTORY_INVALID", "a table with changes cannot be saved in a checkpoint");
 }
 
 /**
@@ -168,6 +176,7 @@ function captureBytes(bytes: ReadonlyUint8Array | undefined): string | undefined
 }
 
 function captureHistoryChange(change: HistoryChange): CheckpointHistoryChange {
+  if (!isTextChange(change)) return failTable();
   const bytes = captureBytes(change.bytes);
   switch (change.type) {
     case "insert":
@@ -315,6 +324,7 @@ export function createCheckpoint(
   state: DocumentState<"eager">,
   options: CheckpointOptions = {},
 ): DocumentCheckpoint {
+  if (state.table !== undefined && state.table.operations.size > 0) failTable();
   const mode: CheckpointMode = options.mode ?? "exact";
   const compact = options.compact ?? true;
 

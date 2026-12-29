@@ -1,11 +1,36 @@
 /**
  * The record of a table (see `TableState`), and looking things up in it.
+ *
+ * Rows are kept by block. Block `k` holds the rows after the last row of chunk
+ * `k - 1`, up to the last row of chunk `k`, so all of its text has the placement
+ * key `k - 1`. A row inserted after the last row of a chunk is the first of the
+ * next block. A document that does not load in chunks is block 0.
+ *
+ * A resident row is found by its place in its block, counted from the first line
+ * of the block. That line follows from the placement key.
  */
 
-import type { TableColumn, TableState } from "../../types/table.js";
+import { byteOffset } from "../../types/branded.js";
+import type { DocumentState, PieceTableState } from "../../types/state.js";
+import type {
+  ChunkColumns,
+  ColumnRef,
+  HiddenValues,
+  RowRef,
+  RowSegment,
+  TableColumn,
+  TableState,
+} from "../../types/table.js";
 import { LF, US } from "./cell-format.js";
+import { buildLoadedChunks, byteKey, keySpan, NO_CHUNK, type LoadedNode } from "./chunk-anchor.js";
+import { knownChunkCount } from "./chunk-layout.js";
+import { findLineAtPosition } from "./line-index-query.js";
+import { rebuiltLength, sameColumn, type Rows } from "./row-rebuild.js";
+import { asReadonlyMap, unwrapReadonlyUint8Array } from "./runtime-readonly.js";
 
-const EMPTY_MAP: ReadonlyMap<never, never> = Object.freeze(new Map<never, never>());
+const EMPTY_MAP: ReadonlyMap<never, never> = asReadonlyMap(new Map<never, never>());
+
+export const NO_HIDDEN_VALUES: HiddenValues = Object.freeze({ rows: EMPTY_MAP, cells: EMPTY_MAP });
 
 function fileColumnList(count: number): readonly TableColumn[] {
   return Object.freeze(
@@ -25,9 +50,9 @@ export function createTableState(fileColumns: number | null, fileRows: number): 
     visibleColumns: columns,
     operations: EMPTY_MAP,
     blocks: EMPTY_MAP,
-    hiddenRows: EMPTY_MAP,
-    hiddenCells: EMPTY_MAP,
+    hidden: EMPTY_MAP,
     chunkColumns: EMPTY_MAP,
+    hiddenChunkBytes: 0,
   });
 }
 
@@ -38,4 +63,327 @@ export function countFirstRowCells(bytes: Uint8Array): number {
   let count = 1;
   for (let i = 0; i < (end < 0 ? bytes.length : end); i++) if (bytes[i] === US) count++;
   return count;
+}
+
+/** The table record of `state`. Only call this for a store with `table`. */
+export function tableOf(state: DocumentState): TableState {
+  if (state.table === undefined) throw new TypeError("the document is not a table");
+  return state.table;
+}
+
+// =============================================================================
+// References
+// =============================================================================
+
+// Operation names hold no control characters, so these keys cannot collide.
+const refKey = (ref: ColumnRef | RowRef): string =>
+  typeof ref === "number"
+    ? String(ref)
+    : typeof ref[0] === "number"
+      ? `${ref[0]}:${ref[1]}`
+      : `\n${ref[0]}\n${ref[1]}`;
+
+/** A map key for a row, or for a cell of it. */
+export const rowKey = (row: RowRef): string => refKey(row);
+export const cellKey = (row: RowRef, column: ColumnRef): string =>
+  `${refKey(row)}\t${refKey(column)}`;
+
+/** Whether nothing hides a row or column named `ref` that `deletedBy` delete. */
+export function isVisible(
+  { operations }: Pick<TableState, "operations">,
+  ref: RowRef | ColumnRef,
+  deletedBy: readonly string[],
+): boolean {
+  const source = typeof ref === "number" ? ref : ref[0];
+  if (typeof source === "string" && operations.get(source)!.reverted) return false;
+  return deletedBy.every((id) => operations.get(id)!.reverted);
+}
+
+const columnNumbers = new WeakMap<readonly TableColumn[], ReadonlyMap<string, number>>();
+
+/** The place of column `ref` in `columns`, or -1. O(1) after a first call. */
+export function columnNumber(columns: readonly TableColumn[], ref: ColumnRef): number {
+  let numbers = columnNumbers.get(columns);
+  if (numbers === undefined) {
+    numbers = new Map(columns.map((column, i) => [refKey(column.ref), i]));
+    columnNumbers.set(columns, numbers);
+  }
+  return numbers.get(refKey(ref)) ?? -1;
+}
+
+// =============================================================================
+// Rows
+// =============================================================================
+
+/** The block that holds the row named `row`, or null when no such row can exist. */
+export function blockOfRow({ table, pieceTable }: DocumentState, row: RowRef): number | null {
+  const [source, index] = row;
+  if (!Number.isInteger(index) || index < 0) return null;
+  if (typeof source === "string") {
+    const operation = table!.operations.get(source);
+    return operation === undefined ||
+      !operation.rows.some(({ first, count }) => first[0] === source && index < count)
+      ? null
+      : operation.block;
+  }
+  const rows = pieceTable.chunked
+    ? (pieceTable.chunkMetadata.get(source)?.lineCount ?? 0)
+    : source === 0
+      ? table!.fileRows
+      : 0;
+  return index < rows ? source : null;
+}
+
+/** Placement key of the rows in `block`. */
+export const keyOfBlock = ({ chunked }: PieceTableState, block: number): number =>
+  chunked ? block - 1 : NO_CHUNK;
+
+/** The rows of `block`, in order. */
+export function rowsOfBlock({ table, pieceTable }: DocumentState, block: number) {
+  const changed = table!.blocks.get(block);
+  if (changed !== undefined) return changed;
+  const count = pieceTable.chunked
+    ? (pieceTable.chunkMetadata.get(block)?.lineCount ?? 0)
+    : table!.fileRows;
+  const rows: readonly RowSegment[] =
+    count > 0 ? [{ first: [block, 0], count, deletedBy: [] }] : [];
+  return rows;
+}
+
+/** Whether the rows of `segment` are in memory when nothing hides them. */
+export function isResident({ pieceTable }: DocumentState, { first }: RowSegment): boolean {
+  return typeof first[0] === "string" || !pieceTable.chunked || pieceTable.chunkMap.has(first[0]);
+}
+
+/** The last block of the document, or null while its chunks are not declared. */
+export function lastBlock({ pieceTable }: DocumentState): number | null {
+  return pieceTable.chunked ? (knownChunkCount(pieceTable) ?? null) : 0;
+}
+
+/** The line where the text of `block` starts, or would. O(log n). */
+export function firstLineOfBlock({ pieceTable, lineIndex }: DocumentState, block: number): number {
+  if (!pieceTable.chunked) return 0;
+  const { start } = keySpan(pieceTable.root, block - 1);
+  return findLineAtPosition(lineIndex.root, byteOffset(start))?.lineNumber ?? 0;
+}
+
+/** Where a row is in its block. */
+export interface RowPlace {
+  readonly block: number;
+  /** Index of its segment in the block, and of the row in the segment. */
+  readonly segment: number;
+  readonly offset: number;
+  readonly visible: boolean;
+  readonly resident: boolean;
+  /** Rows before it in the block that are visible, and those that have a line. */
+  readonly visibleBefore: number;
+  readonly linesBefore: number;
+}
+
+/** Find the row named `row`, or null when there is none. O(s) in the segments of its block. */
+export function findRowPlace(state: DocumentState, row: RowRef): RowPlace | null {
+  const block = blockOfRow(state, row);
+  if (block === null) return null;
+  let visibleBefore = 0;
+  let linesBefore = 0;
+  for (const [i, segment] of rowsOfBlock(state, block).entries()) {
+    const { first, count, deletedBy } = segment;
+    const visible = isVisible(state.table!, first, deletedBy);
+    const resident = isResident(state, segment);
+    const offset = row[1] - first[1];
+    if (first[0] === row[0] && offset >= 0 && offset < count) {
+      return {
+        block,
+        segment: i,
+        offset,
+        visible,
+        resident,
+        visibleBefore: visibleBefore + (visible ? offset : 0),
+        linesBefore: linesBefore + (visible && resident ? offset : 0),
+      };
+    }
+    if (visible) visibleBefore += count;
+    if (visible && resident) linesBefore += count;
+  }
+  return null;
+}
+
+/** The line of the row named `row`, or null when it has none. */
+export function lineOfRow(state: DocumentState, row: RowRef): number | null {
+  const place = findRowPlace(state, row);
+  return place !== null && place.visible && place.resident
+    ? firstLineOfBlock(state, place.block) + place.linesBefore
+    : null;
+}
+
+/** The name of a row, from the name of an earlier row of its segment. */
+export const rowAfter = (first: RowRef, offset: number): RowRef =>
+  Object.freeze([first[0], first[1] + offset]) as unknown as RowRef;
+
+/** Rows with lines next to each other, from `line` on. */
+export interface LineRun {
+  readonly line: number;
+  readonly block: number;
+  readonly first: RowRef;
+  readonly count: number;
+}
+
+/** The rows of `block` that have lines, in order. */
+export function* linesOfBlock(state: DocumentState, block: number): Generator<LineRun> {
+  let line = firstLineOfBlock(state, block);
+  for (const segment of rowsOfBlock(state, block)) {
+    const { first, count, deletedBy } = segment;
+    if (!isResident(state, segment) || !isVisible(state.table!, first, deletedBy)) continue;
+    yield { line, block, first, count };
+    line += count;
+  }
+}
+
+/** The names of `count` rows from `line` on. Fewer when the table ends first. */
+export function* rowsFromLine(
+  state: DocumentState,
+  line: number,
+  count: number,
+): Generator<LineRun> {
+  const { pieceTable, lineIndex } = state;
+  let from = line;
+  const end = line + count;
+  while (from < end) {
+    const start = lineStart(state, from);
+    if (start >= pieceTable.totalLength || from >= lineIndex.lineCount) return;
+    const block = pieceTable.chunked ? byteKey(pieceTable.root, start) + 1 : 0;
+    for (const run of linesOfBlock(state, block)) {
+      const skipped = from - run.line;
+      if (skipped >= run.count) continue;
+      const taken = Math.min(run.count - skipped, end - from);
+      yield { line: from, block, first: rowAfter(run.first, skipped), count: taken };
+      from += taken;
+      if (from >= end) return;
+    }
+  }
+}
+
+/** Where line `line` starts. O(log n). */
+export function lineStart({ lineIndex }: DocumentState, line: number): number {
+  let node = lineIndex.root;
+  let rank = line;
+  let offset = 0;
+  while (node !== null) {
+    const before = node.left?.subtreeLineCount ?? 0;
+    if (rank < before) node = node.left;
+    else {
+      offset += node.left?.subtreeByteLength ?? 0;
+      if (rank === before) return offset;
+      offset += node.lineLength;
+      rank -= before + 1;
+      node = node.right;
+    }
+  }
+  return offset;
+}
+
+/** The name of the row on line `line`, or null when there is none. */
+export function rowOfLine(state: DocumentState, line: number): RowRef | null {
+  if (!Number.isInteger(line) || line < 0) return null;
+  for (const { first } of rowsFromLine(state, line, 1)) return first;
+  return null;
+}
+
+// =============================================================================
+// Rows of the file
+// =============================================================================
+
+/** The rows of the file in `block`: the bytes in memory, and the columns they hold. */
+export function fileRowsOfBlock({ table, pieceTable }: DocumentState, block: number): Rows {
+  if (!pieceTable.chunked) {
+    return {
+      bytes: unwrapReadonlyUint8Array(pieceTable.originalBuffer),
+      columns: table!.columns.filter(({ ref }) => typeof ref === "number"),
+      hidden: EMPTY_MAP,
+    };
+  }
+  return fileRowsOfChunk(table!, block, pieceTable.chunkMap.get(block)!);
+}
+
+export function fileRowsOfChunk(
+  table: TableState,
+  chunkIndex: number,
+  bytes: Parameters<typeof unwrapReadonlyUint8Array>[0],
+): Rows {
+  const { columns, hidden } =
+    table.chunkColumns.get(chunkIndex) ??
+    ({ columns: fileColumnList(table.fileColumns ?? 0), hidden: EMPTY_MAP } as const);
+  return { bytes: unwrapReadonlyUint8Array(bytes), columns, hidden };
+}
+
+/** Whether `columns` are the columns of the file, as they are. */
+export function isFileLayout(table: TableState, columns: readonly TableColumn[]): boolean {
+  return columns.length === table.fileColumns && columns.every(({ ref }, i) => sameColumn(ref, i));
+}
+
+/**
+ * The length each loaded chunk would have if nobody had edited it, or null when
+ * that is the length of its bytes for every chunk. History positions count from
+ * these lengths, so they hold however a column operation reached a chunk.
+ */
+export function baseChunkLengths(
+  table: TableState,
+  chunkMap: PieceTableState["chunkMap"],
+): LoadedNode | null {
+  let differs = false;
+  const lengths: (readonly [number, number])[] = [];
+  for (const [chunkIndex, bytes] of chunkMap) {
+    const length = rebuiltLength(fileRowsOfChunk(table, chunkIndex, bytes), table.visibleColumns);
+    differs ||= length !== bytes.length;
+    lengths.push([chunkIndex, length]);
+  }
+  return differs ? buildLoadedChunks(lengths) : null;
+}
+
+function hiddenBytes(layout: ChunkColumns | undefined): number {
+  let sum = 0;
+  if (layout !== undefined) for (const bytes of layout.hidden.values()) sum += bytes.length;
+  return sum;
+}
+
+/** The part of `table` about chunks, with `built` chunks and without `evicted` ones. */
+export function withChunkColumns(
+  table: TableState,
+  built: ReadonlyMap<number, Rows>,
+  evicted: Iterable<number>,
+): Pick<TableState, "chunkColumns" | "hiddenChunkBytes"> {
+  const chunkColumns = new Map(table.chunkColumns);
+  let { hiddenChunkBytes } = table;
+  for (const chunk of evicted) {
+    hiddenChunkBytes -= hiddenBytes(chunkColumns.get(chunk));
+    chunkColumns.delete(chunk);
+  }
+  for (const [chunk, { columns, hidden }] of built) {
+    hiddenChunkBytes -= hiddenBytes(chunkColumns.get(chunk));
+    if (isFileLayout(table, columns)) {
+      chunkColumns.delete(chunk);
+      continue;
+    }
+    const layout = Object.freeze({ columns, hidden: asReadonlyMap(new Map(hidden)) });
+    chunkColumns.set(chunk, layout);
+    hiddenChunkBytes += hiddenBytes(layout);
+  }
+  return { chunkColumns: asReadonlyMap(chunkColumns), hiddenChunkBytes };
+}
+
+/**
+ * Whether the record holds something about a row of chunk `chunkIndex` that would be
+ * lost without the chunk: a row inserted after its first row, hidden or not, or an
+ * edited value in a hidden column.
+ */
+export function pinsChunk({ blocks, hidden }: TableState, chunkIndex: number): boolean {
+  let ownRows = false;
+  for (const { first } of blocks.get(chunkIndex) ?? []) {
+    if (typeof first[0] === "number") ownRows = true;
+    else if (ownRows) return true;
+  }
+  for (const { row } of hidden.get(chunkIndex)?.cells.values() ?? []) {
+    if (typeof row[0] === "number") return true;
+  }
+  return false;
 }

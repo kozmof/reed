@@ -1119,6 +1119,14 @@ One undo stack mixes text entries (ordinary typing) and logical entries (`doc.ta
    - A text entry pointing exactly at a chunk's start counts as inside that chunk. reed's current check does not count the start as inside. In cell mode, an insert at the start edits the chunk's first row (§A.8.10), so it cannot be replayed without the chunk.
    - Even on the paths that evict by discarding history (`"drop"`, `overLimit`, `EVICT_CHUNKS`), refuse to evict a chunk with inserted rows inside it or a chunk holding an edited value in a hidden row or column, because document contents, not history, would be lost.
 
+The implementation differs from the text above in these points.
+
+- Every history entry of a table store names cells in its selections, text entries included
+- Edited values of hidden rows and columns are kept by block, so a lookup does not scan the whole table
+- Setting a cell to the text it holds records nothing
+- A chunk is rebuilt when its text is unedited and no attention lies in it. History that points inside it does not prevent the rebuild. Undo reaches that entry only after the columns are back, and the bytes with them
+- The parts only collaboration needs come with it. These are the `collaboration` option, `applyRemote`, `transform`, the sequence number, reverting an operation by an action, and the rule for zero visible columns. Without collaboration, undo runs in order and cannot reach zero columns that way
+
 Undo/redo has the following exceptions.
 
 - **Cells whose value has changed**: if, when a cell replacement is undone, the cell's value differs from the entry's value after, the cell is left alone (for redo, if it differs from the value before). This keeps a participant's undo from erasing someone else's edit. The same applies when a participant types into the same cell after `setCell` and a remote change then clears the history of that typing: the value differs, so the cell is left alone.

@@ -2,17 +2,21 @@
 
 ## 1. Status
 
-Reed can convert CSV and TSV files into a form where each line is a row, load them as chunks that hold whole rows, and read their cells.
+Reed can convert CSV and TSV files into a form where each line is a row, load them as chunks that hold whole rows, and read and edit their cells, rows and columns.
 
-| Concern                       | Location                                                                                                   |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                                            |
-| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                                                      |
-| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                                           |
-| Cell reads                    | `src/store/core/cell-index.ts`                                                                             |
-| Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                      |
-| Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                        |
-| Tests                         | `cell-format.test.ts`, `row-plan.test.ts`, `cell-index.test.ts` and `table-rules.test.ts` beside the files |
+| Concern                       | Location                                                                                                                            |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                                                                     |
+| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                                                                               |
+| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                                                                    |
+| Cell reads                    | `src/store/core/cell-index.ts`                                                                                                      |
+| Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                               |
+| Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                 |
+| Operations and their undo     | `src/store/features/table-changes.ts`, `src/store/features/table-api.ts`                                                            |
+| Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                     |
+| Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                     |
+| Selections in history         | `src/store/features/table-selection.ts`                                                                                             |
+| Tests                         | `cell-format.test.ts`, `row-plan.test.ts`, `cell-index.test.ts`, `table-rules.test.ts` and `table-changes.test.ts` beside the files |
 
 ## 2. Canonical form
 
@@ -112,3 +116,47 @@ Every chunk holds whole rows. A load is rejected, with a warning through the `lo
 Text typed where chunks are missing goes into the row that follows the gap, whatever side the caret was on. It stays in that row when the missing chunks load.
 
 A chunk stays in memory while edits change one of its rows. Edits in the rows next to it do not keep it. A chunk whose first row is joined to the text before it is never evicted. No accepted edit joins rows, so this only guards states made with `documentReducer` directly.
+
+## 6. Table operations
+
+A store created with `table` has these functions in `store.table`. Each call is one revision and one undo entry. A call inside a transaction with `groupHistory` joins the entry of the group.
+
+- `setCell(row, col, value)`
+- `pasteCells(row, col, cells)` — set the cells of a rectangle, or of rows with different lengths. Every cell has to exist
+- `insertRow(row, values?, { side })` and `insertRows(row, rows, { side })` — insert before `row`, or after it with `side: "after"`. Missing values are empty. Pass 0 as `row` for a table without rows
+- `deleteRow(row, count = 1)`
+- `insertColumn(col, { count, value, values })` — insert before column `col`, or at the end when `col` is the number of columns. `value` fills every new cell. `values` holds an array for each row, and needs every row loaded
+- `deleteColumn(col, count = 1)` — a table keeps at least one column
+
+Values are plain text, and the functions encode them. Row numbers are resident line numbers. The two sides of a gap where a chunk is missing are different places, so choose `side` to say whether a new row stays with the row above or below it.
+
+A `RangeError` means that a row, column or cell does not exist. A `TableFormatError` means that a loaded row is not in the canonical form. Nothing changes in either case. Setting a cell to the text it holds is not an edit.
+
+The functions dispatch `APPLY_TABLE_CHANGES`, which names rows and columns by reference. It is JSON-serializable like every other action. Its text has to be encoded, and every operation in it needs a name of its own.
+
+### 6.1 Chunks that are not loaded
+
+Column operations apply to the whole file. A chunk gets the current columns when it loads, and a chunk that nobody edited can still be evicted afterwards. The cells of its deleted columns stay in memory beside it, so `maxLoadedBytes` counts them.
+
+A chunk stays in memory while a row that was inserted between its rows is recorded, or an edited value of one of its cells is hidden. This holds for a row whose insert was undone too, and with every `historyEvictionPolicy`. A chunk also stays while history holds a `setCell` in it, unless the policy lets eviction discard that history.
+
+### 6.2 Undo
+
+History names the operation or the cell instead of the text it changed.
+
+- Undo leaves a cell alone when it no longer holds what the entry put there. An entry with nothing left to undo is dropped, and the next one is undone
+- `APPLY_REMOTE` discards the text changes in history and keeps the operations and replaced cells
+- Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them
+- The selection in history names cells. When its cell is gone, the selection goes to the next column or row that is there
+
+### 6.3 Names of rows and columns
+
+A `RowRef` or `ColumnRef` names a row or column for as long as the document lives, however much is inserted or deleted around it. References are plain values that can be written as JSON.
+
+- `query.getRowRef(state, row)` and `query.getColumnRef(state, col)`
+- `query.getRowRefAtFileRow(state, fileRow)` — also for rows that are not loaded
+- `query.findRow(state, ref)` — `{ status, fileRow }` with `row` for a `"visible"` row and `chunkIndex` for an `"unloaded"` one. For a `"deleted"` row, `fileRow` is the row that follows
+- `query.findColumn(state, ref)` — `{ status, column }`
+- `query.getOperationTargets(state, id)` — the rows and columns that an operation inserted or deleted
+
+They return `null` for something that never existed, and in a state without a table record.

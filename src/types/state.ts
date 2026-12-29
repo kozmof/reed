@@ -6,7 +6,8 @@
 import type { ByteOffset, ByteLength, CharOffset, PieceID, ReadonlyUint8Array } from "./branded.js";
 import type { AttentionLayerState } from "./attention.js";
 import type { GrowableBuffer } from "../store/core/growable-buffer.js";
-import type { TableConfig, TableState } from "./table.js";
+import type { LoadedNode } from "../store/core/chunk-anchor.js";
+import type { HistoryCellRange, LogicalHistoryChange, TableConfig, TableState } from "./table.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
 import type {
   ReconciliationScheduler,
@@ -191,6 +192,12 @@ export interface PieceTableState {
    * goes into the line that starts there.
    */
   readonly rowAligned: boolean;
+  /**
+   * Lengths of the loaded chunks as if nobody had edited them, in a table whose
+   * columns changed. History positions count from them. Null when every chunk is as
+   * long as its bytes.
+   */
+  readonly baseLengths: LoadedNode | null;
   /**
    * The declared layout, or null when there is none. Holds the file offset at
    * which each chunk starts, followed by the file size, so chunk `i` covers
@@ -503,8 +510,11 @@ export interface HistoryReplaceChange extends HistoryAnchor {
   readonly oldByteLength: ByteLength;
 }
 
-/** An undo/redo change. Narrow on `type` to access `oldText` on 'replace' changes. */
-export type HistoryChange = HistoryInsertChange | HistoryDeleteChange | HistoryReplaceChange;
+/** An undo/redo change of the text. Narrow on `type` to access `oldText` on 'replace' changes. */
+export type HistoryTextChange = HistoryInsertChange | HistoryDeleteChange | HistoryReplaceChange;
+
+/** An undo/redo change. Only a store with `table` records changes other than text. */
+export type HistoryChange = HistoryTextChange | LogicalHistoryChange;
 
 /**
  * A selection range stored in history. `anchor` and `head` are anchored
@@ -522,6 +532,12 @@ export interface HistorySelectionRange {
 /** A selection stored in history, using anchored positions. */
 export interface HistorySelectionState {
   readonly ranges: NonEmptyReadonlyArray<HistorySelectionRange>;
+  readonly primaryIndex: number;
+}
+
+/** A selection in the history of a table. It names cells, which row and column operations move. */
+export interface HistoryCellSelectionState {
+  readonly cells: NonEmptyReadonlyArray<HistoryCellRange>;
   readonly primaryIndex: number;
 }
 
@@ -555,10 +571,10 @@ export type HistoryEvictionPolicy = (typeof HISTORY_EVICTION_POLICIES)[number];
 export interface HistoryEntry {
   /** Changes in this entry (applied as a batch) */
   readonly changes: readonly HistoryChange[];
-  /** Selection before this entry was applied, as anchored positions */
-  readonly selectionBefore: HistorySelectionState;
-  /** Selection after this entry was applied, as anchored positions */
-  readonly selectionAfter: HistorySelectionState;
+  /** Selection before this entry was applied, as anchored positions or cells of a table */
+  readonly selectionBefore: HistorySelectionState | HistoryCellSelectionState;
+  /** Selection after this entry was applied, as anchored positions or cells of a table */
+  readonly selectionAfter: HistorySelectionState | HistoryCellSelectionState;
   /** Timestamp when this entry was created */
   readonly timestamp: number;
   /**
@@ -581,7 +597,7 @@ export interface HistoryGroup {
    */
   readonly changes: PStack<HistoryChange>;
   /** Selection when the group opened, for its first entry only */
-  readonly selectionBefore: HistorySelectionState | null;
+  readonly selectionBefore: HistorySelectionState | HistoryCellSelectionState | null;
   /** True once a limit or an eviction discarded the entry. Nothing more is recorded. */
   readonly discarded: boolean;
 }

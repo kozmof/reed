@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import type { HistoryChange, HistoryEntry } from "../../types/state.js";
+import type { HistoryChange, HistoryEntry, HistoryTextChange } from "../../types/state.js";
 import { makeInsertChange } from "./edit.js";
 import { coalescedTails, someHistoryChange, someHistoryChangeBackward } from "./history-entry.js";
 
@@ -18,7 +18,7 @@ function order(
 ) {
   const seen: string[] = [];
   some(e, (change) => {
-    seen.push(change.text);
+    seen.push((change as HistoryTextChange).text);
     return false;
   });
   return seen;
@@ -33,8 +33,8 @@ describe("someHistoryChangeBackward", () => {
     const seen: string[] = [];
     expect(
       someHistoryChangeBackward(e, (change) => {
-        seen.push(change.text);
-        return change.text === "b";
+        seen.push((change as HistoryTextChange).text);
+        return (change as HistoryTextChange).text === "b";
       }),
     ).toBe(true);
     expect(seen).toEqual(["c", "b"]);

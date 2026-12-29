@@ -76,7 +76,7 @@ export interface TableOperation {
   readonly reverted: boolean;
 }
 
-/** Text of a hidden row that is not what the file holds. */
+/** Text of a hidden row whose cells are not all what they started as. */
 export interface HiddenRow {
   readonly row: RowRef;
   /** The columns `text` has cells for. */
@@ -85,11 +85,17 @@ export interface HiddenRow {
   readonly text: string;
 }
 
-/** Text of a cell in a hidden column that is not what the file holds. */
+/** Text of a cell in a hidden column that is not what the cell started as. */
 export interface HiddenCell {
   readonly row: RowRef;
   readonly column: ColumnRef;
   readonly text: string;
+}
+
+/** Edited values that no text holds, because their row or column is hidden. */
+export interface HiddenValues {
+  readonly rows: ReadonlyMap<string, HiddenRow>;
+  readonly cells: ReadonlyMap<string, HiddenCell>;
 }
 
 /** The columns a loaded chunk was last built with. */
@@ -124,8 +130,135 @@ export interface TableState {
    * its text has the placement key `k - 1`.
    */
   readonly blocks: ReadonlyMap<number, readonly RowSegment[]>;
-  readonly hiddenRows: ReadonlyMap<string, HiddenRow>;
-  readonly hiddenCells: ReadonlyMap<string, HiddenCell>;
+  /** Edited values of hidden rows and columns, by block. */
+  readonly hidden: ReadonlyMap<number, HiddenValues>;
   /** Loaded chunks that do not hold the bytes of the file as they are. */
   readonly chunkColumns: ReadonlyMap<number, ChunkColumns>;
+  /** Bytes of `chunkColumns` that no chunk holds: the cells of hidden columns. */
+  readonly hiddenChunkBytes: number;
+}
+
+// =============================================================================
+// Changes
+// =============================================================================
+
+/** Inserts rows next to a row. */
+export interface RowInsertChange {
+  readonly type: "row-insert";
+  /** Name of the operation. No other operation of the document may have it. */
+  readonly id: string;
+  /** The row to insert next to, or null for the end of a table with no row to name. */
+  readonly anchor: RowRef | null;
+  readonly side: "before" | "after";
+  /** Placement key of the new rows (see `TableState.blocks`). */
+  readonly afterChunk: number;
+  /** The columns `rows` has cells for. Other cells get what their column starts with. */
+  readonly columns: readonly ColumnRef[];
+  /** The text of each row: its cells in the order of `columns`, joined with US. */
+  readonly rows: readonly string[];
+}
+
+export interface RowDeleteChange {
+  readonly type: "row-delete";
+  readonly id: string;
+  readonly rows: readonly RowRange[];
+}
+
+export interface ColumnInsertChange {
+  readonly type: "column-insert";
+  readonly id: string;
+  /** The column to insert before, or null for the end. */
+  readonly before: ColumnRef | null;
+  readonly count: number;
+  /** Text of the new cells of every row (default: empty). */
+  readonly value?: string;
+}
+
+export interface ColumnDeleteChange {
+  readonly type: "column-delete";
+  readonly id: string;
+  readonly columns: readonly ColumnRef[];
+}
+
+/** Replaces the text of a cell. */
+export interface CellSetChange {
+  readonly type: "cell-set";
+  readonly row: RowRef;
+  readonly column: ColumnRef;
+  readonly value: string;
+}
+
+/** A change to a table, for `APPLY_TABLE_CHANGES`. */
+export type TableEdit =
+  | RowInsertChange
+  | RowDeleteChange
+  | ColumnInsertChange
+  | ColumnDeleteChange
+  | CellSetChange;
+
+// =============================================================================
+// History
+// =============================================================================
+
+/** Bytes that a change added, by placement key. Leaves out what a chunk that nobody
+ * edited gains or loses with the columns. */
+export type KeyDeltas = readonly (readonly [afterChunk: number, bytes: number])[];
+
+/** A row or column operation in history, which undo reverts by its name. */
+export interface HistoryTableOperation {
+  readonly type: "operation";
+  readonly id: string;
+  readonly keyDeltas: KeyDeltas;
+  /** Bytes of the edited values that the document keeps for the operation. */
+  readonly keptBytes: number;
+}
+
+/** A replaced cell in history. */
+export interface HistoryCellSet {
+  readonly type: "cell-set";
+  readonly row: RowRef;
+  readonly column: ColumnRef;
+  readonly before: string;
+  readonly after: string;
+  readonly keyDeltas: KeyDeltas;
+}
+
+/** A history change that names rows and columns instead of holding a position. */
+export type LogicalHistoryChange = HistoryTableOperation | HistoryCellSet;
+
+/** A place in a cell. */
+export interface CellPosition {
+  readonly row: RowRef;
+  readonly column: ColumnRef;
+  /** Bytes from the start of the cell's text. */
+  readonly offset: number;
+}
+
+/** A selection range in the history of a table. Null stands for the end of the text. */
+export interface HistoryCellRange {
+  readonly anchor: CellPosition | null;
+  readonly head: CellPosition | null;
+}
+
+// =============================================================================
+// Locations
+// =============================================================================
+
+/** Where a row is. File rows count every row of the file that is not deleted. */
+export type RowLocation =
+  | { readonly status: "visible"; readonly row: number; readonly fileRow: number }
+  | { readonly status: "unloaded"; readonly chunkIndex: number; readonly fileRow: number }
+  /** `fileRow` is the row that follows. */
+  | { readonly status: "deleted"; readonly fileRow: number };
+
+/** Where a column is. */
+export type ColumnLocation =
+  | { readonly status: "visible"; readonly column: number }
+  /** `column` is the visible column that follows. */
+  | { readonly status: "deleted"; readonly column: number };
+
+/** The rows and columns that an operation inserted or deleted, hidden ones included. */
+export interface OperationTargets {
+  readonly rows: readonly RowRange[];
+  readonly columns: readonly ColumnRef[];
 }

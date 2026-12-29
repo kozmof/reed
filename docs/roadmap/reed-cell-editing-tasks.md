@@ -147,7 +147,7 @@ Cell index and reads
 - [x] Add the `WeakMap` cell index (§A.3)
 - [x] Check loaded rows when their cell index is built (§A.3.2), in stores with `table`
 - [x] Add the `query` and `rendering` read functions for rows and cells (§A.4)
-- [ ] Add the read functions for row and column references, and take the column count from the table record (§A.4)
+- [x] Add the read functions for row and column references, and take the column count from the table record (§A.4)
 
 Cell mode
 
@@ -159,11 +159,11 @@ Cell mode
 
 Table operations and history
 
-- [ ] Add row and column references and the row table (§A.11.3, §A.11.6)
-- [ ] Add `APPLY_TABLE_CHANGES` and the `doc.table.*` operations (§A.5.3, §A.11.5)
-- [ ] Record logical history entries and follow the five consistency rules (§A.11.7)
-- [ ] Apply recorded column operations on load, and rebuild unedited chunks (§A.11.6)
-- [ ] Extend the line-node invariant test to rebuilt chunks
+- [x] Add row and column references and the row table (§A.11.3, §A.11.6)
+- [x] Add `APPLY_TABLE_CHANGES` and the `doc.table.*` operations (§A.5.3, §A.11.5)
+- [x] Record logical history entries and follow the five consistency rules (§A.11.7)
+- [x] Apply recorded column operations on load, and rebuild unedited chunks (§A.11.6)
+- [x] Extend the line-node invariant test to rebuilt chunks
 - [ ] Add the `table-change` event (§A.11.8)
 
 Checkpoints
@@ -182,6 +182,7 @@ Release
 - [ ] Run the §A.9 tests, including the committed models, against the implementation
 - [ ] Measure the five configurations listed under the 7.0.0 acceptance criteria
 - [ ] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
+  - 7.0.0: `HistoryChange` includes the changes of a table, and the selections of a history entry can name cells. `HistoryTextChange` is the old type
   - 6.1.0: `scan.collectPieces` returns fewer pieces, and attention ranges follow D1
   - 7.0.0: `isTextEditAction` and `ContentChangeAction` include `APPLY_EDITS`, which has no `start` property
   - 7.0.0: `chunkSize` is gone from the store config, `PieceTableState` and `getValueStream`. Chunks load without a declaration and are only checked against one, so a `chunkSize` with a `totalFileSize` becomes `planFixedChunks`

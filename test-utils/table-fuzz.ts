@@ -146,6 +146,9 @@ export function fuzzTable(
       const cells = Array.from({ length: height }, () => Array.from({ length: width }, text));
       const fileRows = cells.map((_, i) => subject.fileRow(row + i));
       if (twin !== undefined && fileRows.some((r, i) => r !== fileRow + i)) return false;
+      // Setting cells to what they hold is no edit.
+      const old = fileRows.map((r) => naive.cells[r]!.slice(col, col + width));
+      if (difference(old, cells) === null) return false;
       both(`setCells ${JSON.stringify(cells)} in column ${col}`, (t, r) =>
         t.setCells(r, col, cells),
       );

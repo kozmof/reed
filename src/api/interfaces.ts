@@ -63,6 +63,13 @@ import type {
   LineHeightConfig,
 } from "../store/features/rendering.js";
 import type { FileLineRange, ResidentLine } from "../store/core/file-lines.js";
+import type {
+  ColumnLocation,
+  ColumnRef,
+  OperationTargets,
+  RowLocation,
+  RowRef,
+} from "../types/table.js";
 
 export type { FileLineRange, ResidentLine };
 
@@ -145,6 +152,12 @@ export interface QueryApi {
   getLineCount(state: DocumentState): number;
   toFileLine(state: DocumentState, residentLine: number): FileLineRange | null;
   toResidentLine(state: DocumentState, fileLine: number): ResidentLine | null;
+  getRowRef(state: DocumentState, row: number): RowRef | null;
+  getColumnRef(state: DocumentState, col: number): ColumnRef | null;
+  getRowRefAtFileRow(state: DocumentState, fileRow: number): RowRef | null;
+  findRow(state: DocumentState, ref: RowRef): RowLocation | null;
+  findColumn(state: DocumentState, ref: ColumnRef): ColumnLocation | null;
+  getOperationTargets(state: DocumentState, id: string): OperationTargets | null;
   getRowCount(state: DocumentState): RowCount;
   getColumnCount(state: DocumentState): number;
   getCellCount(state: DocumentState, row: number): CellCount | null;

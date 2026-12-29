@@ -6,7 +6,17 @@
  * such entries without forcing that array into existence.
  */
 
-import type { HistoryChange, HistoryEntry, HistoryGroup } from "../../types/state.js";
+import type {
+  HistoryChange,
+  HistoryEntry,
+  HistoryGroup,
+  HistoryTextChange,
+} from "../../types/state.js";
+
+/** Whether `change` changes text at a position, unlike the changes of a table. */
+export function isTextChange(change: HistoryChange): change is HistoryTextChange {
+  return change.type !== "operation" && change.type !== "cell-set";
+}
 
 /**
  * Coalesced entries, keyed to the change list they extend: every change of
@@ -82,7 +92,7 @@ export function someHistoryChangeBackward(
  * Bytes `change` removes when replayed in `direction`: when redone (1), what
  * it deleted. An undo (-1) removes the bytes the change inserted.
  */
-export function removedLength(change: HistoryChange, direction: 1 | -1): number {
+export function removedLength(change: HistoryTextChange, direction: 1 | -1): number {
   switch (change.type) {
     case "insert":
       return direction < 0 ? change.byteLength : 0;
@@ -94,12 +104,13 @@ export function removedLength(change: HistoryChange, direction: 1 | -1): number 
 }
 
 /** Bytes `change` inserts when replayed in `direction`, which the other direction removes. */
-export function insertedLength(change: HistoryChange, direction: 1 | -1): number {
+export function insertedLength(change: HistoryTextChange, direction: 1 | -1): number {
   return removedLength(change, direction > 0 ? -1 : 1);
 }
 
 /** Bytes `change` adds to the document when applied forward. */
 export function changeDelta(change: HistoryChange): number {
+  if (!isTextChange(change)) return change.keyDeltas.reduce((sum, [, bytes]) => sum + bytes, 0);
   return insertedLength(change, 1) - removedLength(change, 1);
 }
 

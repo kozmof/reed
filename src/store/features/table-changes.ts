@@ -1,0 +1,1088 @@
+/**
+ * Row, column and cell operations, and their undo.
+ *
+ * An operation only marks rows and columns in the table record. `toggleOperation`
+ * then brings the text in line with the record, and undo and redo are the same
+ * step. Values that differ from what a cell started as move between the text and
+ * `TableState.hidden`, so nothing is lost while a row or column is hidden.
+ *
+ * None of these text edits are recorded as text. History names the operation, or
+ * the cell and its two values.
+ */
+
+import { byteOffset } from "../../types/branded.js";
+import type {
+  DocumentState,
+  HistoryChange,
+  HistoryEntry,
+  HistoryState,
+  HistoryTextChange,
+} from "../../types/state.js";
+import type { NonEmptyReadonlyArray } from "../../types/utils.js";
+import type {
+  CellSetChange,
+  ColumnDeleteChange,
+  ColumnInsertChange,
+  ColumnRef,
+  HiddenCell,
+  HiddenRow,
+  HiddenValues,
+  HistoryCellSet,
+  HistoryTableOperation,
+  KeyDeltas,
+  LogicalHistoryChange,
+  RowDeleteChange,
+  RowInsertChange,
+  RowRange,
+  RowRef,
+  RowSegment,
+  TableColumn,
+  TableEdit,
+  TableOperation,
+  TableState,
+} from "../../types/table.js";
+import { rowOfTable, type TableRow } from "../core/cell-index.js";
+import { CELL_DELIMITER, isCellText, LF, US } from "../core/cell-format.js";
+import { asFittedKey, loadedSumAtOrBelow } from "../core/chunk-anchor.js";
+import { decodedCharLength } from "../core/decoded-metrics.js";
+import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
+import { changeLineLengthsLazy, type LineLengthChange } from "../core/line-index.js";
+import { getBytes, pieceTableApplyEdits, type PieceTableEdit } from "../core/piece-table.js";
+import {
+  cellOfRows,
+  cellsOfRow,
+  joinCells,
+  rebuildRows,
+  sameColumn,
+  sameColumns,
+  type Rows,
+} from "../core/row-rebuild.js";
+import { asReadonlyMap } from "../core/runtime-readonly.js";
+import { withState } from "../core/state.js";
+import {
+  baseChunkLengths,
+  blockOfRow,
+  cellKey,
+  columnNumber,
+  fileRowsOfBlock,
+  findRowPlace,
+  firstLineOfBlock,
+  isResident,
+  isVisible,
+  keyOfBlock,
+  lastBlock,
+  lineOfRow,
+  linesOfBlock,
+  lineStart,
+  NO_HIDDEN_VALUES,
+  rowAfter,
+  rowKey,
+  rowsOfBlock,
+  tableOf,
+  withChunkColumns,
+} from "../core/table-state.js";
+import { evictableRange, replaceChunkBytes } from "./chunk-actions.js";
+import {
+  applyChange,
+  applyInverseChange,
+  applyUntrackedEdit,
+  historyPush,
+  selectionReader,
+  StaleHistoryChangeError,
+} from "./edit.js";
+import { collectOperations, countOperations, keepSameSelection } from "./history-anchor.js";
+import { isTextChange, someHistoryChange } from "./history-entry.js";
+import { recordSelection, restoreSelection } from "./table-selection.js";
+
+/** A document with its table record. */
+type TableDocument = DocumentState & { readonly table: TableState };
+
+const NO_BYTES = new Uint8Array(0);
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
+const withTable = (state: DocumentState, table: Partial<TableState>): TableDocument =>
+  withState(state, { table: Object.freeze({ ...tableOf(state), ...table }) }) as TableDocument;
+
+// =============================================================================
+// Text edits
+// =============================================================================
+
+/** Replaces [start, end) with `bytes`. Offsets refer to the text before all edits. */
+interface CellTextEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly bytes: Uint8Array;
+  readonly key: number;
+}
+
+/** Replace [start, end) with `bytes`, which can hold whole rows. */
+function splice(state: DocumentState, { start, end, bytes, key }: CellTextEdit): DocumentState {
+  if (start === end && bytes.length === 0) return state;
+  const position = byteOffset(start);
+  // The lines are read again from the bytes, so no text is needed.
+  const deleted = { deleteEnd: byteOffset(end), deletedText: "", deletedTextInexact: true };
+  const inserted = {
+    insertText: "",
+    insertBytes: bytes,
+    placement: { kind: "fitted" as const, key: asFittedKey(key) },
+  };
+  return applyUntrackedEdit(
+    state,
+    start === end
+      ? { kind: "insert", position, ...inserted }
+      : bytes.length === 0
+        ? { kind: "delete", position, ...deleted }
+        : { kind: "replace", position, ...deleted, ...inserted },
+    state.revision + 1,
+  );
+}
+
+/** Apply `edits`, in ascending order, none of which adds or removes a line break. */
+function editCells(state: DocumentState, edits: readonly CellTextEdit[]): DocumentState {
+  const { pieceTable, lineIndex, attention } = state;
+  if (edits.length === 0) return state;
+  if (attention.attentions.size > 0 || pieceTable.root === null) {
+    // Attention points move with each edit. Going backward keeps earlier offsets.
+    return edits.reduceRight(splice, state);
+  }
+  const inserted = new Uint8Array(edits.reduce((sum, { bytes }) => sum + bytes.length, 0));
+  const tableEdits: PieceTableEdit[] = [];
+  const lineChanges: LineLengthChange[] = [];
+  let at = 0;
+  for (const { start, end, bytes, key } of edits) {
+    inserted.set(bytes, at);
+    at += bytes.length;
+    const removed =
+      end > start ? getBytes(pieceTable, byteOffset(start), byteOffset(end)) : NO_BYTES;
+    tableEdits.push({ start, end, length: bytes.length, key: asFittedKey(key) });
+    lineChanges.push({
+      position: start,
+      byteDelta: bytes.length - removed.length,
+      charDelta: decodedCharLength(bytes) - decodedCharLength(removed),
+    });
+  }
+  return withState(state, {
+    pieceTable: pieceTableApplyEdits(pieceTable, tableEdits, inserted),
+    lineIndex: changeLineLengthsLazy(lineIndex, lineChanges),
+  });
+}
+
+// =============================================================================
+// Hidden values
+// =============================================================================
+
+/** Changes the hidden values of a table, copying the blocks it changes. */
+class HiddenEditor {
+  readonly #blocks: Map<number, HiddenValues>;
+  readonly #open = new Map<
+    number,
+    { readonly rows: Map<string, HiddenRow>; readonly cells: Map<string, HiddenCell> }
+  >();
+  /** Bytes of the values that were hidden, less those that came back. */
+  kept = 0;
+
+  constructor({ hidden }: TableState) {
+    this.#blocks = new Map(hidden);
+  }
+
+  #edit(block: number) {
+    let open = this.#open.get(block);
+    if (open === undefined) {
+      const { rows, cells } = this.#blocks.get(block) ?? NO_HIDDEN_VALUES;
+      open = { rows: new Map(rows), cells: new Map(cells) };
+      this.#open.set(block, open);
+    }
+    return open;
+  }
+
+  hideRow(block: number, row: HiddenRow): void {
+    this.#edit(block).rows.set(rowKey(row.row), Object.freeze(row));
+    this.kept += utf8ByteLength(row.text);
+  }
+
+  hideCell(block: number, cell: HiddenCell): void {
+    this.#edit(block).cells.set(cellKey(cell.row, cell.column), Object.freeze(cell));
+    this.kept += utf8ByteLength(cell.text);
+  }
+
+  has(block: number): boolean {
+    return this.#open.has(block) || this.#blocks.has(block);
+  }
+
+  takeRow(block: number, row: RowRef): HiddenRow | undefined {
+    if (!this.has(block)) return undefined;
+    const key = rowKey(row);
+    const { rows } = this.#edit(block);
+    const found = rows.get(key);
+    if (found !== undefined) {
+      rows.delete(key);
+      this.kept -= utf8ByteLength(found.text);
+    }
+    return found;
+  }
+
+  takeCell(block: number, row: RowRef, column: ColumnRef): string | undefined {
+    if (!this.has(block)) return undefined;
+    const key = cellKey(row, column);
+    const { cells } = this.#edit(block);
+    const found = cells.get(key);
+    if (found !== undefined) {
+      cells.delete(key);
+      this.kept -= utf8ByteLength(found.text);
+    }
+    return found?.text;
+  }
+
+  finish(): TableState["hidden"] {
+    for (const [block, { rows, cells }] of this.#open) {
+      if (rows.size === 0 && cells.size === 0) this.#blocks.delete(block);
+      else {
+        const values = { rows: asReadonlyMap(rows), cells: asReadonlyMap(cells) };
+        this.#blocks.set(block, Object.freeze(values));
+      }
+    }
+    return asReadonlyMap(this.#blocks);
+  }
+}
+
+/** What the cells of a row started as. `rows` holds the block's rows of the file. */
+function startCells(rows: Rows | null, row: RowRef, columns: readonly TableColumn[]): Uint8Array {
+  if (typeof row[0] === "number") return cellsOfRow(rows!, row[1], columns);
+  return joinCells(columns.map(({ value }) => textEncoder.encode(value)));
+}
+
+const startCell = (rows: Rows | null, row: RowRef, column: TableColumn): Uint8Array =>
+  typeof row[0] === "number" ? cellOfRows(rows!, row[1], column) : textEncoder.encode(column.value);
+
+/** The rows of the file in `block`, read on first use. */
+function fileRowsReader(state: DocumentState, block: number): (row: RowRef) => Rows | null {
+  let rows: Rows | null = null;
+  return (row) => (typeof row[0] === "number" ? (rows ??= fileRowsOfBlock(state, block)) : null);
+}
+
+// =============================================================================
+// Showing and hiding
+// =============================================================================
+
+/** The text after an operation was applied or reverted. */
+interface Step {
+  readonly state: TableDocument;
+  readonly keyDeltas: KeyDeltas;
+  readonly keptBytes: number;
+}
+
+/** Revert operation `id`, or bring it back, and change the text accordingly. */
+function toggleOperation(state: DocumentState, id: string): Step {
+  const table = tableOf(state);
+  const operation = table.operations.get(id)!;
+  const operations = new Map(table.operations);
+  operations.set(id, Object.freeze({ ...operation, reverted: !operation.reverted }));
+  const next = { ...table, operations: asReadonlyMap(operations) };
+  return operation.columns.length > 0
+    ? toggleColumns(state, next)
+    : toggleRows(state, next, operation);
+}
+
+/** Bring rows that `operation` inserted or deleted in line with `next`. */
+function toggleRows(state: DocumentState, next: TableState, operation: TableOperation): Step {
+  const table = tableOf(state);
+  const columns = table.visibleColumns;
+  const hidden = new HiddenEditor(table);
+  const deltas: (readonly [number, number])[] = [];
+  const blocks = new Set(operation.rows.map(({ first }) => blockOfRow(state, first)!));
+  let text = state;
+  // From the last block to the first, so each edit leaves earlier rows in place.
+  for (const block of [...blocks].sort((a, b) => b - a)) {
+    const key = keyOfBlock(state.pieceTable, block);
+    const fileRows = fileRowsReader(state, block);
+    const changed: { segment: RowSegment; line: number; show: boolean }[] = [];
+    let line = firstLineOfBlock(state, block);
+    for (const segment of rowsOfBlock(state, block)) {
+      if (!isResident(state, segment)) continue;
+      const { first, count, deletedBy } = segment;
+      const visible = isVisible(table, first, deletedBy);
+      const show = isVisible(next, first, deletedBy);
+      if (visible !== show) changed.push({ segment, line, show });
+      if (visible) line += count;
+    }
+    let delta = 0;
+    for (const { segment, line, show } of changed.reverse()) {
+      const { first, count } = segment;
+      const start = lineStart(text, line);
+      if (show) {
+        const rows: Uint8Array[] = [];
+        for (let i = 0; i < count; i++) {
+          const row = rowAfter(first, i);
+          rows.push(shownRow(hidden, block, row, columns, fileRows(row)));
+        }
+        const bytes = joinRows(rows);
+        text = splice(text, { start, end: start, bytes, key });
+        delta += bytes.length;
+      } else {
+        const end = lineStart(text, line + count);
+        const bytes = getBytes(text.pieceTable, byteOffset(start), byteOffset(end));
+        let from = 0;
+        for (let i = 0; i < count; i++) {
+          const row = rowAfter(first, i);
+          const to = bytes.indexOf(LF, from);
+          const cells = bytes.subarray(from, to);
+          if (!sameBytes(cells, startCells(fileRows(row), row, columns))) {
+            hidden.hideRow(block, { row, columns, text: contentDecoder.decode(cells) });
+          }
+          from = to + 1;
+        }
+        text = splice(text, { start, end, bytes: NO_BYTES, key });
+        delta -= end - start;
+      }
+    }
+    if (delta !== 0) deltas.unshift([key, delta]);
+  }
+  return {
+    state: withTable(text, { ...next, hidden: hidden.finish() }),
+    keyDeltas: Object.freeze(deltas),
+    keptBytes: Math.max(0, hidden.kept),
+  };
+}
+
+function joinRows(rows: readonly Uint8Array[]): Uint8Array {
+  const bytes = new Uint8Array(rows.reduce((sum, { length }) => sum + length + 1, 0));
+  let at = 0;
+  for (const row of rows) {
+    bytes.set(row, at);
+    at += row.length;
+    bytes[at++] = LF;
+  }
+  return bytes;
+}
+
+/** The text of a row that comes back, taking its edited values out of `hidden`. */
+function shownRow(
+  hidden: HiddenEditor,
+  block: number,
+  row: RowRef,
+  columns: readonly TableColumn[],
+  fileRows: Rows | null,
+): Uint8Array {
+  if (!hidden.has(block)) return startCells(fileRows, row, columns);
+  const kept = hidden.takeRow(block, row);
+  if (kept !== undefined && sameColumns(kept.columns, columns)) {
+    return textEncoder.encode(kept.text);
+  }
+  const cells =
+    kept === undefined || kept.columns.length === 0 ? [] : kept.text.split(CELL_DELIMITER);
+  // The columns can have changed while the row was hidden.
+  kept?.columns.forEach((column, cell) => {
+    if (columnNumber(columns, column.ref) >= 0) return;
+    if (sameBytes(textEncoder.encode(cells[cell]!), startCell(fileRows, row, column))) return;
+    hidden.hideCell(block, { row, column: column.ref, text: cells[cell]! });
+  });
+  return joinCells(
+    columns.map((column) => {
+      const cell = kept === undefined ? -1 : columnNumber(kept.columns, column.ref);
+      const value = cell >= 0 ? cells[cell] : hidden.takeCell(block, row, column.ref);
+      return value === undefined ? startCell(fileRows, row, column) : textEncoder.encode(value);
+    }),
+  );
+}
+
+/** Columns that go away and columns that come between two that stay. */
+interface ColumnGap {
+  /** Cells [from, to) of the old row go away. */
+  readonly from: number;
+  readonly to: number;
+  readonly added: readonly TableColumn[];
+  /** Whether a column that stays follows. */
+  readonly followed: boolean;
+}
+
+function columnGaps(
+  before: readonly TableColumn[],
+  after: readonly TableColumn[],
+): readonly ColumnGap[] {
+  const gaps: ColumnGap[] = [];
+  let from = 0;
+  let added: TableColumn[] = [];
+  const close = (to: number, followed: boolean) => {
+    if (to > from || added.length > 0) gaps.push({ from, to, added, followed });
+    from = to + 1;
+    added = [];
+  };
+  for (const column of after) {
+    const cell = columnNumber(before, column.ref);
+    if (cell < 0) added.push(column);
+    else close(cell, true);
+  }
+  close(before.length, false);
+  return gaps;
+}
+
+/** Bring every resident row in line with the columns of `next`. */
+function toggleColumns(state: DocumentState, record: TableState): Step {
+  const table = tableOf(state);
+  const before = table.visibleColumns;
+  const after = Object.freeze(
+    record.columns.filter(({ ref, deletedBy }) => isVisible(record, ref, deletedBy)),
+  );
+  const next: TableState = { ...record, visibleColumns: after };
+  if (sameColumns(before, after)) {
+    return { state: withTable(state, next), keyDeltas: [], keptBytes: 0 };
+  }
+
+  const { pieceTable } = state;
+  const chunks = [...pieceTable.chunkMap.keys()].sort((a, b) => a - b);
+  // Look at every chunk before changing any text, as an edit can hold the next one.
+  // History can point inside such a chunk. Undo gets there only after it has brought
+  // these columns back, and the bytes with them.
+  const rebuilt = new Set(chunks.filter((chunk) => evictableRange(state, chunk) !== null));
+
+  const gaps = columnGaps(before, after);
+  const hidden = new HiddenEditor(table);
+  const edits: CellTextEdit[] = [];
+  const deltas = new Map<number, number>();
+  const blocks = pieceTable.chunked
+    ? [...new Set([...chunks, ...table.blocks.keys()])].sort((a, b) => a - b)
+    : [0];
+  for (const block of blocks) {
+    const key = keyOfBlock(pieceTable, block);
+    const fileRows = fileRowsReader(state, block);
+    for (const { line, first, count } of linesOfBlock(state, block)) {
+      if (typeof first[0] === "number" && rebuilt.has(block)) continue;
+      for (let i = 0; i < count; i++) {
+        const ref = rowAfter(first, i);
+        const row = rowOfTable(state, line + i)!;
+        let delta = 0;
+        for (const edit of rowEdits(state, row, gaps, before, (columns, removed) => {
+          const rows = fileRows(ref);
+          for (const [column, bytes] of removed) {
+            if (sameBytes(bytes, startCell(rows, ref, column))) continue;
+            const text = contentDecoder.decode(bytes);
+            hidden.hideCell(block, { row: ref, column: column.ref, text });
+          }
+          return columns.map((column) => {
+            const value = hidden.takeCell(block, ref, column.ref);
+            return value === undefined ? startCell(rows, ref, column) : textEncoder.encode(value);
+          });
+        })) {
+          edits.push({ ...edit, key });
+          delta += edit.bytes.length - (edit.end - edit.start);
+        }
+        deltas.set(key, (deltas.get(key) ?? 0) + delta);
+      }
+    }
+  }
+
+  let text = withTable(editCells(state, edits), { ...next, hidden: hidden.finish() });
+  if (chunks.length > 0) {
+    text = rebuildChunks(text, rebuilt, after);
+    const baseLengths = baseChunkLengths(text.table, text.pieceTable.chunkMap);
+    text = withState(text, {
+      pieceTable: Object.freeze({ ...text.pieceTable, baseLengths }),
+    }) as TableDocument;
+    // What an unedited chunk gains or loses is not part of the deltas.
+    for (const chunk of chunks) {
+      if (rebuilt.has(chunk)) continue;
+      const change = baseLength(text, chunk) - baseLength(state, chunk);
+      deltas.set(chunk - 1, (deltas.get(chunk - 1) ?? 0) - change);
+    }
+  }
+  return {
+    state: text,
+    keyDeltas: Object.freeze(
+      [...deltas].filter(([, bytes]) => bytes !== 0).sort(([a], [b]) => a - b),
+    ),
+    keptBytes: Math.max(0, hidden.kept),
+  };
+}
+
+function baseLength({ pieceTable }: DocumentState, chunk: number): number {
+  const { baseLengths, chunkMap } = pieceTable;
+  if (baseLengths === null) return chunkMap.get(chunk)!.length;
+  return loadedSumAtOrBelow(baseLengths, chunk) - loadedSumAtOrBelow(baseLengths, chunk - 1);
+}
+
+/**
+ * The edits that take a row across `gaps`. `exchange` gets the columns that come
+ * and the cells that go, and returns the text of the columns that come.
+ */
+function* rowEdits(
+  state: DocumentState,
+  row: TableRow,
+  gaps: readonly ColumnGap[],
+  columns: readonly TableColumn[],
+  exchange: (
+    added: readonly TableColumn[],
+    removed: readonly (readonly [TableColumn, Uint8Array])[],
+  ) => readonly Uint8Array[],
+): Generator<Omit<CellTextEdit, "key">> {
+  const { delimiters } = row;
+  const cellStart = (cell: number) =>
+    cell === 0 ? row.start : row.start + delimiters[cell - 1]! + 1;
+  const cellEnd = (cell: number) =>
+    cell === delimiters.length ? row.end : row.start + delimiters[cell]!;
+  for (const { from, to, added, followed } of gaps) {
+    const removed: (readonly [TableColumn, Uint8Array])[] = [];
+    if (to > from) {
+      const start = cellStart(from);
+      const bytes = getBytes(state.pieceTable, byteOffset(start), byteOffset(cellEnd(to - 1)));
+      for (let cell = from; cell < to; cell++) {
+        removed.push([
+          columns[cell]!,
+          bytes.subarray(cellStart(cell) - start, cellEnd(cell) - start),
+        ]);
+      }
+    }
+    const cells = exchange(added, removed);
+    const joined = cells.length === 0 ? NO_BYTES : joinCells(cells);
+    // Each cell takes the delimiter on the side of the column that stays with it.
+    const whole = from === 0 && !followed;
+    const bytes = new Uint8Array(cells.length === 0 || whole ? joined.length : joined.length + 1);
+    if (bytes.length > joined.length) bytes[followed ? joined.length : 0] = US;
+    bytes.set(joined, bytes.length > joined.length && !followed ? 1 : 0);
+    if (followed) yield { start: cellStart(from), end: cellStart(to), bytes };
+    else yield { start: whole ? row.start : cellEnd(from - 1), end: row.end, bytes };
+  }
+}
+
+/** Rewrite the bytes of `chunks`, which nobody edited, for `columns`. */
+function rebuildChunks(
+  state: TableDocument,
+  chunks: ReadonlySet<number>,
+  columns: readonly TableColumn[],
+): TableDocument {
+  let text: DocumentState = state;
+  const built = new Map<number, Rows>();
+  for (const chunk of chunks) {
+    const rows = rebuildRows(fileRowsOfBlock(state, chunk), columns);
+    text = replaceChunkBytes(text, chunk, rows.bytes);
+    built.set(chunk, rows);
+  }
+  return withTable(text, withChunkColumns(state.table, built, []));
+}
+
+// =============================================================================
+// Recording operations
+// =============================================================================
+
+const CONTROL_CHARACTERS = /\p{Cc}/u;
+
+/** Add an operation that is not applied yet, for `toggleOperation` to apply. */
+function addOperation(
+  state: DocumentState,
+  operation: Omit<TableOperation, "reverted" | "id"> & { readonly id: string },
+  table: Partial<TableState>,
+): TableDocument {
+  const { operations } = tableOf(state);
+  const { id } = operation;
+  if (typeof id !== "string" || id.length === 0 || CONTROL_CHARACTERS.test(id)) {
+    throw new RangeError(`an operation needs an id without control characters: ${String(id)}`);
+  }
+  if (operations.has(id)) throw new RangeError(`operation ${id} exists already`);
+  const added = new Map(operations);
+  added.set(id, Object.freeze({ ...operation, reverted: true }));
+  return withTable(state, { ...table, operations: asReadonlyMap(added) });
+}
+
+/** `state` with the rows of `block` in `segments`. */
+function withBlock({ blocks }: TableState, block: number, segments: readonly RowSegment[]) {
+  const next = new Map(blocks);
+  next.set(block, Object.freeze(segments.map((segment) => Object.freeze(segment))));
+  return { blocks: asReadonlyMap(next) };
+}
+
+function assertCount(count: number, what: string): void {
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new RangeError(`${what} must be a positive integer: ${count}`);
+  }
+}
+
+function assertCellText(text: string): void {
+  if (!isCellText(text)) {
+    throw new RangeError(`not the text of a cell: ${JSON.stringify(text)}. Encode the value first`);
+  }
+}
+
+function insertRows(state: DocumentState, change: RowInsertChange): TableDocument {
+  const table = tableOf(state);
+  const { id, anchor, side, columns, rows } = change;
+  if (table.visibleColumns.length === 0) {
+    throw new RangeError("a table needs a column before it can have rows");
+  }
+  assertCount(rows.length, "the number of rows to insert");
+  if (new Set(columns.map((ref) => String(ref))).size !== columns.length) {
+    throw new RangeError("a column has two values in an inserted row");
+  }
+  const given = columns.map((ref) => {
+    const column = columnNumber(table.visibleColumns, ref);
+    if (column < 0) throw new RangeError(`column ${String(ref)} is not in the table`);
+    return column;
+  });
+
+  let block: number;
+  let at: number;
+  let offset = 0;
+  if (anchor === null) {
+    const last = lastBlock(state);
+    if (last === null || state.pieceTable.chunkMap.size < last) {
+      throw new RangeError("name a row to insert next to while rows are not loaded");
+    }
+    block = last;
+    at = rowsOfBlock(state, block).length;
+  } else {
+    const place = findRowPlace(state, anchor);
+    if (place === null || !place.visible || !place.resident) {
+      throw new RangeError(`row ${String(anchor)} is not in the text`);
+    }
+    ({ block, segment: at, offset } = place);
+    if (side === "after") offset++;
+    const segments = rowsOfBlock(state, block);
+    if (offset === segments[at]!.count) {
+      at++;
+      offset = 0;
+    }
+    // Rows after the last row of a chunk belong to the block after the chunk.
+    if (state.pieceTable.chunked && typeof anchor[0] === "number" && at === segments.length) {
+      block++;
+      at = 0;
+    }
+  }
+  const key = keyOfBlock(state.pieceTable, block);
+  if (change.afterChunk !== key) {
+    throw new RangeError(`the new rows have placement key ${key}, not ${change.afterChunk}`);
+  }
+
+  const segments = [...rowsOfBlock(state, block)];
+  const inserted: RowSegment = { first: [id, 0], count: rows.length, deletedBy: [] };
+  const split = segments[at];
+  if (offset > 0 && split !== undefined) {
+    const { first, count, deletedBy } = split;
+    segments.splice(at, 1, { first, count: offset, deletedBy }, inserted, {
+      first: rowAfter(first, offset),
+      count: count - offset,
+      deletedBy,
+    });
+  } else segments.splice(at, 0, inserted);
+
+  // The values go in as values of hidden rows, which showing the rows takes out.
+  const hidden = new HiddenEditor(table);
+  const all =
+    given.length === table.visibleColumns.length && given.every((column, i) => column === i);
+  rows.forEach((text, i) => {
+    const cells = given.length === 0 ? [] : text.split(CELL_DELIMITER);
+    if (cells.length !== given.length) {
+      throw new RangeError(`row ${i} has ${cells.length} cells for ${given.length} columns`);
+    }
+    cells.forEach(assertCellText);
+    if (given.length === 0) return;
+    const values = all
+      ? text
+      : table.visibleColumns
+          .map(({ value }, column) => cells[given.indexOf(column)] ?? value)
+          .join(CELL_DELIMITER);
+    hidden.hideRow(block, { row: [id, i], columns: table.visibleColumns, text: values });
+  });
+  return addOperation(
+    state,
+    {
+      id,
+      block,
+      rows: Object.freeze([{ first: [id, 0] as const, count: rows.length }]),
+      columns: [],
+    },
+    { ...withBlock(table, block, segments), hidden: hidden.finish() },
+  );
+}
+
+function deleteRows(state: DocumentState, { id, rows }: RowDeleteChange): TableDocument {
+  let table = tableOf(state);
+  if (rows.length === 0) throw new RangeError("no rows to delete");
+  for (const { first, count } of rows) {
+    assertCount(count, "the number of rows to delete");
+    const block = blockOfRow({ ...state, table }, first);
+    let found = 0;
+    const segments: RowSegment[] = [];
+    for (const segment of block === null ? [] : rowsOfBlock({ ...state, table }, block)) {
+      const { deletedBy } = segment;
+      const start = first[1] - segment.first[1];
+      const from = Math.max(0, start);
+      const to = Math.min(segment.count, start + count);
+      if (segment.first[0] !== first[0] || from >= to) {
+        segments.push(segment);
+        continue;
+      }
+      if (
+        !isResident(state, segment) ||
+        deletedBy.includes(id) ||
+        !isVisible(table, segment.first, deletedBy)
+      ) {
+        break;
+      }
+      found += to - from;
+      const part = (begin: number, end: number, by: readonly string[]) => {
+        if (begin >= end) return;
+        const start = rowAfter(segment.first, begin);
+        segments.push({ first: start, count: end - begin, deletedBy: Object.freeze(by) });
+      };
+      part(0, from, deletedBy);
+      part(from, to, [...deletedBy, id]);
+      part(to, segment.count, deletedBy);
+    }
+    if (found !== count) {
+      throw new RangeError(`rows from ${String(first)} are not in the text, or are listed twice`);
+    }
+    table = {
+      ...table,
+      ...withBlock(table, block!, segments),
+    };
+  }
+  return addOperation(
+    state,
+    { id, block: 0, rows: Object.freeze(rows.map(copyRange)), columns: [] },
+    { blocks: table.blocks },
+  );
+}
+
+const copyRange = ({ first, count }: RowRange): RowRange =>
+  Object.freeze({ first: rowAfter(first, 0), count });
+
+function insertColumns(state: DocumentState, change: ColumnInsertChange): TableDocument {
+  const table = tableOf(state);
+  const { id, before, count, value = "" } = change;
+  assertCount(count, "the number of columns to insert");
+  assertCellText(value);
+  if (table.fileColumns === null) {
+    throw new RangeError("a table needs its chunks declared before its columns change");
+  }
+  const at =
+    before === null
+      ? table.columns.length
+      : columnNumber(table.visibleColumns, before) < 0
+        ? -1
+        : table.columns.findIndex(({ ref }) => sameColumn(ref, before));
+  if (at < 0) throw new RangeError(`column ${String(before)} is not in the table`);
+  const added = Array.from({ length: count }, (_, i) =>
+    Object.freeze({ ref: Object.freeze([id, i] as const), value, deletedBy: Object.freeze([]) }),
+  );
+  return addOperation(
+    state,
+    { id, block: 0, rows: [], columns: Object.freeze(added.map(({ ref }) => ref)) },
+    {
+      columns: Object.freeze([...table.columns.slice(0, at), ...added, ...table.columns.slice(at)]),
+    },
+  );
+}
+
+function deleteColumns(state: DocumentState, { id, columns }: ColumnDeleteChange): TableDocument {
+  const table = tableOf(state);
+  const deleted = new Set(columns.map((ref) => columnNumber(table.visibleColumns, ref)));
+  if (columns.length === 0) throw new RangeError("no columns to delete");
+  if (deleted.has(-1) || deleted.size !== columns.length) {
+    throw new RangeError("a column to delete is not in the table, or is listed twice");
+  }
+  if (deleted.size === table.visibleColumns.length) {
+    throw new RangeError("a table keeps at least one column");
+  }
+  return addOperation(
+    state,
+    { id, block: 0, rows: [], columns: Object.freeze([...columns]) },
+    {
+      columns: Object.freeze(
+        table.columns.map((column) =>
+          deleted.has(columnNumber(table.visibleColumns, column.ref)) &&
+          columnNumber(table.visibleColumns, column.ref) >= 0
+            ? Object.freeze({ ...column, deletedBy: Object.freeze([...column.deletedBy, id]) })
+            : column,
+        ),
+      ),
+    },
+  );
+}
+
+// =============================================================================
+// Cells
+// =============================================================================
+
+interface CellValue {
+  readonly row: RowRef;
+  readonly column: ColumnRef;
+  readonly value: string;
+  /** Leave the cell alone unless it holds this. */
+  readonly expected?: string;
+}
+
+/**
+ * Give cells new text. Returns the change of each cell for history, or null for a
+ * cell that is not there, holds something else than expected, or has the text
+ * already. `cells` must name each cell once.
+ */
+function setCells(
+  state: DocumentState,
+  cells: readonly CellValue[],
+): { readonly state: DocumentState; readonly changes: readonly (HistoryCellSet | null)[] } {
+  const { visibleColumns } = tableOf(state);
+  const edits: CellTextEdit[] = [];
+  let last: { readonly key: string; readonly line: number | null } | null = null;
+  const changes = cells.map(({ row: ref, column, value, expected }) => {
+    const name = rowKey(ref);
+    if (last?.key !== name) last = { key: name, line: lineOfRow(state, ref) };
+    const col = columnNumber(visibleColumns, column);
+    if (last.line === null || col < 0) return null;
+    const row = rowOfTable(state, last.line)!;
+    const { delimiters } = row;
+    const start = col === 0 ? row.start : row.start + delimiters[col - 1]! + 1;
+    const end = col === delimiters.length ? row.end : row.start + delimiters[col]!;
+    const old = getBytes(state.pieceTable, byteOffset(start), byteOffset(end));
+    const before = contentDecoder.decode(old);
+    if (before === value || (expected !== undefined && before !== expected)) return null;
+    const bytes = textEncoder.encode(value);
+    const key = keyOfBlock(state.pieceTable, blockOfRow(state, ref)!);
+    edits.push({ start, end, bytes, key });
+    return Object.freeze({
+      type: "cell-set" as const,
+      row: rowAfter(ref, 0),
+      column,
+      before,
+      after: value,
+      keyDeltas: Object.freeze([Object.freeze([key, bytes.length - old.length] as const)]),
+    });
+  });
+  edits.sort((a, b) => a.start - b.start);
+  return { state: editCells(state, edits), changes };
+}
+
+/** Whether `cells` names a cell again that `seen` holds. Adds it otherwise. */
+function isRepeated(seen: Set<string>, { row, column }: CellSetChange | HistoryCellSet): boolean {
+  const key = cellKey(row, column);
+  if (seen.has(key)) return true;
+  seen.add(key);
+  return false;
+}
+
+// =============================================================================
+// Applying
+// =============================================================================
+
+/** `state` after `text` changed it, with its selection on the same cells. */
+function carrySelection(state: DocumentState, text: DocumentState): DocumentState {
+  const selection = keepSameSelection(
+    state.selection,
+    restoreSelection(text, recordSelection(state, state.selection)),
+  );
+  return selection === text.selection ? text : withState(text, { selection });
+}
+
+/**
+ * Apply `edits` in order as one step: one revision, and one history entry that no
+ * other edit joins.
+ *
+ * @throws RangeError when an edit names something that is not there, or its text
+ * is not that of a cell. Nothing is changed then.
+ */
+export function applyTableEdits(
+  state: DocumentState,
+  edits: readonly TableEdit[],
+  timestamp: number | undefined,
+): DocumentState {
+  if (state.table === undefined) {
+    throw new RangeError("APPLY_TABLE_CHANGES requires a store created with the table option");
+  }
+  let text = state;
+  const changes: LogicalHistoryChange[] = [];
+  for (let i = 0; i < edits.length; ) {
+    const edit = edits[i]!;
+    if (edit.type === "cell-set") {
+      // Cells in a row go in together, as a paste can set many.
+      const batch: CellSetChange[] = [];
+      const seen = new Set<string>();
+      for (let next: TableEdit | undefined = edit; next?.type === "cell-set"; next = edits[i]) {
+        if (isRepeated(seen, next)) break;
+        assertCellText(next.value);
+        if (lineOfRow(text, next.row) === null) {
+          throw new RangeError(`row ${String(next.row)} is not in the text`);
+        }
+        if (columnNumber(tableOf(text).visibleColumns, next.column) < 0) {
+          throw new RangeError(`column ${String(next.column)} is not in the table`);
+        }
+        batch.push(next);
+        i++;
+      }
+      const set = setCells(text, batch);
+      text = set.state;
+      for (const change of set.changes) if (change !== null) changes.push(change);
+      continue;
+    }
+    i++;
+    const recorded =
+      edit.type === "row-insert"
+        ? insertRows(text, edit)
+        : edit.type === "row-delete"
+          ? deleteRows(text, edit)
+          : edit.type === "column-insert"
+            ? insertColumns(text, edit)
+            : deleteColumns(text, edit);
+    const step = toggleOperation(recorded, edit.id);
+    text = step.state;
+    changes.push(operationChange(edit.id, step, 1));
+  }
+  if (changes.length === 0) return state;
+
+  text = carrySelection(state, text);
+  const recorded = historyPush(
+    text,
+    changes as unknown as NonEmptyReadonlyArray<HistoryChange>,
+    timestamp ?? state.revision,
+    () => state.history.group?.selectionBefore ?? recordSelection(state, state.selection),
+    selectionReader(text),
+    true,
+  );
+  return withState(recorded, {
+    revision: state.revision + 1,
+    metadata: Object.freeze({ ...state.metadata, isDirty: true }),
+  });
+}
+
+/** The history change for an operation that `step` applied (1) or reverted (-1). */
+function operationChange(id: string, step: Step, direction: 1 | -1): HistoryTableOperation {
+  const keyDeltas =
+    direction > 0
+      ? step.keyDeltas
+      : Object.freeze(step.keyDeltas.map(([key, bytes]) => [key, -bytes] as const));
+  return Object.freeze({ type: "operation", id, keyDeltas, keptBytes: step.keptBytes });
+}
+
+// =============================================================================
+// Undo and redo
+// =============================================================================
+
+/** An entry that holds changes of a table, after undo (-1) or redo (1). */
+export interface ReplayedEntry {
+  readonly state: DocumentState;
+  /** The entry for the other stack, or null when there was nothing to revert. */
+  readonly entry: HistoryEntry | null;
+}
+
+export const isTableEntry = (entry: HistoryEntry): boolean =>
+  someHistoryChange(entry, (change) => !isTextChange(change));
+
+/**
+ * Undo or redo an entry that holds changes of a table.
+ *
+ * A cell whose text is no longer what the entry left there is not touched, since
+ * someone else changed it, and its change goes from the entry.
+ *
+ * @throws StaleHistoryChangeError when a text change no longer applies
+ */
+export function replayTableEntry(
+  state: DocumentState,
+  entry: HistoryEntry,
+  direction: 1 | -1,
+): ReplayedEntry {
+  const pending = direction > 0 ? entry.changes : [...entry.changes].reverse();
+  const replayed: HistoryChange[] = [];
+  let next = state;
+  for (let i = 0; i < pending.length; ) {
+    const change = pending[i]!;
+    if (change.type === "cell-set") {
+      const batch: HistoryCellSet[] = [];
+      const seen = new Set<string>();
+      for (
+        let cell: HistoryChange | undefined = change;
+        cell?.type === "cell-set" && !isRepeated(seen, cell);
+        cell = pending[i]
+      ) {
+        batch.push(cell);
+        i++;
+      }
+      const set = setCells(
+        next,
+        batch.map(({ row, column, before, after }) =>
+          direction > 0
+            ? { row, column, value: after, expected: before }
+            : { row, column, value: before, expected: after },
+        ),
+      );
+      next = set.state;
+      set.changes.forEach((done, cell) => {
+        if (done !== null) replayed.push(batch[cell]!);
+      });
+      continue;
+    }
+    i++;
+    if (change.type === "operation") {
+      const operation = tableOf(next).operations.get(change.id);
+      if (operation === undefined || operation.reverted !== direction > 0) {
+        throw new StaleHistoryChangeError(`operation ${change.id} cannot be replayed`);
+      }
+      const step = toggleOperation(next, change.id);
+      next = step.state;
+      replayed.push(operationChange(change.id, step, direction));
+    } else {
+      next = (direction > 0 ? applyChange : applyInverseChange)(next, change as HistoryTextChange);
+      replayed.push(change);
+    }
+  }
+  if (replayed.length === 0) return { state, entry: null };
+  if (direction < 0) replayed.reverse();
+  return { state: next, entry: Object.freeze({ ...entry, changes: Object.freeze(replayed) }) };
+}
+
+// =============================================================================
+// Discarding values
+// =============================================================================
+
+/**
+ * `next` without the hidden values that no undo or redo can show again. The marks
+ * in the record stay, so references keep resolving.
+ *
+ * `added` operations were recorded since `before`. When the stacks hold fewer than
+ * that many more, history lost some.
+ */
+export function discardHiddenValues(
+  before: HistoryState,
+  next: DocumentState,
+  added: number,
+): DocumentState {
+  const { table, history } = next;
+  if (table === undefined || table.hidden.size === 0) return next;
+  if (before === history && added === 0) return next;
+  if (countOperations(history) >= countOperations(before) + added) return next;
+  const known = new Set<string>();
+  collectOperations(history.undoStack, known);
+  collectOperations(history.redoStack, known);
+  /** Whether an operation that history no longer holds hides `ref`. */
+  const isGone = (ref: RowRef | ColumnRef, deletedBy: readonly string[]): boolean => {
+    const source = typeof ref === "number" ? ref : ref[0];
+    if (
+      typeof source === "string" &&
+      !known.has(source) &&
+      table.operations.get(source)!.reverted
+    ) {
+      return true;
+    }
+    return deletedBy.some((id) => !known.has(id) && !table.operations.get(id)!.reverted);
+  };
+  const goneColumns = new Set(
+    table.columns
+      .filter(({ ref, deletedBy }) => isGone(ref, deletedBy))
+      .map(({ ref }) => String(ref)),
+  );
+  const hidden = new HiddenEditor(table);
+  for (const [block, { rows, cells }] of table.hidden) {
+    const segments = rowsOfBlock(next, block);
+    const rowIsGone = (row: RowRef): boolean =>
+      segments.some(
+        ({ first, count, deletedBy }) =>
+          first[0] === row[0] &&
+          row[1] >= first[1] &&
+          row[1] < first[1] + count &&
+          isGone(first, deletedBy),
+      );
+    for (const { row } of rows.values()) if (rowIsGone(row)) hidden.takeRow(block, row);
+    for (const { row, column } of cells.values()) {
+      if (goneColumns.has(String(column)) || rowIsGone(row)) hidden.takeCell(block, row, column);
+    }
+  }
+  return hidden.kept === 0 ? next : withTable(next, { hidden: hidden.finish() });
+}

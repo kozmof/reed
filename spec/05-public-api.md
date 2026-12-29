@@ -25,6 +25,8 @@ Additional flat runtime exports:
 - `planRowAlignedChunks`, `encodeCell`, `decodeCell`, `CELL_DELIMITER`, `CELL_ESCAPE`, and `TableFormatError` (see [tables](12-tables.md))
 - `createReconciliationScheduler`
 
+A store created with the `table` option also has a `table` property, whose functions edit rows, columns and cells (see [tables](12-tables.md#6-table-operations)).
+
 Not present in current codebase:
 
 - `reed/read` subpath

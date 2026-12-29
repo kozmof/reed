@@ -1,0 +1,1079 @@
+/**
+ * Test row, column and cell operations with undo on a real store.
+ */
+
+import { describe, expect, it } from "vitest";
+import { query } from "../../api/query.js";
+import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
+import {
+  fuzzTable,
+  randomTableFile,
+  type Cells,
+  type TableSubject,
+} from "../../../test-utils/table-fuzz.js";
+import { byteLength, byteOffset } from "../../types/branded.js";
+import { pstackFromArray, pstackToArray } from "../../types/state.js";
+import type {
+  DocumentState,
+  DocumentStoreConfig,
+  HistoryTextChange,
+  LineIndexNode,
+} from "../../types/state.js";
+import type { ReconcilableDocumentStore, TableStore } from "../../types/store.js";
+import type { LogicalHistoryChange, TableEdit } from "../../types/table.js";
+import { CheckpointError } from "../../types/checkpoint.js";
+import { resolveAllAttentions } from "../core/attention.js";
+import { TableFormatError } from "../core/cell-format.js";
+import { keySpan, loadedLengthAtOrBelow } from "../core/chunk-anchor.js";
+import { collectLines } from "../core/line-index-query.js";
+import { getText } from "../core/piece-table.js";
+import { withState } from "../core/state.js";
+import { validateAction } from "../../types/actions.js";
+import { deserializeAction, DocumentActions, serializeAction } from "./actions.js";
+import { createCheckpoint } from "./checkpoint.js";
+import { chunkHoldReason, loadedChunkBytes } from "./chunk-actions.js";
+import { getRedoCount, getUndoCount } from "./history.js";
+import { documentReducer, reduceDocument } from "./reducer.js";
+import { createDocumentStore, withTransaction } from "./store.js";
+
+const RUNS = Number(process.env.TABLE_FUZZ_RUNS ?? 25);
+const US = "\u001f";
+const encode = (text: string) => new TextEncoder().encode(text);
+const show = (text: string) => text.replaceAll(US, "|").replaceAll("\u0010", "~");
+const textOf = ({ pieceTable }: DocumentState) =>
+  getText(pieceTable, byteOffset(0), byteOffset(pieceTable.totalLength));
+
+type Store = ReconcilableDocumentStore & TableStore;
+
+/** The rows of a table that is all in memory. */
+function cellsOf(state: DocumentState): Cells {
+  const rows = textOf(state).split("\n");
+  if (rows.pop() !== "") throw new Error("the text does not end with LF");
+  return rows.map((row) => row.split(US));
+}
+
+/** Fails unless both are the same as JSON. Much faster than `expect` in a loop. */
+function same(actual: unknown, expected: unknown): void {
+  const [a, b] = [JSON.stringify(actual), JSON.stringify(expected)];
+  if (a !== b) throw new Error(`expected ${b} but got ${a}`);
+}
+
+/** The text of every line node seen, which never changes (docs/invariants.md, 2.7). */
+type SeenLines = Map<LineIndexNode, string>;
+
+/** Check that the parts of a state agree with its text and with each other. */
+function checkState(state: DocumentState, seen: SeenLines): void {
+  const { pieceTable, lineIndex } = state;
+  const lines = textOf(state).split("\n");
+  if (pieceTable.totalLength > 0) {
+    const texts = lines.map((line, i) => (i < lines.length - 1 ? `${line}\n` : line));
+    const nodes = collectLines(lineIndex.root);
+    same(
+      nodes.map((n) => [n.lineLength, n.charLength]),
+      texts.map((text) => [encode(text).length, text.length]),
+    );
+    nodes.forEach((node, i) => {
+      same(texts[i], seen.get(node) ?? texts[i]);
+      seen.set(node, texts[i]!);
+    });
+  }
+  const columns = query.getColumnCount(state);
+  const rows = lines.slice(0, -1).map((line) => line.split(US));
+  same(query.getRowCount(state).resident, rows.length);
+  rows.forEach((cells, row) => {
+    same(cells.length, columns);
+    same(
+      cells.map((_, col) => query.getCellText(state, row, col)),
+      cells,
+    );
+    const ref = query.getRowRef(state, row)!;
+    const fileRow = query.toFileLine(state, row)!.startLine;
+    same(query.findRow(state, ref), { status: "visible", row, fileRow });
+    same(query.getRowRefAtFileRow(state, fileRow), ref);
+  });
+  let loaded = 0;
+  for (const [chunk, bytes] of pieceTable.chunkMap) {
+    loaded += bytes.length;
+    if (chunkHoldReason(state, chunk) === "edits") continue;
+    // An unedited chunk counts as long as it is.
+    const base =
+      loadedLengthAtOrBelow(pieceTable, chunk) - loadedLengthAtOrBelow(pieceTable, chunk - 1);
+    same(base, bytes.length);
+  }
+  for (const { columns: shown, hidden } of state.table!.chunkColumns.values()) {
+    for (const [column, bytes] of hidden) {
+      same(
+        shown.some(({ ref }) => ref === column),
+        false,
+      );
+      loaded += bytes.length;
+    }
+  }
+  same(loadedChunkBytes(state), loaded);
+}
+
+/**
+ * Check that the changes of the entry applied (1) or undone (-1) between two states
+ * tell how many bytes each placement key gained, apart from what the chunks did.
+ */
+function checkDeltas(before: DocumentState, after: DocumentState, sign: 1 | -1): void {
+  const stack = sign > 0 ? "undoStack" : "redoStack";
+  const entry = after.history[stack]?.top;
+  // Undo can drop entries and find none to undo.
+  if (entry === undefined || entry === before.history[stack]?.top) {
+    same(textOf(after), textOf(before));
+    return;
+  }
+  const { changes } = entry;
+  if (changes.some((change) => !("keyDeltas" in change))) return;
+  /** Edited bytes up to the end of chunk `chunk`. */
+  const added = ({ pieceTable }: DocumentState, chunk: number) =>
+    pieceTable.chunked
+      ? keySpan(pieceTable.root, chunk).start - loadedLengthAtOrBelow(pieceTable, chunk)
+      : pieceTable.totalLength;
+  const last = after.pieceTable.chunked ? after.pieceTable.chunkMetadata.size : 0;
+  for (let chunk = 0; chunk <= last; chunk++) {
+    let sum = 0;
+    for (const { keyDeltas } of changes as readonly LogicalHistoryChange[]) {
+      const keys = keyDeltas.map(([key]) => key);
+      same(
+        keys,
+        [...new Set(keys)].sort((a, b) => a - b),
+      );
+      for (const [key, bytes] of keyDeltas) if (key < chunk) sum += sign * bytes;
+    }
+    if (after.pieceTable.chunked) same(added(after, chunk) - added(before, chunk), sum);
+  }
+}
+
+function subjectFor(store: Store, data: readonly Uint8Array[]): TableSubject {
+  const state = () => store.getSnapshot();
+  /** The byte at character `offset` of a cell. */
+  const cellStart = (row: number, col: number, offset: number) =>
+    byteOffset(
+      query.getCellRange(state(), row, col)!.start +
+        encode(query.getCellText(state(), row, col)!.slice(0, offset)).length,
+    );
+  const isLoaded = (chunk: number) => state().pieceTable.chunkMap.has(chunk);
+  const seen: SeenLines = new Map();
+  let grouped = false;
+  const checked =
+    <A extends unknown[]>(edit: (...args: A) => void, sign: 1 | -1 = 1) =>
+    (...args: A): void => {
+      const before = state();
+      edit(...args);
+      if (!grouped) checkDeltas(before, state(), sign);
+    };
+  return {
+    chunkCount: Math.max(1, data.length),
+    isLoaded,
+    load: (chunk) => {
+      if (data.length > 0) store.dispatch(DocumentActions.loadChunk(chunk, data[chunk]!));
+    },
+    evict: (chunk) => {
+      const loaded = isLoaded(chunk);
+      store.dispatch(DocumentActions.evictChunk(chunk));
+      return loaded && !isLoaded(chunk);
+    },
+    rowCount: () => query.getRowCount(state()).resident,
+    columnCount: () => query.getColumnCount(state()),
+    fileRow: (row) => query.toFileLine(state(), row)!.startLine,
+    type: (row, col, start, end, text) =>
+      void store.dispatch(
+        DocumentActions.replace(cellStart(row, col, start), cellStart(row, col, end), text),
+      ),
+    typeRemote: (row, col, start, end, text) => {
+      const at = cellStart(row, col, start);
+      store.dispatch(
+        DocumentActions.applyRemote([
+          { type: "delete", start: at, length: byteLength(cellStart(row, col, end) - at) },
+          { type: "insert", start: at, text },
+        ]),
+      );
+    },
+    setCells: checked((row, col, cells) => store.table.pasteCells(row, col, cells)),
+    insertRows: checked((row, rows, side) => store.table.insertRows(row, rows, { side })),
+    deleteRows: checked((row, count) => store.table.deleteRow(row, count)),
+    insertColumns: checked((col, count, value) => store.table.insertColumn(col, { count, value })),
+    deleteColumns: checked((col, count) => store.table.deleteColumn(col, count)),
+    group: (edit) => {
+      grouped = true;
+      withTransaction(store, edit, { groupHistory: true });
+      grouped = false;
+    },
+    undo: checked(() => void store.dispatch(DocumentActions.undo()), -1),
+    redo: checked(() => void store.dispatch(DocumentActions.redo())),
+    undoCount: () => getUndoCount(state()),
+    redoCount: () => getRedoCount(state()),
+    contents: () => {
+      checkState(state(), seen);
+      return cellsOf(
+        data.reduce(
+          (loaded, bytes, chunk) =>
+            documentReducer(loaded, DocumentActions.loadChunk(chunk, bytes)),
+          state(),
+        ),
+      );
+    },
+  };
+}
+
+const rowsText = (rows: Cells) => rows.map((row) => row.join(US) + "\n").join("");
+const BASE_CONFIG = { undoGroupTimeout: 0, reconcileMode: "none" } as const;
+
+/** A store that loads `file` in chunks. Any warning fails the test. */
+function chunkedTable(file: readonly Cells[], config: Partial<DocumentStoreConfig> = {}) {
+  const data = file.map((rows) => encode(rowsText(rows)));
+  const store = createDocumentStore({
+    ...BASE_CONFIG,
+    chunked: true,
+    table: { validateOnLoad: "eager" },
+    totalFileSize: data.reduce((sum, { length }) => sum + length, 0),
+    historyEvictionPolicy: "pin",
+    logger: {
+      warn: (message: string) => {
+        throw new Error(message);
+      },
+      error: () => {},
+    },
+    ...config,
+  } as DocumentStoreConfig & { readonly table: object });
+  const metadata = data.map(({ length }, chunkIndex) => ({
+    chunkIndex,
+    byteLength: length,
+    lineCount: file[chunkIndex]!.length,
+  }));
+  store.dispatch(DocumentActions.declareChunkMetadata(metadata, file[0]![0]!.length));
+  const subject = subjectFor(store, data);
+  return { store, subject, table: store.table, text: () => show(textOf(store.getSnapshot())) };
+}
+
+/** A store that holds `rows` from the start. */
+function wholeTable(rows: Cells, config: Partial<DocumentStoreConfig> = {}) {
+  const store = createDocumentStore({
+    ...BASE_CONFIG,
+    content: rowsText(rows),
+    table: {},
+    ...config,
+  } as DocumentStoreConfig & { readonly table: object });
+  const subject = subjectFor(store, []);
+  return { store, subject, table: store.table, text: () => show(textOf(store.getSnapshot())) };
+}
+
+const parse = (text: string): Cells => text.split(" ").map((row) => row.split("|"));
+
+describe("random operations", () => {
+  interface RunOptions {
+    readonly historyLimit?: number;
+    readonly remote?: boolean;
+    readonly texts?: readonly string[];
+    readonly prepare?: (store: Store, seed: number) => void;
+  }
+  const run = (open: typeof chunkedTable | null, options: RunOptions, first: number) => {
+    const { historyLimit, prepare, ...rest } = options;
+    const config = historyLimit === undefined ? {} : { historyLimit };
+    for (let seed = first; seed < first + RUNS; seed++) {
+      const file = randomTableFile(seed);
+      const { store, subject } =
+        open === null ? wholeTable(file.flat(), config) : open(file, config);
+      prepare?.(store, seed);
+      const twin = options.remote ? chunkedTable(file).subject : undefined;
+      const limit = historyLimit === undefined ? {} : { historyLimit };
+      const failure = fuzzTable(subject, file.flat(), { seed, steps: 40, ...rest, ...limit }, twin);
+      if (failure !== null) throw new Error(failure);
+    }
+  };
+
+  it("match a table that is always loaded", () => run(chunkedTable, {}, 1));
+  it("match it with a short history", () => run(chunkedTable, { historyLimit: 4 }, 10_001));
+  it("match it with edits by another user", () => run(chunkedTable, { remote: true }, 20_001));
+  it("match it with multibyte text", () =>
+    run(chunkedTable, { texts: ["é", "日本", "~"] }, 30_001));
+  it("match it without chunks", () => run(null, {}, 40_001));
+  it("match it with an attention in the text", () => {
+    const prepare = (store: Store, seed: number) => {
+      const rng = makeDeterministicRng(seed);
+      const end = store.getSnapshot().pieceTable.totalLength;
+      const start = randomInt(rng, 0, end - 2);
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 1)));
+    };
+    run(null, { prepare }, 50_001);
+  });
+});
+
+describe("table functions", () => {
+  const open = () => wholeTable(parse("a|b c|d e|f"));
+
+  it("set cells to plain values", () => {
+    const { store, table, text } = open();
+    table.setCell(1, 0, "x\ny");
+    expect(text()).toBe("a|b\nx~ny|d\ne|f\n");
+    expect(query.getCellText(store.getSnapshot(), 1, 0, { decode: true })).toBe("x\ny");
+    table.pasteCells(1, 0, [["1", "2"], [], []].slice(0, 2));
+    table.pasteCells(0, 1, [["p"], ["q"], ["r"]]);
+    expect(text()).toBe("a|p\n1|q\ne|r\n");
+    expect(getUndoCount(store.getSnapshot())).toBe(3);
+  });
+
+  it("do nothing when nothing changes", () => {
+    const { store, table } = open();
+    const before = store.getSnapshot();
+    table.setCell(0, 0, "a");
+    table.pasteCells(0, 0, []);
+    table.insertRows(0, []);
+    expect(store.getSnapshot()).toBe(before);
+  });
+
+  it("insert and delete rows", () => {
+    const { table, text } = open();
+    table.insertRow(0);
+    table.insertRow(3, ["g"], { side: "after" });
+    table.insertRows(2, [["1", "2"], ["3"]]);
+    expect(text()).toBe("|\na|b\n1|2\n3|\nc|d\ne|f\ng|\n");
+    table.deleteRow(5, 2);
+    table.deleteRow(0);
+    expect(text()).toBe("a|b\n1|2\n3|\nc|d\n");
+  });
+
+  it("insert and delete columns", () => {
+    const { table, text } = open();
+    table.insertColumn(2, { value: "z" });
+    table.insertColumn(0, { count: 2 });
+    expect(text()).toBe("||a|b|z\n||c|d|z\n||e|f|z\n");
+    table.deleteColumn(1, 3);
+    expect(text()).toBe("|z\n|z\n|z\n");
+    table.insertColumn(1, { count: 2, values: [["1", "2"], [], ["3"]] });
+    expect(text()).toBe("|1|2|z\n|||z\n|3||z\n");
+  });
+
+  it("insert next to rows that were inserted at the end", () => {
+    const opened = chunkedTable([parse("a|b")]);
+    opened.subject.load(0);
+    opened.table.insertRow(0, ["1"], { side: "after" });
+    opened.table.insertRow(1, ["2"], { side: "after" });
+    expect(opened.text()).toBe("a|b\n1|\n2|\n");
+  });
+
+  it("start a table from nothing", () => {
+    const { store, table, text } = wholeTable([]);
+    expect(() => table.insertRow(0)).toThrow("needs a column before");
+    table.insertColumn(0, { count: 2, value: "v" });
+    table.insertRow(0, ["a", "b"]);
+    expect(text()).toBe("a|b\n");
+    for (let i = 0; i < 2; i++) store.dispatch(DocumentActions.undo());
+    expect(query.getColumnCount(store.getSnapshot())).toBe(0);
+    for (let i = 0; i < 2; i++) store.dispatch(DocumentActions.redo());
+    expect(text()).toBe("a|b\n");
+  });
+
+  it("insert into a table whose rows are all deleted", () => {
+    const { table, text } = open();
+    table.deleteRow(0, 3);
+    expect(text()).toBe("");
+    expect(() => table.insertRow(1)).toThrow(RangeError);
+    table.insertRow(0, ["x"]);
+    expect(text()).toBe("x|\n");
+  });
+
+  it.each<[string, (table: Store["table"]) => void]>([
+    ["a row that is not there", (t) => t.setCell(3, 0, "x")],
+    ["a column that is not there", (t) => t.setCell(0, 2, "x")],
+    ["a fraction of a row", (t) => t.setCell(0.5, 0, "x")],
+    ["cells below the table", (t) => t.pasteCells(2, 0, [["x"], ["x"]])],
+    ["cells beside the table", (t) => t.pasteCells(0, 1, [["x", "x"]])],
+    ["a row with too many values", (t) => t.insertRow(0, ["x", "x", "x"])],
+    ["a row next to nothing", (t) => t.insertRow(3)],
+    ["deleting too many rows", (t) => t.deleteRow(1, 3)],
+    ["deleting no rows", (t) => t.deleteRow(1, 0)],
+    ["a column far away", (t) => t.insertColumn(3)],
+    ["inserting no columns", (t) => t.insertColumn(0, { count: 0 })],
+    ["values for other rows", (t) => t.insertColumn(0, { values: [["x"]] })],
+    ["too many values for a row", (t) => t.insertColumn(0, { values: [["x", "x"], [], []] })],
+    ["deleting too many columns", (t) => t.deleteColumn(1, 2)],
+    ["deleting every column", (t) => t.deleteColumn(0, 2)],
+  ])("reject %s", (_, edit) => {
+    const { store, table } = open();
+    const before = store.getSnapshot();
+    expect(() => edit(table)).toThrow(RangeError);
+    expect(store.getSnapshot()).toBe(before);
+  });
+
+  it("are one undo entry each, which typing does not join", () => {
+    const { store, table, text } = wholeTable(parse("a|b"), { undoGroupTimeout: 60_000 });
+    store.dispatch(DocumentActions.insert(byteOffset(1), "x"));
+    table.insertColumn(0);
+    store.dispatch(DocumentActions.insert(byteOffset(0), "y"));
+    store.dispatch(DocumentActions.insert(byteOffset(1), "z"));
+    const texts = ["yz|ax|b\n", "|ax|b\n", "ax|b\n", "a|b\n"];
+    for (const expected of texts) {
+      expect(text()).toBe(expected);
+      store.dispatch(DocumentActions.undo());
+    }
+    expect(store.getSnapshot().metadata.isDirty).toBe(true);
+  });
+});
+
+describe("APPLY_TABLE_CHANGES", () => {
+  const cell = (row: number, column: number, value: string): TableEdit => ({
+    type: "cell-set",
+    row: [0, row],
+    column,
+    value,
+  });
+  const insert = {
+    type: "row-insert",
+    id: "op",
+    anchor: [0, 0],
+    side: "after",
+    afterChunk: -1,
+    columns: [0, 1],
+    rows: [`x${US}y`],
+  } as const;
+
+  it.each<[string, TableEdit[]]>([
+    ["text that is not encoded", [cell(0, 0, "x\ny")]],
+    ["a broken escape", [cell(0, 0, "\u0010")]],
+    ["an unknown row", [cell(9, 0, "x")]],
+    ["an unknown column", [cell(0, 9, "x")]],
+    ["an empty name", [{ ...insert, id: "" }]],
+    ["a name with a control character", [{ ...insert, id: "a\nb" }]],
+    ["a name used twice", [insert, insert]],
+    ["a wrong placement key", [{ ...insert, afterChunk: 0 }]],
+    ["an unknown anchor", [{ ...insert, anchor: ["gone", 0] }]],
+    ["a row with too few cells", [{ ...insert, rows: ["x"] }]],
+    ["a column given twice", [{ ...insert, columns: [1, 1] }]],
+    ["values for an unknown column", [{ ...insert, columns: [0, 7] }]],
+    ["no rows to insert", [{ ...insert, rows: [] }]],
+    ["no rows to delete", [{ type: "row-delete", id: "op", rows: [] }]],
+    [
+      "rows deleted twice",
+      [{ type: "row-delete", id: "op", rows: [0, 0].map((r) => ({ first: [0, r], count: 1 })) }],
+    ],
+    ["rows past the end", [{ type: "row-delete", id: "op", rows: [{ first: [0, 1], count: 2 }] }]],
+    ["an unknown place", [{ type: "column-insert", id: "op", before: 9, count: 1 }]],
+    [
+      "a delimiter as a value",
+      [{ type: "column-insert", id: "op", before: 0, count: 1, value: US }],
+    ],
+    ["no columns to delete", [{ type: "column-delete", id: "op", columns: [] }]],
+    ["a column deleted twice", [{ type: "column-delete", id: "op", columns: [0, 0] }]],
+    ["one bad change of several", [cell(0, 0, "x"), cell(9, 0, "x")]],
+  ])("rejects %s", (_, changes) => {
+    const { store } = wholeTable(parse("a|b c|d"));
+    const before = store.getSnapshot();
+    expect(() => store.dispatch(DocumentActions.applyTableChanges(changes))).toThrow(RangeError);
+    expect(store.getSnapshot()).toBe(before);
+  });
+
+  it("gives cells that are not named the value of their column", () => {
+    const { store, table, text } = wholeTable(parse("a|b c|d"));
+    table.insertColumn(1, { value: "v" });
+    store.dispatch(DocumentActions.applyTableChanges([{ ...insert, columns: [1, 0] }]));
+    store.dispatch(
+      DocumentActions.applyTableChanges([{ ...insert, id: "op2", columns: [], rows: [""] }]),
+    );
+    expect(text()).toBe("a|v|b\n|v|\ny|v|x\nc|v|d\n");
+  });
+
+  it("applies each change to the table that the last one left", () => {
+    const { store, text } = wholeTable(parse("a|b c|d"));
+    store.dispatch(
+      DocumentActions.applyTableChanges([
+        cell(0, 0, "1"),
+        cell(0, 0, "2"),
+        { type: "column-insert", id: "new", before: null, count: 1 },
+        { type: "cell-set", row: [0, 1], column: ["new", 0], value: "3" },
+      ]),
+    );
+    expect(text()).toBe("2|b|\nc|d|3\n");
+    expect(getUndoCount(store.getSnapshot())).toBe(1);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a|b\nc|d\n");
+    store.dispatch(DocumentActions.redo());
+    expect(text()).toBe("2|b|\nc|d|3\n");
+  });
+
+  it("needs a table", () => {
+    const store = createDocumentStore({ content: "a\n" });
+    expect(() => store.dispatch(DocumentActions.applyTableChanges([cell(0, 0, "x")]))).toThrow(
+      "requires a store created with the table option",
+    );
+    expect("table" in store).toBe(false);
+  });
+
+  it("survives being written as JSON", () => {
+    const action = DocumentActions.applyTableChanges([insert, cell(0, 0, "x")], 5);
+    expect(deserializeAction(serializeAction(action))).toEqual(action);
+    for (const change of [
+      null,
+      { type: "other" },
+      { ...insert, side: "left" },
+      { ...insert, anchor: 3 },
+      { type: "row-delete", id: "op", rows: [null] },
+      { type: "column-insert", id: "op", before: null, count: 0 },
+      { type: "column-delete", id: "op", columns: ["a"] },
+      { type: "cell-set", row: [0, -1], column: 0, value: "x" },
+    ]) {
+      const { valid } = validateAction({ type: "APPLY_TABLE_CHANGES", changes: [change] });
+      expect(valid).toBe(false);
+    }
+  });
+});
+
+describe("chunks that are not loaded", () => {
+  const file = [parse("a0|b0 a1|b1"), parse("a2|b2"), parse("a3|b3")];
+  const loadAll = ({ subject }: ReturnType<typeof chunkedTable>) => {
+    for (let chunk = 0; chunk < 3; chunk++) subject.load(chunk);
+  };
+
+  it("put a new row on the side it was inserted on", () => {
+    for (const [row, side, expected] of [
+      [1, "after", "a0|b0\na1|b1\nx|\na2|b2\na3|b3\n"],
+      [2, "before", "a0|b0\na1|b1\na2|b2\nx|\na3|b3\n"],
+      [2, "after", "a0|b0\na1|b1\na2|b2\na3|b3\nx|\n"],
+    ] as const) {
+      const opened = chunkedTable(file);
+      opened.subject.load(0);
+      opened.subject.load(2);
+      opened.table.insertRow(row, ["x"], { side });
+      loadAll(opened);
+      expect(opened.text()).toBe(expected);
+    }
+  });
+
+  it("get the columns of the table when they load", () => {
+    const opened = chunkedTable(file);
+    const { store, table, text } = opened;
+    table.insertColumn(1, { value: "v" });
+    table.deleteColumn(0);
+    expect(query.getColumnCount(store.getSnapshot())).toBe(2);
+    loadAll(opened);
+    expect(text()).toBe("v|b0\nv|b1\nv|b2\nv|b3\n");
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a0|v|b0\na1|v|b1\na2|v|b2\na3|v|b3\n");
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a0|b0\na1|b1\na2|b2\na3|b3\n");
+    expect(store.getSnapshot().table!.chunkColumns.size).toBe(0);
+  });
+
+  it("can still leave after a column operation", () => {
+    const opened = chunkedTable(file);
+    const { store, subject, table } = opened;
+    loadAll(opened);
+    table.deleteColumn(1);
+    const bytes = loadedChunkBytes(store.getSnapshot());
+    // Deleted cells stay beside their chunk, and count.
+    expect(bytes).toBe(24);
+    for (let chunk = 0; chunk < 3; chunk++) expect(subject.evict(chunk)).toBe(true);
+    expect(loadedChunkBytes(store.getSnapshot())).toBe(0);
+  });
+
+  it("need a row to insert next to, and every row for different values", () => {
+    const { store, table } = chunkedTable(file);
+    expect(() => table.insertRow(0)).toThrow("load a chunk before");
+    expect(() => table.insertColumn(0, { values: [] })).toThrow("needs every row loaded");
+    const change = { type: "row-insert", id: "op", anchor: null, side: "after" } as const;
+    const action = { ...change, afterChunk: 2, columns: [], rows: [""] };
+    expect(() => store.dispatch(DocumentActions.applyTableChanges([action]))).toThrow(
+      "while rows are not loaded",
+    );
+  });
+
+  it("need their declaration before the columns change", () => {
+    const store = createDocumentStore({ chunked: true, table: {}, totalFileSize: 5 });
+    expect(() => store.table.insertColumn(0)).toThrow("chunks declared");
+  });
+
+  it("are refused when a row does not fit the columns they get", () => {
+    const warnings: string[] = [];
+    const logger = { warn: (message: string) => warnings.push(message), error: () => {} };
+    const { store, table } = chunkedTable(file, { table: {}, logger });
+    const bad = encode(`a0-b0\na1${US}b1\n`);
+    table.insertColumn(0);
+    store.dispatch(DocumentActions.loadChunk(0, bad));
+    expect(store.getSnapshot().pieceTable.totalLength).toBe(0);
+    expect(warnings[0]).toContain("chunk 0: row 0 is not valid");
+  });
+
+  it("throw when a loaded row turns out not to fit", () => {
+    const { store, subject, table } = chunkedTable(file, { table: {} });
+    store.dispatch(DocumentActions.loadChunk(0, encode(`a0-b0\na1${US}b1\n`)));
+    subject.load(1);
+    const before = store.getSnapshot();
+    expect(() => table.insertColumn(0)).toThrow(TableFormatError);
+    expect(() => table.setCell(0, 0, "x")).toThrow(TableFormatError);
+    expect(store.getSnapshot()).toBe(before);
+  });
+
+  it.each(["pin", "drop"] as const)("stay when a row was inserted in them (%s)", (policy) => {
+    const opened = chunkedTable(file, { historyEvictionPolicy: policy });
+    const { store, subject, table, text } = opened;
+    loadAll(opened);
+    table.insertRow(0, ["x"], { side: "after" });
+    store.dispatch(DocumentActions.undo());
+    store.dispatch(DocumentActions.historyClear());
+    // The mark of the row stays, and says where it was in the chunk.
+    expect(subject.evict(0)).toBe(false);
+    expect(chunkHoldReason(store.getSnapshot(), 0)).toBe("edits");
+    table.insertRow(2, ["y"]);
+    expect(subject.evict(1)).toBe(true);
+    expect(text()).toBe("a0|b0\na1|b1\ny|\na3|b3\n");
+    subject.load(1);
+    expect(text()).toBe("a0|b0\na1|b1\ny|\na2|b2\na3|b3\n");
+  });
+
+  it("stay for text that undo changes, also where a column made them shorter", () => {
+    const opened = chunkedTable([parse("a0|b0|longest a1|b1|longest"), parse("a2|b2|c2")]);
+    const { store, subject, table, text } = opened;
+    subject.load(0);
+    subject.load(1);
+    const before = text();
+    store.dispatch(DocumentActions.insert(byteOffset(27), "x"));
+    store.dispatch(DocumentActions.delete(byteOffset(27), byteOffset(28)));
+    expect(text()).toBe(before);
+    table.deleteColumn(2);
+    expect(subject.evict(0)).toBe(false);
+    for (let i = 0; i < 3; i++) store.dispatch(DocumentActions.undo());
+    expect(text()).toBe(before);
+  });
+
+  it("stay for the value of a hidden cell when their own text is as it was", () => {
+    const opened = chunkedTable(file, { historyEvictionPolicy: "drop" });
+    const { store, subject, table, text } = opened;
+    loadAll(opened);
+    // An edited chunk is not built again for the new column.
+    store.dispatch(DocumentActions.insert(byteOffset(12), "e"));
+    table.insertColumn(0);
+    table.setCell(2, 0, "v");
+    table.deleteColumn(0);
+    store.dispatch(DocumentActions.delete(byteOffset(12), byteOffset(13)));
+    expect(text()).toBe("a0|b0\na1|b1\na2|b2\na3|b3\n");
+    expect(subject.evict(1)).toBe(false);
+    for (let i = 0; i < 2; i++) store.dispatch(DocumentActions.undo());
+    expect(text()).toContain("v|ea2|b2\n");
+  });
+
+  it("stay when a hidden column holds an edited value of theirs", () => {
+    const opened = chunkedTable(file, { historyEvictionPolicy: "drop" });
+    const { store, subject, table, text } = opened;
+    loadAll(opened);
+    table.insertColumn(0);
+    // Evict and load again, so that nothing but the new column is edited.
+    table.setCell(2, 0, "x");
+    table.deleteColumn(0);
+    store.dispatch(DocumentActions.evictChunk(1));
+    expect(subject.isLoaded(1)).toBe(true);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("|a0|b0\n|a1|b1\nx|a2|b2\n|a3|b3\n");
+  });
+
+  it("keep the history of a replaced cell", () => {
+    const opened = chunkedTable(file);
+    const { store, subject, table, text } = opened;
+    loadAll(opened);
+    table.setCell(2, 0, "x");
+    store.dispatch(DocumentActions.undo());
+    expect(subject.evict(1)).toBe(false);
+    store.dispatch(DocumentActions.redo());
+    expect(text()).toContain("x|b2\n");
+  });
+});
+
+describe("undo", () => {
+  it("finds typed text after a column came and went (rule 4 of the plan)", () => {
+    const opened = chunkedTable([parse("a0|b0 a1|b1"), parse("a2|b2")]);
+    const { store, subject, table, text } = opened;
+    subject.load(0);
+    subject.load(1);
+    store.dispatch(DocumentActions.insert(byteOffset(13), "E"));
+    expect(text()).toBe("a0|b0\na1|b1\naE2|b2\n");
+    table.insertColumn(0);
+    expect(store.getSnapshot().pieceTable.baseLengths).not.toBeNull();
+    store.dispatch(DocumentActions.undo());
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a0|b0\na1|b1\na2|b2\n");
+    expect(store.getSnapshot().pieceTable.baseLengths).toBeNull();
+  });
+
+  it("brings back edited values of deleted rows and columns", () => {
+    const { store, table, text } = wholeTable(parse("a|b c|d"));
+    table.setCell(0, 1, "日本");
+    table.deleteColumn(1);
+    table.deleteRow(0);
+    expect(text()).toBe("c\n");
+    store.dispatch(DocumentActions.undo());
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a|日本\nc|d\n");
+  });
+
+  it("shows a row in the columns there are now", () => {
+    const { store, table, text } = wholeTable(parse("a|b|c d|e|f"));
+    table.pasteCells(0, 0, [["1", "2", "3"]]);
+    table.deleteRow(0);
+    table.deleteColumn(1);
+    table.insertColumn(0, { value: "v" });
+    // Undo of one operation of several takes them out of order.
+    const state = store.getSnapshot();
+    const [set, rows, column, insert] = pstackToArray(state.history.undoStack);
+    const reordered = withState(state, {
+      history: { ...state.history, undoStack: pstackFromArray([set!, insert!, column!, rows!]) },
+    });
+    const undo = (from: DocumentState) => documentReducer(from, DocumentActions.undo());
+    const shown = undo(reordered);
+    expect(show(textOf(shown))).toBe("v|1|3\nv|d|f\n");
+    expect(show(textOf(undo(shown)))).toBe("v|1|2|3\nv|d|e|f\n");
+    expect(show(textOf(undo(undo(undo(shown)))))).toBe("a|b|c\nd|e|f\n");
+    expect(text()).toBe("v|d|f\n");
+  });
+
+  it("forgets hidden values of entries that it cannot undo", () => {
+    const { store, table } = wholeTable(parse("a|b c|d"));
+    table.setCell(0, 0, "x");
+    table.deleteRow(0);
+    store.dispatch(DocumentActions.insert(byteOffset(3), "x"));
+    const state = store.getSnapshot();
+    const entries = pstackToArray(state.history.undoStack);
+    const typed = entries.pop()!;
+    const change = { ...typed.changes[0], position: byteOffset(99) } as HistoryTextChange;
+    const undoStack = pstackFromArray([...entries, { ...typed, changes: [change] as const }]);
+    const stale = withState(state, { history: { ...state.history, undoStack } });
+    const { state: next, historyDropped } = reduceDocument(stale, DocumentActions.undo());
+    expect(historyDropped).toMatchObject({ undo: 3, reason: "stale" });
+    expect(next.table!.hidden.size).toBe(0);
+  });
+
+  it("starts a new entry after a remote edit in a group", () => {
+    const { store, table, text } = wholeTable(parse("a|b"));
+    withTransaction(
+      store,
+      () => {
+        table.setCell(0, 0, "x");
+        store.dispatch(
+          DocumentActions.applyRemote([{ type: "insert", start: byteOffset(3), text: "!" }]),
+        );
+        table.insertColumn(2);
+      },
+      { groupHistory: true },
+    );
+    expect(getUndoCount(store.getSnapshot())).toBe(2);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("x|b!\n");
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a|b!\n");
+  });
+
+  it("leaves a cell alone that another user changed", () => {
+    const { store, table, text } = wholeTable(parse("a|b c|d"));
+    const type = (offset: number) =>
+      store.dispatch(
+        DocumentActions.applyRemote([{ type: "insert", start: byteOffset(offset), text: "!" }]),
+      );
+    table.setCell(1, 1, "old");
+    table.pasteCells(0, 0, [["1", "2"]]);
+    type(1);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("1!|b\nc|old\n");
+    store.dispatch(DocumentActions.redo());
+    expect(text()).toBe("1!|2\nc|old\n");
+    store.dispatch(DocumentActions.undo());
+    // Nothing is left to undo in the older entry, so the one below it is undone.
+    table.setCell(0, 0, "x");
+    type(1);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("x!|b\nc|d\n");
+    expect(getUndoCount(store.getSnapshot())).toBe(0);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("x!|b\nc|d\n");
+  });
+
+  it("drops an entry with nothing left to undo", () => {
+    const { store, table } = wholeTable(parse("a|b"));
+    table.setCell(0, 0, "x");
+    store.dispatch(
+      DocumentActions.applyRemote([{ type: "insert", start: byteOffset(0), text: "!" }]),
+    );
+    const { state, historyDropped } = reduceDocument(store.getSnapshot(), DocumentActions.undo());
+    expect(historyDropped).toMatchObject({ undo: 1, redo: 0, reason: "stale" });
+    expect(getUndoCount(state) + getRedoCount(state)).toBe(0);
+  });
+
+  it("keeps table changes when a remote edit ends the text changes", () => {
+    const { store, table, text } = wholeTable(parse("a|b"));
+    withTransaction(
+      store,
+      () => {
+        store.dispatch(DocumentActions.insert(byteOffset(1), "1"));
+        table.insertColumn(0);
+      },
+      { groupHistory: true },
+    );
+    store.dispatch(DocumentActions.insert(byteOffset(0), "2"));
+    const remote = DocumentActions.applyRemote([
+      { type: "insert", start: byteOffset(2), text: "!" },
+    ]);
+    const { historyDropped } = reduceDocument(store.getSnapshot(), remote);
+    expect(historyDropped).toMatchObject({ undo: 1, redo: 0, reason: "remote", grouped: false });
+    store.dispatch(remote);
+    expect(getUndoCount(store.getSnapshot())).toBe(1);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("!a1|b\n");
+  });
+
+  it("forgets hidden values that no undo can show, but not their marks", () => {
+    const { store, table } = wholeTable(parse("a|b c|d e|f"));
+    const hidden = () => {
+      const { hidden: blocks } = store.getSnapshot().table!;
+      return [...blocks.values()].reduce((n, { rows, cells }) => n + rows.size + cells.size, 0);
+    };
+    const row = query.getRowRef(store.getSnapshot(), 0)!;
+    table.pasteCells(0, 0, [
+      ["1", "2"],
+      ["3", "4"],
+    ]);
+    table.deleteRow(0);
+    table.deleteColumn(0);
+    expect(hidden()).toBe(2);
+    store.dispatch(DocumentActions.historyClear());
+    expect(hidden()).toBe(0);
+    expect(query.findRow(store.getSnapshot(), row)).toEqual({ status: "deleted", fileRow: 0 });
+
+    table.insertRow(0, ["x"]);
+    store.dispatch(DocumentActions.undo());
+    expect(hidden()).toBe(1);
+    // A new edit ends redo, and with it the inserted row.
+    table.deleteRow(1);
+    expect(hidden()).toBe(0);
+    store.dispatch(DocumentActions.undo());
+    expect(show(textOf(store.getSnapshot()))).toBe("4\nf\n");
+  });
+
+  it("forgets them at once without history", () => {
+    const { store, table } = wholeTable(parse("a|b c|d"), { historyLimit: 0 });
+    table.setCell(0, 0, "x");
+    table.deleteRow(0);
+    expect(store.getSnapshot().table!.hidden.size).toBe(0);
+  });
+
+  it("counts the values it keeps toward historyMaxBytes", () => {
+    const { store, table } = wholeTable(parse("a|b c|d"), { historyMaxBytes: 5000 });
+    table.setCell(0, 0, "x".repeat(1000));
+    table.deleteRow(0);
+    expect(getUndoCount(store.getSnapshot())).toBe(2);
+    table.setCell(0, 0, "y".repeat(1500));
+    expect(getUndoCount(store.getSnapshot())).toBe(2);
+  });
+});
+
+it("fails to save a table with changes in a checkpoint", () => {
+  const { store, table } = wholeTable(parse("a|b"));
+  expect(() => createCheckpoint(store.getEagerSnapshot())).not.toThrow();
+  table.setCell(0, 0, "x");
+  expect(() => createCheckpoint(store.getEagerSnapshot())).toThrow(CheckpointError);
+  store.dispatch(DocumentActions.historyClear());
+  table.insertColumn(0);
+  expect(() => createCheckpoint(store.getEagerSnapshot())).toThrow(CheckpointError);
+});
+
+describe("the selection", () => {
+  const open = () => {
+    const opened = wholeTable(parse("a|bcd e|f"));
+    const { store } = opened;
+    const at = () => store.getSnapshot().selection.ranges[0].head as number;
+    const select = (anchor: number, head = anchor) =>
+      store.dispatch(
+        DocumentActions.setSelection([{ anchor: byteOffset(anchor), head: byteOffset(head) }]),
+      );
+    return { ...opened, at, select };
+  };
+
+  it("stays in its cell", () => {
+    const { store, table, at, select } = open();
+    select(3, 4);
+    table.insertRow(0, ["new"]);
+    table.insertColumn(1);
+    // "new||\na||bcd\n": two bytes into "bcd".
+    expect(at()).toBe(11);
+    expect(store.getSnapshot().selection.ranges[0].anchor).toBe(10);
+    store.dispatch(DocumentActions.undo());
+    store.dispatch(DocumentActions.undo());
+    expect(store.getSnapshot().selection.ranges[0]).toEqual({ anchor: 3, head: 4 });
+    store.dispatch(DocumentActions.redo());
+    expect(at()).toBe(9);
+  });
+
+  it("moves to the next column when its own goes", () => {
+    const { store, table } = wholeTable(parse("ab|cd|ef gh|ij|kl"));
+    store.dispatch(DocumentActions.setSelection([{ anchor: byteOffset(1), head: byteOffset(1) }]));
+    table.deleteColumn(0);
+    expect(store.getSnapshot().selection.ranges[0].head).toBe(0);
+  });
+
+  it("is recorded in a row with too many cells", () => {
+    const wide = chunkedTable([parse("a|b"), parse("cd|e")], { table: {} });
+    wide.store.dispatch(DocumentActions.loadChunk(1, encode(`c${US}d${US}\n`)));
+    wide.store.dispatch(
+      DocumentActions.setSelection([{ anchor: byteOffset(4), head: byteOffset(4) }]),
+    );
+    wide.store.dispatch(DocumentActions.insert(byteOffset(4), "x"));
+    wide.store.dispatch(DocumentActions.undo());
+    expect(wide.text()).toBe("c|d|\n");
+    // The end of the second cell, as no column goes with the third.
+    expect(wide.store.getSnapshot().selection.ranges[0].head).toBe(3);
+  });
+
+  it("moves to the nearest place when its cell goes", () => {
+    const { store, table, at, select } = open();
+    select(4);
+    table.deleteColumn(1);
+    // "a\ne\n": the end of the row has no column after it, so the one before.
+    expect(at()).toBe(0);
+    store.dispatch(DocumentActions.undo());
+    expect(at()).toBe(4);
+    table.deleteColumn(0);
+    expect(at()).toBe(2);
+    table.deleteRow(0);
+    expect(at()).toBe(0);
+    table.deleteRow(0);
+    expect(at()).toBe(0);
+    for (let i = 0; i < 3; i++) store.dispatch(DocumentActions.undo());
+    expect(at()).toBe(4);
+  });
+
+  it("does not stop inside a character or an escape", () => {
+    const { table, at, select } = open();
+    select(3);
+    table.setCell(0, 1, "é");
+    expect(at()).toBe(2);
+    select(4);
+    table.setCell(0, 1, "\n\n");
+    expect(at()).toBe(4);
+    select(5);
+    table.setCell(0, 1, "é\n");
+    expect(at()).toBe(4);
+  });
+
+  it("keeps the end of the text", () => {
+    const { table, store, at, select } = open();
+    select(store.getSnapshot().pieceTable.totalLength);
+    table.insertRow(0);
+    expect(at()).toBe(store.getSnapshot().pieceTable.totalLength);
+  });
+
+  it("goes where a chunk was that left", () => {
+    const opened = chunkedTable([parse("a|b"), parse("c|d"), parse("e|f")]);
+    const { store, subject, table } = opened;
+    for (let chunk = 0; chunk < 3; chunk++) subject.load(chunk);
+    store.dispatch(DocumentActions.setSelection([{ anchor: byteOffset(6), head: byteOffset(6) }]));
+    table.insertColumn(0);
+    expect(subject.evict(1)).toBe(true);
+    store.dispatch(DocumentActions.undo());
+    expect(store.getSnapshot().selection.ranges[0].head).toBe(4);
+    subject.load(1);
+    // The caret waits in front of its row.
+    expect(store.getSnapshot().selection.ranges[0].head).toBe(4);
+  });
+});
+
+describe("attention", () => {
+  it("stays on its text when cells around it change", () => {
+    for (const open of [
+      () => wholeTable(parse("a0|b0 a1|b1 a2|b2")),
+      () => {
+        const opened = chunkedTable([parse("a0|b0 a1|b1"), parse("a2|b2")]);
+        opened.subject.load(0);
+        opened.subject.load(1);
+        return opened;
+      },
+    ]) {
+      const { store, table } = open();
+      const marked = () => {
+        const state = store.getSnapshot();
+        return [...resolveAllAttentions(state.pieceTable.root, state.attention).values()].map(
+          ({ startOffset, endOffset }) => show(getText(state.pieceTable, startOffset, endOffset)),
+        );
+      };
+      // Text that comes in at the start of a range is part of it, as when typing.
+      store.dispatch(DocumentActions.createAttention(byteOffset(9), byteOffset(11)));
+      store.dispatch(DocumentActions.createAttention(byteOffset(12), byteOffset(17)));
+      expect(marked()).toEqual(["b1", "a2|b2"]);
+      table.insertColumn(1, { value: "v" });
+      expect(marked()).toEqual(["v|b1", "a2|v|b2"]);
+      table.deleteColumn(0);
+      table.setCell(0, 0, "long");
+      expect(marked()).toEqual(["v|b1", "v|b2"]);
+      table.insertRow(1, ["x", "y"]);
+      expect(marked()).toEqual(["v|b1", "v|b2"]);
+      for (let i = 0; i < 4; i++) store.dispatch(DocumentActions.undo());
+      expect(marked()[0]).toBe("b1");
+    }
+  });
+});
+
+describe("names of rows and columns", () => {
+  it("find rows and columns wherever they went", () => {
+    const { store, subject, table } = chunkedTable([parse("a|b c|d"), parse("e|f"), parse("g|h")]);
+    const state = () => store.getSnapshot();
+    subject.load(0);
+    table.insertRow(0, ["x"], { side: "after" });
+    table.insertColumn(1);
+    const column = query.getColumnRef(state(), 1)!;
+    const inserted = query.getRowRef(state(), 1)!;
+    expect(typeof inserted[0]).toBe("string");
+    expect(query.findRow(state(), [1, 0])).toEqual({
+      status: "unloaded",
+      chunkIndex: 1,
+      fileRow: 3,
+    });
+    expect([0, 1, 2, 3, 4, 5].map((row) => query.getRowRefAtFileRow(state(), row))).toEqual([
+      [0, 0],
+      inserted,
+      [0, 1],
+      [1, 0],
+      [2, 0],
+      null,
+    ]);
+    expect(query.findColumn(state(), column)).toEqual({ status: "visible", column: 1 });
+
+    table.deleteColumn(0, 2);
+    table.deleteRow(1);
+    expect(query.findColumn(state(), column)).toEqual({ status: "deleted", column: 0 });
+    expect(query.findColumn(state(), 1)).toEqual({ status: "visible", column: 0 });
+    expect(query.findRow(state(), inserted)).toEqual({ status: "deleted", fileRow: 1 });
+    expect(query.findRow(state(), [2, 0])).toMatchObject({ fileRow: 3 });
+    expect(query.getOperationTargets(state(), inserted[0] as string)).toEqual({
+      rows: [{ first: inserted, count: 1 }],
+      columns: [],
+    });
+  });
+
+  it("are null for what is not there", () => {
+    const { store } = wholeTable(parse("a|b"));
+    const state = store.getSnapshot();
+    expect(query.getRowRef(state, 1)).toBeNull();
+    expect(query.getRowRef(state, -1)).toBeNull();
+    expect(query.getColumnRef(state, 2)).toBeNull();
+    expect(query.getRowRefAtFileRow(state, 1)).toBeNull();
+    expect(query.getRowRefAtFileRow(state, 0.5)).toBeNull();
+    for (const ref of [
+      [0, 1],
+      [1, 0],
+      ["op", 0],
+      [0, -1],
+    ] as const) {
+      expect(query.findRow(state, ref)).toBeNull();
+    }
+    expect(query.findColumn(state, 2)).toBeNull();
+    expect(query.getOperationTargets(state, "op")).toBeNull();
+
+    const plain = createDocumentStore({ content: "a\n" }).getSnapshot();
+    expect(query.getRowRef(plain, 0)).toBeNull();
+    expect(query.getColumnRef(plain, 0)).toBeNull();
+    expect(query.getRowRefAtFileRow(plain, 0)).toBeNull();
+    expect(query.findRow(plain, [0, 0])).toBeNull();
+    expect(query.findColumn(plain, 0)).toBeNull();
+    expect(query.getOperationTargets(plain, "op")).toBeNull();
+
+    const undeclared = createDocumentStore({ chunked: true, table: {}, totalFileSize: 4 });
+    expect(query.getRowRefAtFileRow(undeclared.getSnapshot(), 0)).toBeNull();
+  });
+});

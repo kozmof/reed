@@ -17,6 +17,8 @@ import type {
   HistoryEntry,
   HistoryGroup,
   HistoryChange,
+  HistoryTextChange,
+  HistoryCellSelectionState,
   HistoryInsertChange,
   HistoryDeleteChange,
   HistoryReplaceChange,
@@ -66,7 +68,6 @@ import { codePointWindow, isSafeSplice, isSafeSplit } from "../core/utf8-seam.js
 import type { FittedKey, KeyRun } from "../core/chunk-anchor.js";
 import {
   anchorAt,
-  anchorSelection,
   changeReplayFailure,
   deferAnchorSelection,
   insertionKey,
@@ -80,10 +81,14 @@ import {
 import {
   coalescedTails,
   insertedLength,
+  isTextChange,
   lastHistoryChange,
   removedLength,
 } from "./history-entry.js";
 import { extendEntrySize, withUndoStack } from "./history-group.js";
+import { recordSelection } from "./table-selection.js";
+
+type RecordedSelection = HistorySelectionState | HistoryCellSelectionState;
 
 // =============================================================================
 // Position Validation
@@ -325,7 +330,7 @@ function canCoalesce(
   if (now - lastEntry.timestamp > timeout) return false;
   const last = lastHistoryChange(lastEntry);
   if (!last) return false;
-  if (last.type !== newChange.type) return false;
+  if (last.type !== newChange.type || !isTextChange(last) || !isTextChange(newChange)) return false;
   // A change with raw bytes restores exactly the bytes one edit removed. Keep
   // it separate rather than merge decoded text with a neighbour.
   if (last.bytes !== undefined || newChange.bytes !== undefined) return false;
@@ -355,7 +360,7 @@ function canCoalesce(
  * Merge two changes into a single coalesced change.
  * Assumes canCoalesce() returned true for these changes.
  */
-function coalesceChanges(existing: HistoryChange, incoming: HistoryChange): HistoryChange {
+function coalesceChanges(existing: HistoryTextChange, incoming: HistoryTextChange): HistoryChange {
   switch (incoming.type) {
     case "insert": {
       // Append the text and keep the earlier position.
@@ -393,7 +398,7 @@ function coalesceChanges(existing: HistoryChange, incoming: HistoryChange): Hist
       // canCoalesce() only returns true for 'insert' and 'delete' changes, so
       // 'replace' (the only remaining variant) should never reach here.
       throw new Error(
-        `coalesceChanges called with uncoalesceable change type: ${(incoming as HistoryChange).type}`,
+        `coalesceChanges called with uncoalesceable change type: ${(incoming as HistoryTextChange).type}`,
       );
   }
 }
@@ -531,8 +536,8 @@ export function historyPush(
   state: DocumentState,
   changes: NonEmptyReadonlyArray<HistoryChange>,
   now: number,
-  selectionBefore: () => HistorySelectionState,
-  selectionAfter: () => HistorySelectionState,
+  selectionBefore: () => RecordedSelection,
+  selectionAfter: () => RecordedSelection,
   grouped = false,
 ): DocumentState {
   const history = state.history;
@@ -565,7 +570,7 @@ export function historyPush(
   ) {
     // canCoalesce returning true guarantees a non-empty changes list.
     const lastChange = lastHistoryChange(lastEntry)!;
-    const merged = coalesceChanges(lastChange, change);
+    const merged = coalesceChanges(lastChange as HistoryTextChange, change as HistoryTextChange);
     const base = coalescedTails.get(lastEntry)?.base ?? lastEntry.changes;
     let materialized: readonly HistoryChange[] | undefined;
     // Preserve the array API while keeping repeated tail updates constant-space.
@@ -607,6 +612,16 @@ export function historyPush(
   return pushEntry(state, entry);
 }
 
+/**
+ * The selection of `edited` as history keeps it, for `historyPush`. A table reads it
+ * at once, since reading it later would keep the bytes of evicted chunks alive.
+ */
+export function selectionReader(edited: DocumentState): () => RecordedSelection {
+  if (edited.table === undefined) return deferAnchorSelection(edited.pieceTable, edited.selection);
+  const selection = recordSelection(edited, edited.selection);
+  return () => selection;
+}
+
 /** Push `entry` as a new undo entry, trimming the stack and clearing redo. */
 function pushEntry(state: DocumentState, entry: HistoryEntry): DocumentState {
   const { history } = state;
@@ -640,8 +655,8 @@ function pushToGroup(
   group: HistoryGroup,
   changes: NonEmptyReadonlyArray<HistoryChange>,
   now: number,
-  selectionBefore: () => HistorySelectionState,
-  selectionAfter: () => HistorySelectionState,
+  selectionBefore: () => RecordedSelection,
+  selectionAfter: () => RecordedSelection,
 ): DocumentState {
   if (group.discarded) return state;
   const { history } = state;
@@ -649,7 +664,7 @@ function pushToGroup(
   for (const change of changes) collected = pstackPush(collected, change);
   const readChanges = onFirstRead(() => Object.freeze(pstackToArray(collected)));
   const readSelectionAfter = onFirstRead(selectionAfter);
-  const makeEntry = (before: HistorySelectionState): HistoryEntry =>
+  const makeEntry = (before: RecordedSelection): HistoryEntry =>
     Object.freeze({
       get changes() {
         return readChanges();
@@ -686,7 +701,7 @@ function pushToGroup(
  * Reverse a history change at the same anchor. Turn inserts into deletes and
  * deletes into inserts. For replacements, swap the old and new content.
  */
-export function invertChange(change: HistoryChange): HistoryChange {
+export function invertChange(change: HistoryTextChange): HistoryTextChange {
   // Built field by field rather than with conditional spreads, which are slow
   // on this per-step path. Optional byte fields are set only when present.
   const { position, afterChunk } = change;
@@ -705,7 +720,7 @@ export function invertChange(change: HistoryChange): HistoryChange {
         byteLength: change.byteLength,
       };
       if (change.bytes !== undefined) inverted.bytes = change.bytes;
-      return Object.freeze(inverted as HistoryChange);
+      return Object.freeze(inverted as HistoryTextChange);
     }
     case "replace": {
       const inverted: { -readonly [K in keyof HistoryReplaceChange]: HistoryReplaceChange[K] } = {
@@ -738,7 +753,7 @@ export class StaleHistoryChangeError extends RangeError {
  * inserted text gets the recorded placement key. Recorded raw bytes are
  * inserted as they are, so undo restores bytes that decoding altered.
  */
-export function applyChange(state: DocumentState, change: HistoryChange): DocumentState {
+export function applyChange(state: DocumentState, change: HistoryTextChange): DocumentState {
   const position = residentOffset(state.pieceTable, change);
   // A position is recorded in the document the change applies to, so a valid
   // history always resolves inside it. Insert would append an out-of-range
@@ -816,7 +831,7 @@ export function applyChange(state: DocumentState, change: HistoryChange): Docume
   }
 }
 
-export function applyInverseChange(state: DocumentState, change: HistoryChange): DocumentState {
+export function applyInverseChange(state: DocumentState, change: HistoryTextChange): DocumentState {
   return applyChange(state, invertChange(change));
 }
 
@@ -1043,10 +1058,10 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
     // opened, unless the edit says which selection it comes from.
     () =>
       (op.selection === undefined ? state.history.group?.selectionBefore : null) ??
-      anchorSelection(pieceTable, selectionBefore),
+      recordSelection(state, selectionBefore),
     // Redo restores the selection the edit left in the state, anchored in the
     // edited document like any other history selection.
-    deferAnchorSelection(edited.pieceTable, edited.selection),
+    selectionReader(edited),
   );
 
   // Mark as dirty and increment revision
@@ -1247,9 +1262,8 @@ export function applyEditBatch(
     edited,
     changes,
     timestamp ?? state.revision,
-    () =>
-      state.history.group?.selectionBefore ?? anchorSelection(state.pieceTable, state.selection),
-    deferAnchorSelection(edited.pieceTable, edited.selection),
+    () => state.history.group?.selectionBefore ?? recordSelection(state, state.selection),
+    selectionReader(edited),
     true,
   );
   return withState(recorded, {

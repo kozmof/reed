@@ -514,8 +514,8 @@ export function createChunkManager(
   const maxConcurrentFetches = config.maxConcurrentFetches ?? 8;
   const maxLoadedChunks = config.maxLoadedChunks ?? 8;
   const maxLoadedBytes = config.maxLoadedBytes;
-  const overLimit = ({ pieceTable }: DocumentState): boolean =>
-    exceedsChunkLimits(pieceTable, maxLoadedChunks, maxLoadedBytes);
+  const overLimit = (state: DocumentState): boolean =>
+    exceedsChunkLimits(state, maxLoadedChunks, maxLoadedBytes);
   const fetchStrategy = config.fetchStrategy ?? "parallel";
   const logger = config.logger;
 
@@ -1009,7 +1009,7 @@ export function createChunkManager(
           (maxLoadedBytes === undefined
             ? `limit (${maxLoadedChunks}), `
             : `limits (${maxLoadedChunks} chunks and ${maxLoadedBytes} bytes, with ` +
-              `${loadedChunkBytes(current.pieceTable)} bytes loaded), `) +
+              `${loadedChunkBytes(current)} bytes loaded), `) +
           `and none can be evicted: ${reasons.join("; ")}.` +
           ((counts.has("held") || anchoredHeldByHistory) && current.history.evictionPolicy === "pin"
             ? ` The "pin" history eviction policy keeps chunks undo history points into; ` +

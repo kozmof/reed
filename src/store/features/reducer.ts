@@ -20,6 +20,7 @@ import {
 import { getRedoCount, getUndoCount, historyUndo, historyRedo } from "./history.js";
 import {
   clearHistory,
+  clearTextHistory,
   describeHistoryLoss,
   endGroupEntry,
   limitLossOf,
@@ -32,6 +33,7 @@ import {
   selectionRangesWithKeys,
 } from "./history-anchor.js";
 import { createPoint, createAttention, deleteAttention } from "../core/attention.js";
+import { applyTableEdits, discardHiddenValues } from "./table-changes.js";
 import { assertCellEdit } from "./table-rules.js";
 import {
   chunkDeclarationRejection,
@@ -176,8 +178,11 @@ function stepHistory(state: DocumentState, type: "UNDO" | "REDO"): DocumentTrans
 export function reduceDocument(state: DocumentState, action: DocumentAction): DocumentTransition {
   switch (action.type) {
     case "UNDO":
-    case "REDO":
-      return stepHistory(state, action.type);
+    case "REDO": {
+      const transition = stepHistory(state, action.type);
+      const next = discardHiddenValues(state.history, transition.state, 0);
+      return next === transition.state ? transition : { ...transition, state: next };
+    }
     case "EVICT_CHUNK":
     case "EVICT_CHUNKS":
     case "APPLY_REMOTE":
@@ -185,7 +190,10 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
       const next = documentReducer(state, action);
       return {
         state: next,
-        historyDropped: historyLoss(state.history, next.history, DROP_REASONS[action.type]),
+        historyDropped:
+          state.table !== undefined && action.type === "APPLY_REMOTE"
+            ? limitLossOf(next.history)
+            : historyLoss(state.history, next.history, DROP_REASONS[action.type]),
         chunkRejected: null,
       };
     }
@@ -227,6 +235,16 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
  * Handles all document actions and returns new immutable state.
  */
 export function documentReducer(state: DocumentState, action: DocumentAction): DocumentState {
+  const next = reduceAction(state, action);
+  if (state.table === undefined) return next;
+  const added =
+    action.type === "APPLY_TABLE_CHANGES"
+      ? action.changes.filter(({ type }) => type !== "cell-set").length
+      : 0;
+  return discardHiddenValues(state.history, next, added);
+}
+
+function reduceAction(state: DocumentState, action: DocumentAction): DocumentState {
   switch (action.type) {
     case "INSERT": {
       const position = validateBoundaryPosition(state, action.start, "INSERT start");
@@ -305,6 +323,9 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       });
       return applyEditBatch(state, edits, action.timestamp);
     }
+
+    case "APPLY_TABLE_CHANGES":
+      return applyTableEdits(state, action.changes, action.timestamp);
 
     case "SET_SELECTION":
       return setSelection(state, action.ranges);
@@ -416,7 +437,8 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
         newState = withState(newState, { selection: selectionAfter });
       }
       // History positions are not rebased against remote operations, so remote
-      // edits invalidate both stacks.
+      // edits invalidate both stacks. A table keeps the changes that name rows and
+      // columns.
       const metadata = newState.metadata.isDirty
         ? newState.metadata
         : Object.freeze({
@@ -425,7 +447,10 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
           });
       return withState(newState, {
         revision: nextRevision,
-        history: clearHistory(newState.history),
+        history:
+          state.table === undefined
+            ? clearHistory(newState.history)
+            : clearTextHistory(newState.history),
         metadata,
       });
     }

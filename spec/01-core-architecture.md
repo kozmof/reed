@@ -80,6 +80,9 @@ The result is the same as applying the edits from the last to the first.
   edits touch, and when an edit adds, removes, or follows a line break character
   that it could affect.
 
+`APPLY_TABLE_CHANGES` changes the rows, columns and cells of a table store. See
+[tables](12-tables.md#6-table-operations).
+
 ### 3.2 Undo/redo
 
 `UNDO` and `REDO` replay inverse or forward changes through the lazy edit pipeline. Aggregate-based queries remain accurate. Reconcile explicitly when cached node offsets are needed.

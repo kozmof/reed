@@ -35,6 +35,14 @@ import {
   getColumnCount,
   getRowCount,
 } from "../store/core/cell-index.js";
+import {
+  findColumn,
+  findRow,
+  getColumnRef,
+  getOperationTargets,
+  getRowRef,
+  getRowRefAtFileRow,
+} from "../store/core/table-query.js";
 import { asEagerLineIndex } from "../store/core/state.js";
 import type { QueryApi } from "./interfaces.js";
 
@@ -226,11 +234,26 @@ export const query: QueryApi = {
    * @complexity O(log k * log n) for k unloaded chunks
    */
   toResidentLine,
+  // The functions below name rows and columns of a store with `table`. The names hold
+  // for as long as the document does. Without a table record they return null. Rows
+  // inserted into or deleted from a chunk add to the time for that chunk.
+  /** Null when there is no such row in memory. @complexity O(log n) */
+  getRowRef,
+  /** Null when there is no such column. @complexity O(1) */
+  getColumnRef,
+  /** Works for rows that are not loaded too. @complexity O(log k * log n) for k chunks */
+  getRowRefAtFileRow,
+  /** Where a row is, or was before it was deleted. @complexity O(log n) */
+  findRow,
+  /** Where a column is, or was. @complexity O(1), or O(c) for a deleted column */
+  findColumn,
+  /** The rows and columns an operation inserted or deleted. @complexity O(1) */
+  getOperationTargets,
   // The functions below read text in the canonical form of a table, where each line
   // is a row. The first read of a row also scans it, in O(row length).
   /** @complexity O(log n) — rows without the empty line after the last LF */
   getRowCount,
-  /** @complexity O(log n) — cells of the first row, or 0 without rows */
+  /** @complexity O(1) with a table record, else O(log n) for the cells of the first row */
   getColumnCount,
   /** Null when there is no such row. @complexity O(log n) */
   getCellCount,

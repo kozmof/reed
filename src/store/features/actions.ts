@@ -13,6 +13,7 @@ import type {
   ReplaceAction,
   TextEdit,
   ApplyEditsAction,
+  ApplyTableChangesAction,
   SetSelectionAction,
   UndoAction,
   RedoAction,
@@ -30,6 +31,7 @@ import type {
   DeclareChunkMetadataAction,
 } from "../../types/actions.js";
 import type { AttentionID } from "../../types/branded.js";
+import type { TableEdit } from "../../types/table.js";
 import type { ChunkMetadata } from "../../types/state.js";
 import { isDocumentAction } from "../../types/actions.js";
 import { asReadonlyUint8Array, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
@@ -59,8 +61,22 @@ function freezeChunkMetadata(metadata: readonly ChunkMetadata[]): readonly Chunk
   return Object.freeze(metadata.map((entry) => Object.freeze({ ...entry })));
 }
 
+/** A frozen copy of `value`, which holds only plain objects, arrays and primitives. */
+function frozenCopy<T>(value: T): T {
+  if (typeof value !== "object" || value === null) return value;
+  if (Array.isArray(value)) return Object.freeze(value.map(frozenCopy)) as T;
+  return Object.freeze(
+    Object.fromEntries(Object.entries(value).map(([key, item]) => [key, frozenCopy(item)])),
+  ) as T;
+}
+
 function withOptionalTimestamp<
-  T extends InsertAction | DeleteAction | ReplaceAction | ApplyEditsAction,
+  T extends
+    | InsertAction
+    | DeleteAction
+    | ReplaceAction
+    | ApplyEditsAction
+    | ApplyTableChangesAction,
 >(action: T, timestamp: number | undefined): T {
   return timestamp === undefined
     ? action
@@ -86,6 +102,11 @@ function normalizeDeserializedAction(action: DocumentAction): DocumentAction {
       );
     case "APPLY_EDITS":
       return withOptionalTimestamp(DocumentActions.applyEdits(action.edits), action.timestamp);
+    case "APPLY_TABLE_CHANGES":
+      return withOptionalTimestamp(
+        DocumentActions.applyTableChanges(action.changes),
+        action.timestamp,
+      );
     case "SET_SELECTION":
       return DocumentActions.setSelection(action.ranges);
     case "UNDO":
@@ -196,6 +217,21 @@ export const DocumentActions = {
    */
   applyEdits(edits: readonly TextEdit[], timestamp: number = Date.now()): ApplyEditsAction {
     return Object.freeze({ type: "APPLY_EDITS", edits: freezeTextEdits(edits), timestamp });
+  },
+
+  /**
+   * Create an action that changes the rows, columns and cells of a table.
+   * @param changes - Changes, each to the table that those before it left
+   */
+  applyTableChanges(
+    changes: readonly TableEdit[],
+    timestamp: number = Date.now(),
+  ): ApplyTableChangesAction {
+    return Object.freeze({
+      type: "APPLY_TABLE_CHANGES",
+      changes: frozenCopy(changes),
+      timestamp,
+    });
   },
 
   /**

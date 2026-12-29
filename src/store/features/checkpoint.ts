@@ -67,7 +67,7 @@ import {
 import { DocumentActions } from "./actions.js";
 import { declareChunkMetadata } from "./chunk-actions.js";
 import { changeReplayFailure, nextBoundary, selectionRange } from "./history-anchor.js";
-import { insertedLength, removedLength } from "./history-entry.js";
+import { insertedLength, isTextChange, removedLength } from "./history-entry.js";
 import { GrowableBuffer } from "../core/growable-buffer.js";
 import { errorMessage } from "./diagnostics.js";
 import {
@@ -621,6 +621,7 @@ function restorePieceTable(
     chunkMap: readonlyChunkMap,
     chunked,
     rowAligned: false,
+    baseLengths: null,
     chunkOffsets,
     nextExpectedChunk,
     loadedChunks,
@@ -1105,6 +1106,7 @@ function findStackReplayFailure(
     for (let n = 0; n < changes.length; n++) {
       const i = direction < 0 ? changes.length - 1 - n : n;
       const change = changes[i]!;
+      if (!isTextChange(change)) continue;
       const remove = removedLength(change, direction);
       const insert = insertedLength(change, direction);
       const start = change.position + loadedLengthAtOrBelow(pieceTable, change.afterChunk);

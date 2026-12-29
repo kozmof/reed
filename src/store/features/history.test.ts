@@ -9,7 +9,7 @@ import { canUndo, canRedo, getUndoCount, getRedoCount, isHistoryEmpty } from "./
 import { createInitialState, withState } from "./../core/state.js";
 import { documentReducer } from "./reducer.js";
 import { DocumentActions } from "./actions.js";
-import type { DocumentState, HistoryState } from "../../types/state.js";
+import type { DocumentState, HistoryState, HistoryTextChange } from "../../types/state.js";
 import { pstackFromArray, pstackPush } from "../../types/state.js";
 import { byteOffset, byteLength } from "../../types/branded.js";
 import { applyEdit, makeInsertChange, makeDeleteChange } from "./edit.js";
@@ -759,7 +759,7 @@ describe("Undo coalescing", () => {
     expect(entry?.changes.length).toBe(2);
     expect(entry?.changes[0]!.type).toBe("delete");
     expect(entry?.changes[1]!.type).toBe("insert");
-    expect(entry?.changes[1]!.text).toBe("XY");
+    expect((entry?.changes[1] as HistoryTextChange).text).toBe("XY");
   });
 });
 

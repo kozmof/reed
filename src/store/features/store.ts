@@ -20,11 +20,13 @@ import type {
 } from "../../types/state.js";
 import type { CheckpointRestoreOptions } from "../../types/checkpoint.js";
 import type { DocumentAction } from "../../types/actions.js";
+import type { TableConfig } from "../../types/table.js";
 import type {
   DocumentStore,
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
   StoreListener,
+  TableStore,
   TransactionOptions,
   Unsubscribe,
 } from "../../types/store.js";
@@ -49,6 +51,7 @@ import {
   type WarnSink,
 } from "./diagnostics.js";
 import { withEvents } from "./event-store.js";
+import { createTableApi } from "./table-api.js";
 import { chunkFormatProblem } from "./table-rules.js";
 import {
   createReconciliationScheduler,
@@ -67,8 +70,19 @@ const AUTO_COMPACT_MIN_BYTES = 16384; // 16 KB
  * @param config - Optional configuration for the store
  * @returns A new DocumentStore instance
  */
+export function createDocumentStore(
+  config: DocumentStoreConfig & { readonly table: TableConfig },
+): ReconcilableDocumentStore & TableStore;
+export function createDocumentStore(config?: DocumentStoreConfig): ReconcilableDocumentStore;
 export function createDocumentStore(config: DocumentStoreConfig = {}): ReconcilableDocumentStore {
-  return createStoreFromConfig(config).store;
+  return withTableApi(createStoreFromConfig(config).store);
+}
+
+/** `store`, with `table` functions when it edits a table. */
+function withTableApi<T extends DocumentStore>(store: T): T {
+  return store.getSnapshot().table === undefined
+    ? store
+    : Object.assign(store, { table: createTableApi(store) });
 }
 
 function createStoreFromConfig(config: DocumentStoreConfig): StoreCore {
@@ -781,10 +795,16 @@ function createStoreOverState(
  * @returns A DocumentStoreWithEvents instance
  */
 export function createDocumentStoreWithEvents(
+  config: DocumentStoreConfig & { readonly table: TableConfig },
+): DocumentStoreWithEvents & TableStore;
+export function createDocumentStoreWithEvents(
+  config?: DocumentStoreConfig,
+): DocumentStoreWithEvents;
+export function createDocumentStoreWithEvents(
   config: DocumentStoreConfig = {},
 ): DocumentStoreWithEvents {
   const { store, commit } = createStoreFromConfig(config);
-  return withEvents(store, commit, config.logger);
+  return withTableApi(withEvents(store, commit, config.logger));
 }
 
 /**

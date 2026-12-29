@@ -43,6 +43,7 @@ import {
   changeDelta,
   discardedGroup,
   forEachHistoryChange,
+  isTextChange,
   removedLength,
   someHistoryChange,
   someHistoryChangeBackward,
@@ -1264,6 +1265,8 @@ interface ChangeSummary {
   readonly minKey: number;
   readonly maxKey: number;
   readonly delta: number;
+  /** How many of them are row or column operations of a table. */
+  readonly operations: number;
 }
 
 type StackNode = NonNullable<HistoryState["undoStack"]>;
@@ -1272,6 +1275,7 @@ const EMPTY_SUMMARY: ChangeSummary = {
   minKey: Infinity,
   maxKey: -Infinity,
   delta: 0,
+  operations: 0,
 };
 const entrySummaryCache = new WeakMap<HistoryEntry, ChangeSummary>();
 // Stack nodes are shared between successive stacks, so a push or pop computes
@@ -1283,6 +1287,7 @@ function combineSummaries(a: ChangeSummary, b: ChangeSummary): ChangeSummary {
     minKey: Math.min(a.minKey, b.minKey),
     maxKey: Math.max(a.maxKey, b.maxKey),
     delta: a.delta + b.delta,
+    operations: a.operations + b.operations,
   };
 }
 
@@ -1292,12 +1297,21 @@ function entrySummary(entry: HistoryEntry): ChangeSummary {
   let minKey = Infinity;
   let maxKey = -Infinity;
   let delta = 0;
+  let operations = 0;
   forEachHistoryChange(entry, (change) => {
-    minKey = Math.min(minKey, change.afterChunk);
-    maxKey = Math.max(maxKey, change.afterChunk);
+    if (isTextChange(change)) {
+      minKey = Math.min(minKey, change.afterChunk);
+      maxKey = Math.max(maxKey, change.afterChunk);
+    } else {
+      if (change.type === "operation") operations++;
+      for (const [key] of change.keyDeltas) {
+        minKey = Math.min(minKey, key);
+        maxKey = Math.max(maxKey, key);
+      }
+    }
     delta += changeDelta(change);
   });
-  summary = { minKey, maxKey, delta };
+  summary = { minKey, maxKey, delta, operations };
   entrySummaryCache.set(entry, summary);
   return summary;
 }
@@ -1313,6 +1327,21 @@ function nodeSummary(node: StackNode | null): ChangeSummary {
   );
   nodeSummaryCache.set(node, summary);
   return summary;
+}
+
+/** How many row and column operations of a table the stacks of `history` hold. */
+export function countOperations({ undoStack, redoStack }: HistoryState): number {
+  return nodeSummary(undoStack).operations + nodeSummary(redoStack).operations;
+}
+
+/** Add the names of the row and column operations in `node` to `names`. */
+export function collectOperations(node: HistoryState["undoStack"], names: Set<string>): void {
+  if (node === null || nodeSummary(node).operations === 0) return;
+  collectOperations(node.left, names);
+  forEachHistoryChange(node.value, (change) => {
+    if (change.type === "operation") names.add(change.id);
+  });
+  collectOperations(node.right, names);
 }
 
 /**
@@ -1344,8 +1373,18 @@ interface ChunkTrack {
  *
  * With `rowAligned`, text at the chunk's start went into its first line, which
  * is gone without the chunk, so that is inside too.
+ *
+ * A replaced cell is inside the chunk of its row, wherever its text lies. Row and
+ * column operations are inside no chunk: they name what they changed.
  */
 function changeInsideChunk(change: HistoryChange, track: ChunkTrack): boolean {
+  if (!isTextChange(change)) {
+    if (change.type === "cell-set" && change.row[0] === track.key + 1) return true;
+    for (const [key, bytes] of change.keyDeltas) {
+      if (key <= track.key) track.start += track.direction * bytes;
+    }
+    return false;
+  }
   if (change.afterChunk > track.key) return false;
   if (change.afterChunk === track.key) {
     if (change.position > track.start) return true;

@@ -20,13 +20,16 @@ import type {
 } from "../../types/state.js";
 import { pstackPop, pstackPush, pstackSize, pstackTrimToSize } from "../../types/state.js";
 import { withState } from "../core/state.js";
-import { anchorSelection } from "./history-anchor.js";
+import { utf8ByteLength } from "../core/encoding.js";
 import {
   discardedGroup,
   forEachHistoryChange,
   insertedLength,
+  isTextChange,
   removedLength,
 } from "./history-entry.js";
+
+import { recordSelection } from "./table-selection.js";
 
 type UndoStack = HistoryState["undoStack"];
 
@@ -42,6 +45,8 @@ type UndoStack = HistoryState["undoStack"];
  */
 export const HISTORY_CHANGE_OVERHEAD = 72;
 export const HISTORY_ENTRY_OVERHEAD = 570;
+/** Bytes counted for a replaced cell besides its values: the names of its row and column. */
+export const HISTORY_CELL_OVERHEAD = 256;
 
 const entrySizes = new WeakMap<HistoryEntry, number>();
 // Stack nodes are shared between successive stacks, so a push measures only
@@ -49,6 +54,10 @@ const entrySizes = new WeakMap<HistoryEntry, number>();
 const stackSizes = new WeakMap<NonNullable<UndoStack>, number>();
 
 function changeSize(change: HistoryChange): number {
+  if (change.type === "operation") return HISTORY_CHANGE_OVERHEAD + change.keptBytes;
+  if (change.type === "cell-set") {
+    return HISTORY_CELL_OVERHEAD + utf8ByteLength(change.before) + utf8ByteLength(change.after);
+  }
   return HISTORY_CHANGE_OVERHEAD + insertedLength(change, 1) + removedLength(change, 1);
 }
 
@@ -250,7 +259,7 @@ export function openHistoryGroup(state: DocumentState, depth: number): DocumentS
   const group: HistoryGroup = Object.freeze({
     depth,
     changes: null,
-    selectionBefore: anchorSelection(state.pieceTable, state.selection),
+    selectionBefore: recordSelection(state, state.selection),
     discarded: false,
   });
   const opened = withState(state, { history: Object.freeze({ ...state.history, group }) });
@@ -300,4 +309,36 @@ export function clearHistory(history: HistoryState): HistoryState {
       ? { ...history, undoStack: null, redoStack: null }
       : { ...history, undoStack: null, redoStack: null, group: freshGroup(group) },
   );
+}
+
+/**
+ * `history` without its text changes, whose positions no longer hold. The changes of
+ * a table stay, and so do the entries that hold any. An open group starts a new
+ * entry. `limitLossOf` tells what was discarded.
+ */
+export function clearTextHistory(history: HistoryState): HistoryState {
+  const ended = endGroupEntry(history);
+  let grouped = false;
+  let bytes = 0;
+  const keep = (stack: UndoStack): UndoStack => {
+    let kept: UndoStack = null;
+    visitOldest(stack, pstackSize(stack), (entry) => {
+      const changes = entry.changes.filter((change) => !isTextChange(change));
+      if (changes.length === entry.changes.length) kept = pstackPush(kept, entry);
+      else if (changes.length > 0) {
+        kept = pstackPush(kept, Object.freeze({ ...entry, changes: Object.freeze(changes) }));
+      } else {
+        grouped ||= entry.grouped === true;
+        bytes += historyEntrySize(entry);
+      }
+    });
+    return kept;
+  };
+  const undoStack = keep(ended.undoStack);
+  const redoStack = keep(ended.redoStack);
+  const next = Object.freeze({ ...ended, undoStack, redoStack });
+  const undo = pstackSize(ended.undoStack) - pstackSize(undoStack);
+  const redo = pstackSize(ended.redoStack) - pstackSize(redoStack);
+  if (undo + redo > 0) limitLosses.set(next, { undo, redo, reason: "remote", grouped, bytes });
+  return next;
 }

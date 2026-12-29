@@ -80,7 +80,7 @@ export function deriveUnloadedLineCounts(
 }
 
 /** Line breaks in the unloaded chunks 0..key, or null when one has no known count. */
-function unloadedLinesThrough(state: DocumentState, key: number): number | null {
+export function unloadedLinesThrough(state: DocumentState, key: number): number | null {
   const counts = lineCountTree(state.lineIndex.unloadedLineCountsByChunk);
   const known = totalAtOrBelow(counts, key, "count") + loadedCountAtOrBelow(state.pieceTable, key);
   return known === key + 1 ? totalAtOrBelow(counts, key, "sum") : null;

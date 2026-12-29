@@ -7,6 +7,7 @@
 import type { SelectionRange, ChunkMetadata } from "./state.js";
 import type { ByteOffset, ByteLength, ReadonlyUint8Array, AttentionID } from "./branded.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
+import type { ColumnRef, RowRange, RowRef, TableEdit } from "./table.js";
 import { strEnum } from "./str-enum.js";
 
 // =============================================================================
@@ -77,6 +78,21 @@ export interface TextEdit {
   readonly start: ByteOffset;
   readonly end: ByteOffset;
   readonly text: string;
+}
+
+/**
+ * Change the rows, columns and cells of a table as one change: one revision and one
+ * history entry. Only a store with `table` takes it, and its `table` functions
+ * dispatch it, so you rarely create one yourself.
+ *
+ * Each change applies to the table that those before it left. A change that names
+ * something that is not in the text throws a RangeError, and nothing is changed.
+ */
+export interface ApplyTableChangesAction {
+  readonly type: "APPLY_TABLE_CHANGES";
+  readonly changes: readonly TableEdit[];
+  /** Optional timestamp for deterministic history (defaults to Date.now()) */
+  readonly timestamp?: number;
 }
 
 /**
@@ -349,6 +365,7 @@ export type DocumentAction =
   | DeleteAction
   | ReplaceAction
   | ApplyEditsAction
+  | ApplyTableChangesAction
   | SetSelectionAction
   | UndoAction
   | RedoAction
@@ -375,6 +392,7 @@ export const DocumentActionTypes = strEnum([
   "DELETE",
   "REPLACE",
   "APPLY_EDITS",
+  "APPLY_TABLE_CHANGES",
   "SET_SELECTION",
   "UNDO",
   "REDO",
@@ -407,6 +425,62 @@ export type ContentChangeAction =
 
 function isInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value);
+}
+
+function isRowRef(value: unknown): value is RowRef {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    (typeof value[0] === "string" || isNonNegativeInteger(value[0])) &&
+    isNonNegativeInteger(value[1])
+  );
+}
+
+function isColumnRef(value: unknown): value is ColumnRef {
+  return isNonNegativeInteger(value) || (isRowRef(value) && typeof value[0] === "string");
+}
+
+const isListOf = (value: unknown, is: (item: unknown) => boolean): boolean =>
+  Array.isArray(value) && value.every(is);
+const isString = (value: unknown): boolean => typeof value === "string";
+const isPositiveInteger = (value: unknown): boolean => isNonNegativeInteger(value) && value > 0;
+
+/** Whether `value` has the shape of a table change. The reducer checks what it names. */
+function isTableEdit(value: unknown): value is TableEdit {
+  if (typeof value !== "object" || value === null) return false;
+  const change = value as { readonly [K in string]: unknown };
+  switch (change.type) {
+    case "row-insert":
+      return (
+        isString(change.id) &&
+        (change.anchor === null || isRowRef(change.anchor)) &&
+        (change.side === "before" || change.side === "after") &&
+        isInteger(change.afterChunk) &&
+        isListOf(change.columns, isColumnRef) &&
+        isListOf(change.rows, isString)
+      );
+    case "row-delete":
+      return (
+        isString(change.id) &&
+        isListOf(change.rows, (range) => {
+          const { first, count } = (range ?? {}) as Partial<RowRange>;
+          return isRowRef(first) && isPositiveInteger(count);
+        })
+      );
+    case "column-insert":
+      return (
+        isString(change.id) &&
+        (change.before === null || isColumnRef(change.before)) &&
+        isPositiveInteger(change.count) &&
+        (change.value === undefined || isString(change.value))
+      );
+    case "column-delete":
+      return isString(change.id) && isListOf(change.columns, isColumnRef);
+    case "cell-set":
+      return isRowRef(change.row) && isColumnRef(change.column) && isString(change.value);
+    default:
+      return false;
+  }
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
@@ -670,6 +744,23 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
       if (error !== null) errors.push(`APPLY_EDITS ${error.message}`);
       if (!isValidTimestamp(editsAction.timestamp)) {
         errors.push('APPLY_EDITS action "timestamp" must be a finite number when provided');
+      }
+      break;
+    }
+
+    case "APPLY_TABLE_CHANGES": {
+      const tableAction = action as Partial<ApplyTableChangesAction>;
+      if (!Array.isArray(tableAction.changes)) {
+        errors.push('APPLY_TABLE_CHANGES action requires an array "changes" property');
+      } else {
+        tableAction.changes.forEach((change: unknown, i) => {
+          if (!isTableEdit(change)) {
+            errors.push(`APPLY_TABLE_CHANGES changes[${i}] is not a change to a table`);
+          }
+        });
+      }
+      if (!isValidTimestamp(tableAction.timestamp)) {
+        errors.push('APPLY_TABLE_CHANGES action "timestamp" must be a finite number when provided');
       }
       break;
     }

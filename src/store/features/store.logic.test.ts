@@ -14,7 +14,7 @@ import {
   pstackTrimToSize,
   pstackToArray,
 } from "../../types/state.js";
-import type { DocumentStoreConfig } from "../../types/state.js";
+import type { DocumentStoreConfig, HistorySelectionState } from "../../types/state.js";
 import { documentReducer } from "./reducer.js";
 import {
   createInitialState,
@@ -562,8 +562,8 @@ describe("Document Reducer", () => {
       );
 
       const entry = pstackPeek(newState.history.undoStack)!;
-      expect(entry.selectionBefore.ranges[0].anchor).toBe(5);
-      expect(entry.selectionBefore.ranges[0].head).toBe(2);
+      expect((entry.selectionBefore as HistorySelectionState).ranges[0].anchor).toBe(5);
+      expect((entry.selectionBefore as HistorySelectionState).ranges[0].head).toBe(2);
     });
 
     it("rejects a forged empty inline selection before changing state", () => {

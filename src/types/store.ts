@@ -276,5 +276,55 @@ export interface DocumentStoreWithEvents extends ReconcilableDocumentStore {
   readonly events: StoreEventEmitter;
 }
 
+/** Where `insertRow` puts rows. */
+export interface InsertRowOptions {
+  /**
+   * The side of the given row (default: `"before"`). The two differ from the rows
+   * next to it when an unloaded chunk lies between.
+   */
+  readonly side?: "before" | "after";
+}
+
+export interface InsertColumnOptions {
+  /** How many columns (default: 1). */
+  readonly count?: number;
+  /** What every new cell holds (default: empty). Rows that load later get it too. */
+  readonly value?: string;
+  /**
+   * What the new cells of each row hold, one array for each row with at most `count`
+   * values. Needs every row in memory.
+   */
+  readonly values?: readonly (readonly string[])[];
+}
+
+/**
+ * Functions that edit a table. Each is one undo entry. Rows are counted in memory,
+ * as lines are (see `query.toResidentLine`), and values are plain text, which the
+ * functions encode.
+ *
+ * A row or column that is not there throws a RangeError, and nothing changes.
+ */
+export interface TableApi {
+  setCell(row: number, col: number, value: string): void;
+  /** Set cells from `row` and `col` on. Every one of them has to be there. */
+  pasteCells(row: number, col: number, cells: readonly (readonly string[])[]): void;
+  /** Insert a row. Missing values are empty. Pass 0 as `row` for a table without rows. */
+  insertRow(row: number, values?: readonly string[], options?: InsertRowOptions): void;
+  insertRows(row: number, rows: readonly (readonly string[])[], options?: InsertRowOptions): void;
+  deleteRow(row: number, count?: number): void;
+  /**
+   * Insert columns before column `col`, or at the end with the number of columns.
+   * Chunks that are not loaded get them when they load.
+   */
+  insertColumn(col: number, options?: InsertColumnOptions): void;
+  /** Delete columns from `col` on. A table keeps at least one. */
+  deleteColumn(col: number, count?: number): void;
+}
+
+/** What a store created with `table` has besides the functions of every store. */
+export interface TableStore {
+  readonly table: TableApi;
+}
+
 // ReadTextFn and DeleteBoundaryContext are defined in types/operations.ts.
 // They are parameters of line-index functions.

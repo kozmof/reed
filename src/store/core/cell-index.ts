@@ -81,7 +81,7 @@ export interface VisibleRow {
 }
 
 /** A row and where its text lies, without the LF. */
-interface Row {
+export interface TableRow {
   readonly row: number;
   readonly start: number;
   readonly end: number;
@@ -126,7 +126,7 @@ function cellBoundaries(
   return boundaries;
 }
 
-function* rowsBetween(state: DocumentState, first: number, last: number): Generator<Row> {
+function* rowsBetween(state: DocumentState, first: number, last: number): Generator<TableRow> {
   const lines = iterateLineRange(state.lineIndex.root, first, last);
   for (const { node, lineNumber, startOffset } of lines) {
     // Only the line after the last LF is empty. It is not a row.
@@ -142,20 +142,21 @@ function* rowsBetween(state: DocumentState, first: number, last: number): Genera
   }
 }
 
-function rowAt(state: DocumentState, row: number): Row | null {
+/** Row `row`, or null when there is none. */
+export function rowOfTable(state: DocumentState, row: number): TableRow | null {
   if (!Number.isInteger(row) || row < 0) return null;
   for (const found of rowsBetween(state, row, row)) return found;
   return null;
 }
 
-const cellCount = ({ delimiters }: Row): number => delimiters.length + 1;
-const cellStart = ({ start, delimiters }: Row, col: number): number =>
+const cellCount = ({ delimiters }: TableRow): number => delimiters.length + 1;
+const cellStart = ({ start, delimiters }: TableRow, col: number): number =>
   col === 0 ? start : start + delimiters[col - 1]! + 1;
-const cellEnd = (row: Row, col: number): number =>
+const cellEnd = (row: TableRow, col: number): number =>
   col === row.delimiters.length ? row.end : row.start + row.delimiters[col]!;
 
 /** Whether the row is a whole line of the file, as far as the loaded chunks tell. */
-const isComplete = (state: DocumentState, row: Row): boolean =>
+const isComplete = (state: DocumentState, row: TableRow): boolean =>
   isWholeFileLine(state, row.start, row.lineEnd);
 
 export function getRowCount(state: DocumentState): RowCount {
@@ -168,17 +169,17 @@ export function getRowCount(state: DocumentState): RowCount {
 /** The columns of a table. Without a table record, the cells of the first row, or 0. */
 export function getColumnCount(state: DocumentState): number {
   if (state.table !== undefined) return state.table.visibleColumns.length;
-  const first = rowAt(state, 0);
+  const first = rowOfTable(state, 0);
   return first === null ? 0 : cellCount(first);
 }
 
 export function getCellCount(state: DocumentState, row: number): CellCount | null {
-  const found = rowAt(state, row);
+  const found = rowOfTable(state, row);
   return found && Object.freeze({ count: cellCount(found), complete: isComplete(state, found) });
 }
 
 export function getCellRange(state: DocumentState, row: number, col: number): CellRange | null {
-  const found = rowAt(state, row);
+  const found = rowOfTable(state, row);
   if (found === null || !(Number.isInteger(col) && col >= 0 && col < cellCount(found))) return null;
   return Object.freeze({
     start: byteOffset(cellStart(found, col)),
@@ -197,7 +198,7 @@ export function findCellAtPosition(
 ): CellLocation | null {
   if (!(position >= 0 && position <= state.pieceTable.totalLength)) return null;
   const line = findLineAtPosition(state.lineIndex.root, position);
-  const row = line && rowAt(state, line.lineNumber);
+  const row = line && rowOfTable(state, line.lineNumber);
   if (row === null) return null;
   const col = lowerBound(row.delimiters, position - row.start);
   return Object.freeze({ row: row.row, col, offsetInCell: position - cellStart(row, col) });
@@ -218,7 +219,7 @@ export function getCellText(
   col: number,
   { decode = false }: CellTextOptions = {},
 ): string | null {
-  const found = rowAt(state, row);
+  const found = rowOfTable(state, row);
   if (found === null) return null;
   if (!(Number.isInteger(col) && col >= 0 && col < cellCount(found))) return "";
   const text = textBetween(state, cellStart(found, col), cellEnd(found, col));

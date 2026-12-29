@@ -27,11 +27,24 @@ import {
   getRawByte,
   pieceTableDelete,
 } from "../core/piece-table.js";
-import { LF } from "../core/cell-format.js";
-import { createTableState } from "../core/table-state.js";
+import { LF, TableFormatError } from "../core/cell-format.js";
+import { rebuildRows, type Rows } from "../core/row-rebuild.js";
+import {
+  createTableState,
+  fileRowsOfChunk,
+  isFileLayout,
+  pinsChunk,
+  withChunkColumns,
+} from "../core/table-state.js";
 import { tableChunkProblem, tableDeclarationProblem } from "./table-rules.js";
 import { hasAttentionForPiece } from "../core/attention.js";
-import { deriveLoadedChunks, keySpan, loadedChunkLengths } from "../core/chunk-anchor.js";
+import {
+  deriveLoadedChunks,
+  keySpan,
+  loadedByteLength,
+  putLoaded,
+  removeLoaded,
+} from "../core/chunk-anchor.js";
 import { declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
 import { deriveUnloadedLineCounts } from "../core/file-lines.js";
 import {
@@ -336,10 +349,12 @@ export function chunkLoadRejection(
   for (const { chunkIndex, data } of chunks) {
     if (seen.has(chunkIndex) || pieceTable.chunkMap.has(chunkIndex)) continue;
     seen.add(chunkIndex);
-    const problem =
-      chunkLoadProblem(pieceTable, chunkIndex, data.length) ??
-      tableChunkProblem(state, chunkIndex, unwrapReadonlyUint8Array(data));
+    const problem = chunkLoadProblem(pieceTable, chunkIndex, data.length);
     if (problem !== null) return problem;
+    if (state.table !== undefined) {
+      const rows = tableRowsToLoad(state, chunkIndex, unwrapReadonlyUint8Array(data));
+      if ("problem" in rows) return rows.problem;
+    }
   }
   return null;
 }
@@ -355,6 +370,8 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
   if (!state.pieceTable.chunked) return state;
   if (action.chunks.length === 0) return state;
 
+  const { table } = state;
+  const built = new Map<number, Rows>();
   const prepared: Array<{ chunkIndex: number; data: Uint8Array }> = [];
   const seen = new Set<number>();
   for (const chunk of action.chunks) {
@@ -364,8 +381,12 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
     // byte through its get trap.
     const data = new Uint8Array(unwrapReadonlyUint8Array(chunk.data));
     if (chunkLoadProblem(state.pieceTable, chunk.chunkIndex, data.length) !== null) return state;
-    if (state.table !== undefined) {
-      if (state.table.fileColumns === null || data[data.length - 1] !== LF) return state;
+    if (table !== undefined) {
+      const rows = tableRowsToLoad(state, chunk.chunkIndex, data);
+      if ("problem" in rows) return state;
+      built.set(chunk.chunkIndex, rows);
+      prepared.push({ chunkIndex: chunk.chunkIndex, data: rows.bytes });
+      continue;
     }
     prepared.push({ chunkIndex: chunk.chunkIndex, data });
   }
@@ -413,7 +434,6 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
       nextPieceID,
       nextExpectedChunk,
     });
-    const linesBefore = lineIndex.lineCount;
     lineIndex = repairChunkLines(
       lineIndex,
       next,
@@ -422,10 +442,6 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
       chunk.data.length,
       state.revision + prepared.length,
     );
-    // A chunk of a table holds whole rows, so every line it adds is a row.
-    if (state.table !== undefined && lineIndex.lineCount - linesBefore !== declaredLineCount) {
-      return state;
-    }
     pieceTable = next;
   }
   lineIndex = withUnloadedLineCounts(lineIndex, asReadonlyMap(unloadedCounts), unloadedLineCount);
@@ -442,8 +458,19 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
     prepared.map((chunk) => [chunk.chunkIndex, chunk.data.length] as const),
     [],
   );
+  if (pieceTable.baseLengths !== null) {
+    let { baseLengths } = pieceTable;
+    for (const { chunkIndex, data } of prepared) {
+      baseLengths = putLoaded(baseLengths, chunkIndex, data.length);
+    }
+    pieceTable = Object.freeze({ ...pieceTable, baseLengths });
+  }
 
   return withState(state, {
+    ...(table !== undefined &&
+      !isFileLayout(table, table.visibleColumns) && {
+        table: Object.freeze({ ...table, ...withChunkColumns(table, built, []) }),
+      }),
     revision: state.revision + prepared.length,
     pieceTable,
     lineIndex,
@@ -459,6 +486,29 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
   });
 }
 
+/**
+ * The rows of a chunk to load, with the columns the table has now, or why it does not
+ * load. Canonical rows always do (see `chunkFormatProblem` for the others).
+ */
+function tableRowsToLoad(
+  state: DocumentState,
+  chunkIndex: number,
+  data: Uint8Array,
+): Rows | { readonly problem: string } {
+  const problem = tableChunkProblem(state, chunkIndex, data);
+  if (problem !== null) return { problem };
+  const table = state.table!;
+  const rows = fileRowsOfChunk(table, chunkIndex, data);
+  if (isFileLayout(table, table.visibleColumns)) return rows;
+  try {
+    return rebuildRows(rows, table.visibleColumns);
+  } catch (error) {
+    if (error instanceof TableFormatError)
+      return { problem: `chunk ${chunkIndex}: ${error.message}` };
+    throw error;
+  }
+}
+
 type EvictableRange = { readonly start: ByteOffset; readonly end: ByteOffset } | null;
 
 /**
@@ -466,7 +516,7 @@ type EvictableRange = { readonly start: ByteOffset; readonly end: ByteOffset } |
  * being evicted, else null: it is not loaded, an attention is anchored to it,
  * or edits have split or touched it.
  */
-function evictableRange(state: DocumentState, chunkIndex: number): EvictableRange {
+export function evictableRange(state: DocumentState, chunkIndex: number): EvictableRange {
   const range = uneditedRange(state, chunkIndex);
   return range === null || hasAttentionAnchoredToChunk(state, chunkIndex) ? null : range;
 }
@@ -482,7 +532,8 @@ function evictableRange(state: DocumentState, chunkIndex: number): EvictableRang
 function uneditedRange(state: DocumentState, chunkIndex: number): EvictableRange {
   const chunkBytes = state.pieceTable.chunkMap.get(chunkIndex);
   if (chunkBytes === undefined) return null;
-  const { pieceTable } = state;
+  const { pieceTable, table } = state;
+  if (table !== undefined && pinsChunk(table, chunkIndex)) return null;
   const range = findPristineChunkRange(pieceTable.root, chunkIndex, chunkBytes.length);
   if (range === null) return null;
   if (pieceTable.rowAligned) {
@@ -492,6 +543,46 @@ function uneditedRange(state: DocumentState, chunkIndex: number): EvictableRange
     return start === 0 || getRawByte(pieceTable, byteOffset(start - 1)) === LF ? range : null;
   }
   return hasAddPieceTouchingRange(pieceTable.root, range.start, range.end) ? null : range;
+}
+
+/**
+ * Give chunk `chunkIndex`, which `evictableRange` accepts, other bytes with as many
+ * lines. The caller corrects the selection, revision, and base lengths.
+ */
+export function replaceChunkBytes(
+  state: DocumentState,
+  chunkIndex: number,
+  bytes: Uint8Array,
+): DocumentState {
+  const { pieceTable } = state;
+  const { chunkMap } = pieceTable;
+  const { start, end } = findPristineChunkRange(
+    pieceTable.root,
+    chunkIndex,
+    chunkMap.get(chunkIndex)!.length,
+  )!;
+  const removed = pieceTableDelete(pieceTable, start, end);
+  const id = pieceID(`p${removed.nextPieceID}`);
+  summarizeBytes(bytes);
+  const next = Object.freeze({
+    ...removed,
+    root: insertChunkPieceAt(removed.root, start, chunkIndex, bytes.length, id),
+    nextPieceID: removed.nextPieceID + 1,
+    totalLength: removed.totalLength + bytes.length,
+    chunkMap: asReadonlyMap(
+      PersistentMap.from(chunkMap).with(chunkIndex, asReadonlyUint8Array(bytes)),
+    ),
+  });
+  deriveLoadedChunks(chunkMap, next.chunkMap, [[chunkIndex, bytes.length]], [chunkIndex]);
+  const lineIndex = repairChunkLines(
+    state.lineIndex,
+    next,
+    start,
+    end,
+    bytes.length,
+    state.revision + 1,
+  );
+  return withState(state, { pieceTable: next, lineIndex });
 }
 
 /**
@@ -580,7 +671,11 @@ function evictRange(
 ): DocumentState {
   const deleted = pieceTableDelete(state.pieceTable, range.start, range.end);
   const nextChunkMap = PersistentMap.from(state.pieceTable.chunkMap).without(chunkIndex);
-  const nextPieceTable = Object.freeze({ ...deleted, chunkMap: asReadonlyMap(nextChunkMap) });
+  const nextPieceTable = Object.freeze({
+    ...deleted,
+    chunkMap: asReadonlyMap(nextChunkMap),
+    baseLengths: removeLoaded(deleted.baseLengths, chunkIndex),
+  });
   deriveLoadedChunks(state.pieceTable.chunkMap, nextPieceTable.chunkMap, [], [chunkIndex]);
   const nextRevision = state.revision + 1;
   let lineIndex: LineIndexState = repairChunkLines(
@@ -611,17 +706,27 @@ function evictRange(
     );
   }
 
+  const { table } = state;
   return withState(state, {
     revision: nextRevision,
     pieceTable: nextPieceTable,
     lineIndex,
     history,
+    ...(table?.chunkColumns.has(chunkIndex) && {
+      table: Object.freeze({ ...table, ...withChunkColumns(table, new Map(), [chunkIndex]) }),
+    }),
   });
 }
 
-/** Total length of the loaded chunks, as they were loaded. O(1). */
-export function loadedChunkBytes(pieceTable: DocumentState["pieceTable"]): number {
-  return loadedChunkLengths(pieceTable)?.sum ?? 0;
+/**
+ * Total length of the loaded chunks, as they were loaded, and in a table the cells of
+ * hidden columns kept beside them. O(1).
+ */
+export function loadedChunkBytes({
+  pieceTable,
+  table,
+}: Pick<DocumentState, "pieceTable" | "table">): number {
+  return loadedByteLength(pieceTable) + (table?.hiddenChunkBytes ?? 0);
 }
 
 /**
@@ -630,13 +735,13 @@ export function loadedChunkBytes(pieceTable: DocumentState["pieceTable"]): numbe
  * it. O(1).
  */
 export function exceedsChunkLimits(
-  pieceTable: DocumentState["pieceTable"],
+  state: Pick<DocumentState, "pieceTable" | "table">,
   maxChunks: number,
   maxBytes: number | undefined,
 ): boolean {
   return (
-    pieceTable.chunkMap.size > maxChunks ||
-    (maxBytes !== undefined && loadedChunkBytes(pieceTable) > maxBytes)
+    state.pieceTable.chunkMap.size > maxChunks ||
+    (maxBytes !== undefined && loadedChunkBytes(state) > maxBytes)
   );
 }
 
@@ -659,7 +764,7 @@ export function exceedsChunkLimits(
 export function evictChunks(state: DocumentState, action: EvictChunksAction): DocumentState {
   const { maxLoaded, maxLoadedBytes } = action;
   let next = state;
-  const overLimit = () => exceedsChunkLimits(next.pieceTable, maxLoaded, maxLoadedBytes);
+  const overLimit = () => exceedsChunkLimits(next, maxLoaded, maxLoadedBytes);
   // History never decides under "pin", so only the other policies collect
   // the candidates whose eviction discards some. A chunk listed twice is
   // collected once. Remove each chunk from consideration after eviction.
