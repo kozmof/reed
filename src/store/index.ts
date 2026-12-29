@@ -189,6 +189,22 @@ export type { ChunkLoader, ChunkManagerConfig, ChunkManager } from "./features/c
 
 // Chunk planning
 export { planFixedChunks } from "./core/chunk-layout.js";
+export { planRowAlignedChunks } from "./features/row-plan.js";
+export type {
+  PlanRowAlignedChunksOptions,
+  RowAlignedPlan,
+  TableSource,
+} from "./features/row-plan.js";
+export type { TableSourceFormat } from "./features/row-converter.js";
+
+// Canonical form of a table
+export {
+  CELL_DELIMITER,
+  CELL_ESCAPE,
+  decodeCell,
+  encodeCell,
+  TableFormatError,
+} from "./core/cell-format.js";
 
 // Streaming document lifecycle
 export { createStreamingDocumentLoader } from "./features/streaming-loader.js";

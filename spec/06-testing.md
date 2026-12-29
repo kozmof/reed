@@ -44,6 +44,8 @@ Functional suites (`pnpm test`):
 - `src/store/features/chunk-metadata.test.ts`: DECLARE_CHUNK_METADATA and pre-declared line-count queries
 - `src/store/features/streaming-loader.test.ts`: `createStreamingDocumentLoader` viewport/prefetch lifecycle
 - `src/store/features/declared-layout.test.ts`: declared chunk layouts, their checkpoints, `planFixedChunks`, and the byte limit on loaded chunks
+- `src/store/core/cell-format.test.ts`: how cell values are written and read back
+- `src/store/features/row-plan.test.ts`: reading CSV and TSV into row-aligned chunks, checked against a naive reader
 - `src/store/core/file-lines.test.ts`: conversion between resident and file lines, checked against the rebuilt file
 - `src/store/features/chunk-stress.test.ts`: seeded randomized high-scale streaming stress (load/evict/reload consistency)
 - `src/store/features/chunk-history-offset.test.ts`: undo and redo, selection, and text placement across chunk loads and evictions. Also covers eviction policies, version 1 checkpoint migration, and seeded checks that loads and evictions preserve the full text.

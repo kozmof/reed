@@ -22,6 +22,7 @@ Additional flat runtime exports:
 - `createChunkManager`
 - `createStreamingDocumentLoader`
 - `planFixedChunks`
+- `planRowAlignedChunks`, `encodeCell`, `decodeCell`, `CELL_DELIMITER`, `CELL_ESCAPE`, and `TableFormatError` (see [tables](12-tables.md))
 - `createReconciliationScheduler`
 
 Not present in current codebase:

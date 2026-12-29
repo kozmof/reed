@@ -477,10 +477,14 @@ const plan = await planRowAlignedChunks(source, targetChunkSize, { from: "csv" }
 // plan.transform : (chunkIndex, bytes) => canonical bytes
 // plan.sourceRanges : where each chunk sits in the original file (start and end bytes)
 // plan.invalidSequences : number of invalid UTF-8 sequences replaced with U+FFFD
+// plan.unclosedQuote : whether the file ends inside quotes
+// plan.totalFileSize : bytes in all the converted chunks together
 ```
 
 - One pass over the file plans row-aligned chunks (§A.8), computes the column count, and computes normalized byte lengths.
 - The conversion unquotes CSV, escapes LF, CR, US, and DLE inside values, turns CRLF and lone CR line terminators into LF, adds an LF to a last row that lacks one, and pads rows with fewer than C cells with empty cells. It removes a BOM at the start of the file (Excel adds one to CSV) and replaces invalid UTF-8 sequences with U+FFFD.
+- TSV uses the same quoting as CSV, as Excel writes it. Without quotes, `exportTable` could not write a value that holds a tab or a line break. `"canonical"` text is checked and never repaired.
+- The target size counts converted bytes before padding, because the column count is known only at the end of the file.
 - The input is UTF-8. The app converts files in other encodings, such as Shift_JIS, to UTF-8 before passing them in. If `plan.invalidSequences` is not 0, the encoding may be wrong, so the app can warn before opening the file.
 - With row-aligned chunks and C known, the conversion is self-contained per chunk. No normalized copy of the whole file is needed; each chunk can be converted when `loadChunk` is called.
 - **Three length layers**: do not confuse these.

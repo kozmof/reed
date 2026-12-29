@@ -137,9 +137,9 @@ Core changes
 
 Canonical form and conversion
 
-- [ ] Add the delimiter constants and the encode and decode functions (§A.2.2)
-- [ ] Add `planRowAlignedChunks` (§A.2.4)
-- [ ] Add `exportTable` (§A.2.4)
+- [x] Add the delimiter constants and the encode and decode functions (§A.2.2)
+- [x] Add `planRowAlignedChunks` (§A.2.4)
+- [ ] Add `exportTable` (§A.2.4), once recorded column operations exist
 
 Cell index and reads
 
