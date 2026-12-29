@@ -41,7 +41,13 @@ import type {
   TableOperation,
   TableState,
 } from "../../types/table.js";
-import { attentionEndsWithin, placeAttentionEnds, type AttentionEnds } from "../core/attention.js";
+import {
+  attentionEndsTouched,
+  placeAttentionEnds,
+  type AttentionEnds,
+  type PlacedEnds,
+} from "../core/attention.js";
+import { partitionPoint } from "../core/binary-search.js";
 import { rowOfTable, type TableRow } from "../core/cell-index.js";
 import {
   canonicalFormProblem,
@@ -53,6 +59,7 @@ import {
 } from "../core/cell-format.js";
 import { asFittedKey, byteKey, loadedSumAtOrBelow } from "../core/chunk-anchor.js";
 import { decodedCharLength } from "../core/decoded-metrics.js";
+import { PersistentMap } from "../core/persistent-map.js";
 import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
 import { changeLineLengthsLazy, type LineLengthChange } from "../core/line-index.js";
 import {
@@ -75,6 +82,7 @@ import { withState } from "../core/state.js";
 import {
   baseChunkLengths,
   blockOfRow,
+  carryBlockIndex,
   cellKey,
   columnNumber,
   fileRowsOfBlock,
@@ -92,7 +100,10 @@ import {
   rowAfter,
   rowKey,
   rowsOfBlock,
+  segmentPlace,
+  segmentsOfRows,
   tableOf,
+  toggleBlockIndex,
   withChunkColumns,
 } from "../core/table-state.js";
 import { evictableRange, replaceChunkBytes } from "./chunk-actions.js";
@@ -154,12 +165,15 @@ type EditedPart = "cell" | "rows" | "cells-before" | "cells-after";
  * Between two cells it can be either's. The start of a range goes with the text after
  * it, and the end with the text before it, except that an end next to an empty cell is
  * in that cell. An end in cells that go away moves to the cells that stay.
+ *
+ * `start` and `end` are null when they are not in the edit.
  */
 function placeEnds(
   { pieceTable }: DocumentState,
   { start: from, end: to, bytes, part }: CellTextEdit,
-  { id, start, end }: AttentionEnds,
-) {
+  start: number | null,
+  end: number | null,
+): Omit<PlacedEnds, "id"> {
   const after = from + bytes.length;
   const isBreak = (offset: number, ...breaks: number[]) =>
     offset < 0 || breaks.includes(getRawByte(pieceTable, byteOffset(offset)));
@@ -190,20 +204,95 @@ function placeEnds(
   if (start !== null && end !== null && start <= end && newEnd! < newStart!) {
     newStart = newEnd = from;
   }
-  // The start of a row can be the start of a chunk, which has to stay in memory then.
-  return { id, start: newStart, end: newEnd, startFollows: atRowStart, endFollows: !isRange };
+  // A missing chunk can load in front of a row. An end that is still in the row, or that
+  // meets the start, stays with it as the start does.
+  const isEmpty = start !== null && end !== null && newStart === newEnd;
+  const staysInCell = part === "cell" && end !== null && end > from && newEnd === from;
+  return {
+    start: newStart,
+    end: newEnd,
+    startFollows: atRowStart,
+    endFollows: atRowStart && (isEmpty || staysInCell),
+  };
+}
+
+/**
+ * Where `ends` go when `edits`, in ascending order, change the text of `state`. The
+ * result is that of making the edits one at a time from the last to the first.
+ */
+function moveEnds(
+  state: DocumentState,
+  edits: readonly CellTextEdit[],
+  ends: readonly AttentionEnds[],
+): readonly PlacedEnds[] {
+  // shifts[i] is how far the edits before edit i move what follows them.
+  const shifts = [0];
+  for (const { start, end, bytes } of edits) {
+    shifts.push(shifts.at(-1)! + bytes.length - (end - start));
+  }
+  const editsUpTo = (offset: number) =>
+    partitionPoint(edits.length, (i) => edits[i]!.start <= offset);
+  return ends.map(({ id, ...ends }) => {
+    let { start, end } = ends;
+    let startFollows = false;
+    let endFollows = false;
+    // How many edits are still to move each end.
+    let startEdits = start === null ? 0 : editsUpTo(start);
+    let endEdits = end === null ? 0 : editsUpTo(end);
+    // Edits on both sides of an empty cell are at one offset, and an end that leaves
+    // the cells of an edit goes one byte back.
+    const near = new Set<number>();
+    for (const [offset, count] of [
+      [start, startEdits],
+      [end, endEdits],
+    ] as const) {
+      for (let i = count - 1; i >= 0 && edits[i]!.end >= offset! - 1; i--) near.add(i);
+    }
+    for (const i of [...near].sort((a, b) => b - a)) {
+      const edit = edits[i]!;
+      const isIn = (offset: number | null) =>
+        offset !== null && offset >= edit.start && offset <= edit.end;
+      const movesStart = isIn(start);
+      const movesEnd = isIn(end);
+      if (!movesStart && !movesEnd) continue;
+      const placed = placeEnds(state, edit, movesStart ? start : null, movesEnd ? end : null);
+      if (movesStart) {
+        ({ start, startFollows } = placed);
+        startEdits = i;
+      }
+      if (movesEnd) {
+        ({ end, endFollows } = placed);
+        endEdits = i;
+      }
+    }
+    return {
+      id,
+      start: start === null ? null : start + shifts[startEdits]!,
+      end: end === null ? null : end + shifts[endEdits]!,
+      startFollows,
+      endFollows,
+    };
+  });
+}
+
+/** `next`, which `edits` made of `state`, with the attentions of `state` on their cells. */
+function withAttentionsMoved(
+  state: DocumentState,
+  next: DocumentState,
+  edits: readonly CellTextEdit[],
+): DocumentState {
+  const ends = attentionEndsTouched(state.attention, state.pieceTable.root, edits);
+  if (ends.length === 0) return next;
+  const placed = moveEnds(state, edits, ends);
+  const attention = placeAttentionEnds(next.attention, next.pieceTable.root, placed);
+  return attention === next.attention ? next : withState(next, { attention });
 }
 
 /** Replace [start, end) with `bytes`, which can hold whole rows. */
 function splice(state: DocumentState, edit: CellTextEdit): DocumentState {
   const { start, end, bytes } = edit;
   if (start === end && bytes.length === 0) return state;
-  const ends = attentionEndsWithin(state.attention, state.pieceTable.root, start, end);
-  const next = spliceText(state, edit);
-  if (ends.length === 0) return next;
-  const placed = ends.map((each) => placeEnds(state, edit, each));
-  const attention = placeAttentionEnds(next.attention, next.pieceTable.root, placed);
-  return attention === next.attention ? next : withState(next, { attention });
+  return withAttentionsMoved(state, spliceText(state, edit), [edit]);
 }
 
 function spliceText(state: DocumentState, { start, end, bytes, key }: CellTextEdit): DocumentState {
@@ -228,12 +317,8 @@ function spliceText(state: DocumentState, { start, end, bytes, key }: CellTextEd
 
 /** Apply `edits`, in ascending order, none of which adds or removes a line break. */
 function editCells(state: DocumentState, edits: readonly CellTextEdit[]): DocumentState {
-  const { pieceTable, lineIndex, attention } = state;
+  const { pieceTable, lineIndex } = state;
   if (edits.length === 0) return state;
-  if (attention.attentions.size > 0 || pieceTable.root === null) {
-    // Attention points move with each edit. Going backward keeps earlier offsets.
-    return edits.reduceRight(splice, state);
-  }
   const inserted = new Uint8Array(edits.reduce((sum, { bytes }) => sum + bytes.length, 0));
   const tableEdits: PieceTableEdit[] = [];
   const lineChanges: LineLengthChange[] = [];
@@ -250,10 +335,11 @@ function editCells(state: DocumentState, edits: readonly CellTextEdit[]): Docume
       charDelta: decodedCharLength(bytes) - decodedCharLength(removed),
     });
   }
-  return withState(state, {
+  const next = withState(state, {
     pieceTable: pieceTableApplyEdits(pieceTable, tableEdits, inserted),
     lineIndex: changeLineLengthsLazy(lineIndex, lineChanges),
   });
+  return withAttentionsMoved(state, next, edits);
 }
 
 // =============================================================================
@@ -364,13 +450,18 @@ interface Step {
   readonly keptBytes: number;
 }
 
+/** The operations of a table with `operation` added or replaced. O(log n). */
+const withOperation = ({ operations }: TableState, operation: TableOperation) =>
+  asReadonlyMap(PersistentMap.from(operations).with(operation.id, Object.freeze(operation)));
+
 /** Revert operation `id`, or bring it back, and change the text accordingly. */
 function toggleOperation(state: DocumentState, id: string): Step {
   const table = tableOf(state);
   const operation = table.operations.get(id)!;
-  const operations = new Map(table.operations);
-  operations.set(id, Object.freeze({ ...operation, reverted: !operation.reverted }));
-  const next = { ...table, operations: asReadonlyMap(operations) };
+  const next = {
+    ...table,
+    operations: withOperation(table, { ...operation, reverted: !operation.reverted }),
+  };
   return operation.columns.length > 0
     ? toggleColumns(state, next)
     : toggleRows(state, next, operation);
@@ -387,22 +478,30 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
   const columns = table.visibleColumns;
   const hidden = new HiddenEditor(table);
   const deltas: (readonly [number, number])[] = [];
-  const blocks = new Set(operation.rows.map(({ first }) => blockOfRow(state, first)!));
+  const blocks = new Map<number, Set<number>>();
+  for (const range of operation.rows) {
+    const block = blockOfRow(state, range.first)!;
+    const segments = blocks.get(block) ?? new Set();
+    blocks.set(block, segments);
+    for (const segment of segmentsOfRows(state, block, range)) segments.add(segment);
+  }
   let text = state;
   // From the last block to the first, so each edit leaves earlier rows in place.
-  for (const block of [...blocks].sort((a, b) => b - a)) {
+  const toggled = new Map<number, readonly number[]>();
+  for (const [block, segments] of [...blocks].sort(([a], [b]) => b - a)) {
     const key = keyOfBlock(state.pieceTable, block);
     const fileRows = fileRowsReader(state, block);
     const changed: { segment: RowSegment; line: number; show: boolean }[] = [];
-    let line = firstLineOfBlock(state, block);
-    for (const segment of rowsOfBlock(state, block)) {
-      if (!isResident(state, segment)) continue;
-      const { first, count, deletedBy } = segment;
-      const visible = isVisible(table, first, deletedBy);
-      const show = isVisible(next, first, deletedBy);
-      if (visible !== show) changed.push({ segment, line, show });
-      if (visible) line += count;
+    const firstLine = firstLineOfBlock(state, block);
+    const switched: number[] = [];
+    for (const at of [...segments].sort((a, b) => a - b)) {
+      const { rows, visible, resident, linesBefore } = segmentPlace(state, block, at);
+      const show = isVisible(next, rows.first, rows.deletedBy);
+      if (visible === show) continue;
+      switched.push(at);
+      if (resident) changed.push({ segment: rows, line: firstLine + linesBefore, show });
     }
+    toggled.set(block, switched);
     let delta = 0;
     for (const { segment, line, show } of changed.reverse()) {
       const { first, count } = segment;
@@ -439,8 +538,10 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
     }
     if (delta !== 0) deltas.unshift([key, delta]);
   }
+  const result = withTable(text, { ...next, hidden: hidden.finish() });
+  for (const [block, segments] of toggled) toggleBlockIndex(state, result, block, segments);
   return {
-    state: withTable(text, { ...next, hidden: hidden.finish() }),
+    state: result,
     keyDeltas: Object.freeze(deltas),
     keptBytes: Math.max(0, hidden.kept),
   };
@@ -673,11 +774,15 @@ function rebuildChunks(
 // Recording operations
 // =============================================================================
 
-/** Add an operation that is not applied yet, for `toggleOperation` to apply. */
+/**
+ * Add an operation that is not applied yet, for `toggleOperation` to apply. It changed
+ * the rows of `blocks`.
+ */
 function addOperation(
   state: DocumentState,
   operation: Omit<TableOperation, "reverted" | "id"> & { readonly id: string },
   table: Partial<TableState>,
+  blocks: Iterable<number> = [],
 ): TableDocument {
   const { operations } = tableOf(state);
   const { id } = operation;
@@ -685,15 +790,18 @@ function addOperation(
     throw new RangeError(`an operation needs an id without control characters: ${String(id)}`);
   }
   if (operations.has(id)) throw new RangeError(`operation ${id} exists already`);
-  const added = new Map(operations);
-  added.set(id, Object.freeze({ ...operation, reverted: true }));
-  return withTable(state, { ...table, operations: asReadonlyMap(added) });
+  const next = withTable(state, {
+    ...table,
+    operations: withOperation(tableOf(state), { ...operation, reverted: true }),
+  });
+  for (const block of blocks) carryBlockIndex(state, next, block);
+  return next;
 }
 
-/** `state` with the rows of `block` in `segments`. */
+/** `state` with the rows of `block` in `segments`, which are frozen. */
 function withBlock({ blocks }: TableState, block: number, segments: readonly RowSegment[]) {
   const next = new Map(blocks);
-  next.set(block, Object.freeze(segments.map((segment) => Object.freeze(segment))));
+  next.set(block, Object.freeze(segments));
   return { blocks: asReadonlyMap(next) };
 }
 
@@ -759,15 +867,19 @@ function insertRows(state: DocumentState, change: RowInsertChange): TableDocumen
   }
 
   const segments = [...rowsOfBlock(state, block)];
-  const inserted: RowSegment = { first: [id, 0], count: rows.length, deletedBy: [] };
+  const frozen = (first: RowRef, count: number, deletedBy: readonly string[]): RowSegment =>
+    Object.freeze({ first: rowAfter(first, 0), count, deletedBy });
+  const inserted = frozen([id, 0], rows.length, Object.freeze([]));
   const split = segments[at];
   if (offset > 0 && split !== undefined) {
     const { first, count, deletedBy } = split;
-    segments.splice(at, 1, { first, count: offset, deletedBy }, inserted, {
-      first: rowAfter(first, offset),
-      count: count - offset,
-      deletedBy,
-    });
+    segments.splice(
+      at,
+      1,
+      frozen(first, offset, deletedBy),
+      inserted,
+      frozen(rowAfter(first, offset), count - offset, deletedBy),
+    );
   } else segments.splice(at, 0, inserted);
 
   // The values go in as values of hidden rows, which showing the rows takes out.
@@ -797,6 +909,7 @@ function insertRows(state: DocumentState, change: RowInsertChange): TableDocumen
       columns: [],
     },
     { ...withBlock(table, block, segments), hidden: hidden.finish() },
+    [block],
   );
 }
 
@@ -866,6 +979,7 @@ function deleteRows(state: DocumentState, { id, rows }: RowDeleteChange): TableD
     state,
     { id, block: 0, rows: Object.freeze(rows.map(copyRange)), columns: [] },
     { blocks: asReadonlyMap(blocks) },
+    byBlock.keys(),
   );
 }
 

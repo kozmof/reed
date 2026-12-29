@@ -28,7 +28,11 @@ import { rebuildLineIndex, getLineStartOffset, getCharStartOffset } from "../cor
 import { reconcileViewport } from "../core/reconcile.js";
 import { getText } from "../core/piece-table.js";
 import type { LineIndexState } from "../../types/state.js";
-import { generateLargeContent, makeDeterministicRng } from "../../../test-utils/large-content.js";
+import {
+  generateLargeContent,
+  makeDeterministicRng,
+  randomInt,
+} from "../../../test-utils/large-content.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -933,6 +937,35 @@ describe("Attentions and tables", () => {
     }, ITERS);
     assertPerf(`insert × ${ITERS}, ${count} attentions`, ms, 3_000, ITERS);
     expect(store.getSnapshot().attention.attentions.size).toBe(count);
+    store.dispose();
+  });
+
+  it.each([1, 2_000])("changes the columns of 50 000 rows with %i attentions", (count) => {
+    const rows = 50_000;
+    const store = createDocumentStore({ content: "aa\u001fbb\n".repeat(rows), table: {} });
+    for (let i = 0; i < count; i++) {
+      const start = i * 24 + 3;
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 2)));
+    }
+    const insertMs = bench(() => store.table.insertColumn(1, { value: "N" }));
+    assertPerf(`insert a column, ${count} attentions`, insertMs, 1_500);
+    const undoMs = bench(() => void store.dispatch(DocumentActions.undo()));
+    assertPerf(`undo it, ${count} attentions`, undoMs, 1_500);
+    const cells = Array.from({ length: rows }, () => ["x"]);
+    const pasteMs = bench(() => store.table.pasteCells(0, 0, cells));
+    assertPerf(`paste ${rows} cells, ${count} attentions`, pasteMs, 2_000);
+    store.dispose();
+  });
+
+  it("inserts 5 000 rows one at a time", () => {
+    const rows = 50_000;
+    const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });
+    const rng = makeDeterministicRng(7);
+    const ms = bench(() => {
+      for (let i = 0; i < 5_000; i++) store.table.insertRow(randomInt(rng, 0, rows - 1), ["x"]);
+    });
+    assertPerf("insert × 5000 at scattered rows", ms, 7_500, 5_000);
+    expect(query.getRowCount(store.getSnapshot()).resident).toBe(rows + 5_000);
     store.dispose();
   });
 

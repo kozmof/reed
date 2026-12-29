@@ -1126,6 +1126,89 @@ describe("the selection", () => {
     // The caret waits in front of its row.
     expect(store.getSnapshot().selection.ranges[0].head).toBe(4);
   });
+
+  describe("next to chunks that are not loaded", () => {
+    type Step = (opened: ReturnType<typeof chunkedTable>) => void;
+    const undo: Step = ({ store }) => store.dispatch(DocumentActions.undo());
+    const steps: [string, Step][] = [
+      ["setting a cell", ({ table }) => table.setCell(0, 0, "Zz")],
+      ["inserting a column", ({ table }) => table.insertColumn(2)],
+      ["inserting a row", ({ table }) => table.insertRow(0, ["x", "y"])],
+      ["undo", (opened) => (opened.table.insertColumn(0), undo(opened))],
+      [
+        "undo and redo",
+        (opened) => {
+          opened.table.deleteColumn(0);
+          undo(opened);
+          opened.store.dispatch(DocumentActions.redo());
+        },
+      ],
+    ];
+    /** The selection as rows of the file, or "end". */
+    const rowsOf = ({ store }: { store: Store }) => {
+      const state = store.getSnapshot();
+      const { anchor, head } = state.selection.ranges[0];
+      return [anchor, head].map((offset) => {
+        const at = query.findCellAtPosition(state, offset);
+        return at === null ? "end" : query.toFileLine(state, at.row)!.startLine;
+      });
+    };
+    const open = (anchor: number, head: number, evicted: readonly number[]) => {
+      const opened = chunkedTable([
+        parse("a|b c|d"),
+        parse("e|f g|h"),
+        parse("i|j k|l"),
+        parse("m|n o|p"),
+      ]);
+      for (let chunk = 0; chunk < 4; chunk++) opened.subject.load(chunk);
+      opened.store.dispatch(
+        DocumentActions.setSelection([{ anchor: byteOffset(anchor), head: byteOffset(head) }]),
+      );
+      for (const chunk of evicted) expect(opened.subject.evict(chunk)).toBe(true);
+      return opened;
+    };
+
+    it.each(steps)("stays there after %s", (_, step) => {
+      for (const [anchor, head, evicted] of [
+        // A caret in a chunk that left, alone, with others, and at the end of the file.
+        [12, 12, [1]],
+        [12, 12, [1, 2]],
+        [20, 20, [1, 2]],
+        [28, 28, [3]],
+        [32, 32, [3]],
+        [32, 32, [2, 3]],
+        // Ranges that end or start where a chunk was.
+        [0, 8, [1]],
+        [0, 16, [1]],
+        [16, 24, [1]],
+        [8, 24, [1]],
+        [20, 0, [1, 2]],
+      ] as const) {
+        const moved = open(anchor, head, evicted);
+        const still = open(anchor, head, evicted);
+        step(moved);
+        // The selection that a checkpoint keeps has the same place.
+        const copy = reopened(moved.store);
+        for (const chunk of evicted) {
+          moved.subject.load(chunk);
+          still.subject.load(chunk);
+        }
+        const added = query.getRowCount(moved.store.getSnapshot()).resident - 8;
+        expect(rowsOf(moved)).toEqual(
+          rowsOf(still).map((row) => (typeof row === "number" ? row + added : row)),
+        );
+        expect(copy.getSnapshot().selection.ranges).toHaveLength(1);
+      }
+    });
+
+    it("is where it was when every chunk is evicted", () => {
+      const opened = open(20, 20, [0, 1, 2, 3]);
+      opened.table.insertColumn(0);
+      undo(opened);
+      for (let chunk = 0; chunk < 4; chunk++) opened.subject.load(chunk);
+      expect(rowsOf(opened)).toEqual([4, 4]);
+    });
+  });
 });
 
 describe("attention", () => {
@@ -1205,6 +1288,19 @@ describe("attention", () => {
       }
       expect(marksOf(reopened(store))).toEqual([done]);
     }
+  });
+
+  it("stays on a cleared cell when a chunk loads in front of its row", () => {
+    const { store, subject, table } = chunkedTable([parse("a|b"), parse("c|d"), parse("e|f")]);
+    subject.load(0);
+    subject.load(2);
+    store.dispatch(DocumentActions.createAttention(byteOffset(4), byteOffset(5)));
+    expect(marksOf(store)).toEqual(["e"]);
+    table.setCell(1, 0, "");
+    subject.load(1);
+    expect(marksOf(store)).toEqual([""]);
+    table.setCell(2, 0, "new");
+    expect(marksOf(store)).toEqual(["new"]);
   });
 
   it("stays on its text when cells around it change", () => {

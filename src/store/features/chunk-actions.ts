@@ -38,7 +38,7 @@ import {
 } from "../core/table-state.js";
 import { tableChunkProblem, tableDeclarationProblem } from "./table-rules.js";
 import {
-  attentionEndsWithin,
+  attentionEndsTouched,
   hasAttentionForPiece,
   placeAttentionEnds,
 } from "../core/attention.js";
@@ -635,10 +635,10 @@ export function replaceChunkBytes(
   const attention = placeAttentionEnds(
     state.attention,
     next.root,
-    attentionEndsWithin(state.attention, pieceTable.root, end, end).map((ends) => ({
+    attentionEndsTouched(state.attention, pieceTable.root, [{ start: end, end }]).map((ends) => ({
       id: ends.id,
-      start: ends.start === null ? null : newEnd,
-      end: ends.end === null ? null : newEnd,
+      start: ends.start === end ? newEnd : null,
+      end: ends.end === end ? newEnd : null,
       startFollows: false,
       endFollows: false,
     })),

@@ -16,6 +16,7 @@ import type {
   ChunkColumns,
   ColumnRef,
   HiddenValues,
+  RowRange,
   RowRef,
   RowSegment,
   TableColumn,
@@ -157,7 +158,9 @@ export function rowsOfBlock({ table, pieceTable }: TableDocumentParts, block: nu
     ? (pieceTable.chunkMetadata.get(block)?.lineCount ?? 0)
     : table!.fileRows;
   const rows: readonly RowSegment[] =
-    count > 0 ? [{ first: [block, 0], count, deletedBy: [] }] : [];
+    count > 0
+      ? [Object.freeze({ first: rowAfter([block, 0], 0), count, deletedBy: Object.freeze([]) })]
+      : [];
   return rows;
 }
 
@@ -194,57 +197,236 @@ export interface RowPlace {
   readonly linesBefore: number;
 }
 
-/** A segment of a block, and the rows of the block before it (see `RowPlace`). */
-interface SegmentPlace {
-  readonly rows: RowSegment;
-  readonly segment: number;
-  readonly visible: boolean;
-  readonly resident: boolean;
-  readonly visibleBefore: number;
-  readonly linesBefore: number;
-}
-
-/** The segments of a block, for finding a row by its name or its line. */
+/**
+ * The segments of a block, for finding a row by its name or its line. The sums have one
+ * more item than there are segments. Item `i` counts rows before segment `i`, so a
+ * segment none of whose rows count has the same number as the next one. Plain numbers
+ * are quick to carry over to the next state, whatever the number of segments.
+ */
 interface BlockIndex {
   /** What the index depends on besides the segments. */
   readonly operations: TableState["operations"];
   readonly loaded: boolean;
-  /** By where their rows come from. Rows of one source keep their order. */
-  readonly bySource: ReadonlyMap<string | number, readonly SegmentPlace[]>;
-  /** Those whose rows have lines. */
-  readonly shown: readonly SegmentPlace[];
+  readonly segments: readonly RowSegment[];
+  /** 1 for a segment that nothing hides. */
+  readonly visible: Uint8Array;
+  readonly visibleBefore: Float64Array;
+  /** Rows that have a line. */
+  readonly linesBefore: Float64Array;
+  /** Rows of the file, which a block holds in order and without gaps. */
+  readonly fileRowsBefore: Float64Array;
+  /** Segments [from, to) are new since the index that this one was made from. */
+  readonly added: readonly [from: number, to: number];
+  /** Segments of inserted rows by operation. Made when it is first needed. */
+  inserted: ReadonlyMap<string, readonly number[]> | null;
 }
 
 const blockIndexes = new WeakMap<readonly RowSegment[], BlockIndex>();
 
+const isLoaded = ({ pieceTable }: TableDocumentParts, block: number): boolean =>
+  !pieceTable.chunked || pieceTable.chunkMap.has(block);
+
+/** `before` as sums for `length` segments, when segments [from, to) are new. */
+function carrySums(
+  before: Float64Array,
+  length: number,
+  [from, to]: BlockIndex["added"],
+  rowsOf: (segment: number) => number,
+): Float64Array {
+  const sums = new Float64Array(length + 1);
+  sums.set(before.subarray(0, from + 1));
+  for (let i = from; i < to; i++) sums[i + 1] = sums[i]! + rowsOf(i);
+  const shift = before.length - sums.length;
+  const change = sums[to]! - before[to + shift]!;
+  for (let i = to + 1; i <= length; i++) sums[i] = before[i + shift]! + change;
+  return sums;
+}
+
+const NO_SUMS = new Float64Array(1);
+
+/**
+ * Index the segments of `block`. Takes over what `before`, its index in an earlier
+ * state with the same visible operations, says about segments that are still there.
+ */
+function buildBlockIndex(
+  state: TableDocumentParts,
+  block: number,
+  before?: BlockIndex,
+): BlockIndex {
+  const table = state.table!;
+  const loaded = isLoaded(state, block);
+  const segments = rowsOfBlock(state, block);
+  const known = before?.loaded === loaded ? before : undefined;
+  const old = known?.segments ?? [];
+  const shorter = Math.min(old.length, segments.length);
+  let from = 0;
+  while (from < shorter && old[from] === segments[from]) from++;
+  let kept = 0;
+  while (
+    kept < shorter - from &&
+    old[old.length - 1 - kept] === segments[segments.length - 1 - kept]
+  ) {
+    kept++;
+  }
+  const to = segments.length - kept;
+  const added = [from, to] as const;
+
+  const visible = new Uint8Array(segments.length);
+  if (known !== undefined) {
+    visible.set(known.visible.subarray(0, from));
+    visible.set(known.visible.subarray(old.length - kept), to);
+  }
+  for (let i = from; i < to; i++) {
+    const { first, deletedBy } = segments[i]!;
+    if (isVisible(table, first, deletedBy)) visible[i] = 1;
+  }
+  const isOfFile = (i: number) => typeof segments[i]!.first[0] === "number";
+  const sums = (
+    which: "visibleBefore" | "linesBefore" | "fileRowsBefore",
+    counts: typeof isOfFile,
+  ) =>
+    carrySums(known?.[which] ?? NO_SUMS, segments.length, added, (i) =>
+      counts(i) ? segments[i]!.count : 0,
+    );
+  const visibleBefore = sums("visibleBefore", (i) => visible[i] === 1);
+  return {
+    operations: table.operations,
+    loaded,
+    segments,
+    visible,
+    visibleBefore,
+    linesBefore: loaded
+      ? visibleBefore
+      : sums("linesBefore", (i) => visible[i] === 1 && !isOfFile(i)),
+    fileRowsBefore: sums("fileRowsBefore", isOfFile),
+    added,
+    inserted: null,
+  };
+}
+
 /** O(s) in the segments of the block when the table changed since the last call. */
 function indexOfBlock(state: TableDocumentParts, block: number): BlockIndex {
-  const { chunked, chunkMap } = state.pieceTable;
   const { operations, blocks } = state.table!;
-  const loaded = !chunked || chunkMap.has(block);
   const segments = rowsOfBlock(state, block);
   const known = blockIndexes.get(segments);
-  if (known?.operations === operations && known.loaded === loaded) return known;
-  const bySource = new Map<string | number, SegmentPlace[]>();
-  const shown: SegmentPlace[] = [];
-  let visibleBefore = 0;
-  let linesBefore = 0;
-  segments.forEach((rows, segment) => {
-    const { first, count, deletedBy } = rows;
-    const visible = isVisible(state.table!, first, deletedBy);
-    const resident = isResident(state, rows);
-    const place = { rows, segment, visible, resident, visibleBefore, linesBefore };
-    const places = bySource.get(first[0]);
-    if (places === undefined) bySource.set(first[0], [place]);
-    else places.push(place);
-    if (visible) visibleBefore += count;
-    if (!visible || !resident) return;
-    shown.push(place);
-    linesBefore += count;
-  });
-  const index = { operations, loaded, bySource, shown };
+  if (known?.operations === operations && known.loaded === isLoaded(state, block)) return known;
+  const index = buildBlockIndex(state, block);
   if (blocks.has(block)) blockIndexes.set(segments, index);
   return index;
+}
+
+/**
+ * Index `block` of `next` from its index in `state`, which differs in the segments of
+ * the block and in operations that change none of the others. This saves looking at
+ * every segment again after each operation.
+ */
+export function carryBlockIndex(
+  state: TableDocumentParts,
+  next: TableDocumentParts,
+  block: number,
+): void {
+  const index = buildBlockIndex(next, block, indexOfBlock(state, block));
+  blockIndexes.set(index.segments, index);
+}
+
+/**
+ * Index `block` of `next`, which has the segments it has in `state`. Only those at
+ * `toggled`, in ascending order, were shown or hidden.
+ */
+export function toggleBlockIndex(
+  state: TableDocumentParts,
+  next: TableDocumentParts,
+  block: number,
+  toggled: readonly number[],
+): void {
+  const before = indexOfBlock(state, block);
+  const { segments, loaded } = before;
+  const visible = before.visible.slice();
+  for (const segment of toggled) visible[segment] = 1 - visible[segment]!;
+  const sums = (old: Float64Array, hasLines: boolean): Float64Array => {
+    const result = old.slice();
+    let change = 0;
+    let next = 0;
+    for (let i = toggled[0] ?? segments.length; i < segments.length; i++) {
+      if (toggled[next] === i) {
+        next++;
+        const { first, count } = segments[i]!;
+        if (!hasLines || loaded || typeof first[0] === "string") {
+          change += visible[i] === 1 ? count : -count;
+        }
+      }
+      result[i + 1] = old[i + 1]! + change;
+    }
+    return result;
+  };
+  const visibleBefore = sums(before.visibleBefore, false);
+  blockIndexes.set(segments, {
+    ...before,
+    operations: next.table!.operations,
+    visible,
+    visibleBefore,
+    linesBefore: loaded ? visibleBefore : sums(before.linesBefore, true),
+  });
+}
+
+/** The segments of rows that operation `id` inserted, in the order of their rows. */
+function segmentsInsertedBy(
+  { table }: TableDocumentParts,
+  index: BlockIndex,
+  id: string,
+): readonly number[] {
+  const { segments, added } = index;
+  if (index.inserted === null) {
+    // The rows of a new operation are in one segment, which was just added.
+    for (let i = added[0]; i < added[1]; i++) {
+      const { first, count } = segments[i]!;
+      if (first[0] === id && count === table!.operations.get(id)!.rows[0]?.count) return [i];
+    }
+    const inserted = new Map<string, number[]>();
+    segments.forEach(({ first: [source] }, i) => {
+      if (typeof source === "number") return;
+      const found = inserted.get(source);
+      if (found === undefined) inserted.set(source, [i]);
+      else found.push(i);
+    });
+    index.inserted = inserted;
+  }
+  return index.inserted.get(id) ?? [];
+}
+
+/** Where the segments of `block` with rows of `range` are in it, in ascending order. */
+export function segmentsOfRows(
+  state: TableDocumentParts,
+  block: number,
+  { first: [source, start], count }: RowRange,
+): readonly number[] {
+  const index = indexOfBlock(state, block);
+  const { segments, fileRowsBefore } = index;
+  const end = start + count;
+  if (typeof source === "string") {
+    return segmentsInsertedBy(state, index, source).filter((i) => {
+      const { first, count: rows } = segments[i]!;
+      return first[1] < end && first[1] + rows > start;
+    });
+  }
+  const found: number[] = [];
+  let i = partitionPoint(segments.length, (at) => fileRowsBefore[at + 1]! <= start);
+  for (; i < segments.length && fileRowsBefore[i]! < end; i++) {
+    if (fileRowsBefore[i + 1]! > fileRowsBefore[i]!) found.push(i);
+  }
+  return found;
+}
+
+/** Segment `segment` of `block`, and where its rows are or would be. */
+export function segmentPlace(state: TableDocumentParts, block: number, segment: number) {
+  const { segments, visible, linesBefore } = indexOfBlock(state, block);
+  const rows = segments[segment]!;
+  return {
+    rows,
+    visible: visible[segment] === 1,
+    resident: isResident(state, rows),
+    linesBefore: linesBefore[segment]!,
+  };
 }
 
 /**
@@ -253,22 +435,32 @@ function indexOfBlock(state: TableDocumentParts, block: number): BlockIndex {
  */
 export function findRowPlace(state: TableDocumentParts, row: RowRef): RowPlace | null {
   const block = blockOfRow(state, row);
-  const places = block === null ? undefined : indexOfBlock(state, block).bySource.get(row[0]);
-  if (places === undefined) return null;
-  const after = partitionPoint(places.length, (i) => places[i]!.rows.first[1] <= row[1]);
-  const place = places[after - 1];
-  if (place === undefined) return null;
-  const { rows, segment, visible, resident, visibleBefore, linesBefore } = place;
-  const offset = row[1] - rows.first[1];
+  if (block === null) return null;
+  const index = indexOfBlock(state, block);
+  const { segments, fileRowsBefore, visibleBefore, linesBefore } = index;
+  const [source, number] = row;
+  let segment: number | undefined;
+  if (typeof source === "number") {
+    segment = partitionPoint(segments.length, (i) => fileRowsBefore[i + 1]! <= number);
+  } else {
+    const found = segmentsInsertedBy(state, index, source);
+    segment =
+      found[partitionPoint(found.length, (i) => segments[found[i]!]!.first[1] <= number) - 1];
+  }
+  const rows = segment === undefined ? undefined : segments[segment];
+  if (segment === undefined || rows === undefined) return null;
+  const offset = number - rows.first[1];
   if (offset >= rows.count) return null;
+  const visible = index.visible[segment] === 1;
+  const resident = isResident(state, rows);
   return {
-    block: block!,
+    block,
     segment,
     offset,
     visible,
     resident,
-    visibleBefore: visibleBefore + (visible ? offset : 0),
-    linesBefore: linesBefore + (visible && resident ? offset : 0),
+    visibleBefore: visibleBefore[segment]! + (visible ? offset : 0),
+    linesBefore: linesBefore[segment]! + (visible && resident ? offset : 0),
   };
 }
 
@@ -295,14 +487,12 @@ export interface LineRun {
 /** The rows of `block` that have lines, in order. Skips those before line `from`. */
 export function* linesOfBlock(state: DocumentState, block: number, from = 0): Generator<LineRun> {
   const start = firstLineOfBlock(state, block);
-  const { shown } = indexOfBlock(state, block);
-  const skipped = partitionPoint(shown.length, (i) => {
-    const { linesBefore, rows } = shown[i]!;
-    return start + linesBefore + rows.count <= from;
-  });
-  for (let i = skipped; i < shown.length; i++) {
-    const { linesBefore, rows } = shown[i]!;
-    yield { line: start + linesBefore, block, first: rows.first, count: rows.count };
+  const { segments, linesBefore } = indexOfBlock(state, block);
+  const skipped = partitionPoint(segments.length, (i) => start + linesBefore[i + 1]! <= from);
+  for (let i = skipped; i < segments.length; i++) {
+    if (linesBefore[i + 1] === linesBefore[i]) continue;
+    const { first, count } = segments[i]!;
+    yield { line: start + linesBefore[i]!, block, first, count };
   }
 }
 

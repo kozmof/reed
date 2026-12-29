@@ -1111,7 +1111,8 @@ export interface PieceTableEdit {
  * in ascending order, and they must not overlap. `inserted` holds the bytes they
  * insert, one edit after the other.
  *
- * Attention points are not migrated, so only use this when there are none.
+ * Attention points are not migrated. The caller does that for the pieces that the edits
+ * touch (see `attentionEndsTouched`). Every other piece keeps its ID.
  *
  * Each subtree takes the edits that fall in it and is returned as it is without
  * any, so k edits in m pieces cost O(k log(m/k + 1)) instead of copying a whole
