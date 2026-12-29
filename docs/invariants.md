@@ -318,6 +318,8 @@ The following operations can produce a new immutable state reference and notify 
   in place, leaving the visible text unchanged
 - `CREATE_ATTENTION` / `DELETE_ATTENTION` — mutate the piece-anchored reference
   layer only
+- opening and closing a history group (`groupHistory`) — changes `state.history`
+  only. A group that recorded nothing gives back the state it opened on
 - `DECLARE_CHUNK_METADATA` — registers line counts for unloaded chunks
 
 Describe these operations as producing a new immutable state reference without incrementing `revision`.

@@ -175,9 +175,15 @@ describe("State Factories", () => {
       );
     });
 
-    it("throws for non-positive historyLimit", () => {
-      expect(() => createInitialState({ historyLimit: 0 })).toThrow(
-        "historyLimit must be a positive integer",
+    it.each([-1, 1.5])("throws for historyLimit %s", (historyLimit) => {
+      expect(() => createInitialState({ historyLimit })).toThrow(
+        "historyLimit must be a non-negative integer",
+      );
+    });
+
+    it.each([0, -1, 1.5, Infinity])("throws for historyMaxBytes %s", (historyMaxBytes) => {
+      expect(() => createInitialState({ historyMaxBytes })).toThrow(
+        "historyMaxBytes must be a positive safe integer",
       );
     });
 

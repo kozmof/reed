@@ -62,6 +62,7 @@ Version 2 stores chunk placement keys and anchors for history positions.
 - `UNDO` and `REDO` never apply a change that does not replay by that rule. They drop the entry and the rest of its stack, leave the document unchanged, and emit `history-drop` (see [the public API](05-public-api.md)). A restored version 2 stack replays in full, so this only happens after later loads, evictions, or edits. During version 1 migration, replay keeps the newest valid entries on each stack. It drops the first entry that fails and every older entry.
 - A history selection range is `[anchor, head]` or `[anchor, head, anchorAfterChunk, headAfterChunk]`.
 - A live selection range is `[anchor, head]` byte offsets, or `[anchor, head, anchorAfterChunk, headAfterChunk]` when it stores a placement key (see `SelectionRange.anchorAfterChunk`). `null` stands for a key the range does not store. Every action that changes the document moves the selection with it, so a captured key fits its offset. Restore ignores a key that does not fit, as the live selection does.
+- `history.limit` is a non-negative integer. Reed 6.1 and earlier reject a checkpoint whose limit is `0`.
 - `history.evictionPolicy` is `'pin'`, `'drop'` or `'pin-bounded'`. Restore treats a missing value as `'pin-bounded'`, the default.
 
 The version 1 migration derives each key in the document layout where its history entry applies. It replays undo backward and redo forward from the captured document to recover the original chunk placement. Documents without chunks need no change.
@@ -239,8 +240,9 @@ full validation. Restore entry points accept `unknown` input and check
 line boundaries and UTF-16 lengths against the resident document bytes.
 
 The store entry points accept `DocumentStoreRestoreConfig`, which is `logger` plus
-`reconcileMode` or `scheduler`, and optionally `historyEvictionPolicy`. Set `historyEvictionPolicy` to replace
-`history.evictionPolicy` for future evictions. Content, history limit, line ending, chunk size, and the other
+`reconcileMode` or `scheduler`, and optionally `historyEvictionPolicy` and `historyMaxBytes`. Set `historyEvictionPolicy` to replace
+`history.evictionPolicy` for future evictions. Checkpoints do not store `historyMaxBytes`, so pass it
+again to keep the limit. The next edit applies it to the restored history. Content, history limit, line ending, chunk size, and the other
 state-bearing options come from the checkpoint. Passing one throws rather than being ignored.
 
 Restoring into an event store emits nothing. The first event a subscriber sees is the one their

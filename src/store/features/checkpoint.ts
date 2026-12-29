@@ -1147,10 +1147,6 @@ function restoreHistory(
   const { limits } = budget;
   const source = readObject(raw, "history");
   const limit = readCount(source.limit, "history.limit");
-  if (limit < 1) {
-    fail("HISTORY_INVALID", "history.limit must be a positive integer");
-  }
-
   const coalesceTimeout = readFiniteNumber(source.coalesceTimeout, "history.coalesceTimeout");
   if (coalesceTimeout < 0) {
     fail("HISTORY_INVALID", "history.coalesceTimeout must be a non-negative number");

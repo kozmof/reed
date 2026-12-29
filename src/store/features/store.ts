@@ -25,15 +25,18 @@ import type {
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
   StoreListener,
+  TransactionOptions,
   Unsubscribe,
 } from "../../types/store.js";
 import {
   assertValidDocumentStoreRuntimeConfig,
   assertValidHistoryEvictionPolicy,
+  assertValidHistoryMaxBytes,
   createInitialState,
   withState,
 } from "../core/state.js";
 import { restoreCheckpoint } from "./checkpoint.js";
+import { closeHistoryGroup, openHistoryGroup } from "./history-group.js";
 import { reduceDocument, type DocumentTransition } from "./reducer.js";
 import { reconcileFull, reconcileViewport } from "../core/line-index.js";
 import { getBufferStats, compactAddBuffer } from "../core/piece-table.js";
@@ -461,11 +464,15 @@ function createStoreOverState(
   /**
    * Begin a transaction (or nest within an existing one).
    * On invariant violation the store calls emergencyReset before rethrowing.
+   *
+   * A history group opens after the snapshot is taken, so rolling back this
+   * level also closes it.
    */
-  function beginTransaction(): void {
+  function beginTransaction(options?: TransactionOptions): void {
     if (disposed) return;
     try {
       transaction.begin(state);
+      if (options?.groupHistory === true) setState(openHistoryGroup(state, transaction.depth));
     } catch (e) {
       emergencyReset();
       throw e;
@@ -484,6 +491,11 @@ function createStoreOverState(
     if (disposed) return;
     let result: CommitResult;
     try {
+      // Close a history group with the transaction that opened it.
+      const { group } = state.history;
+      if (group !== undefined && group.depth === transaction.depth) {
+        setState(closeHistoryGroup(state));
+      }
       result = transaction.commit();
     } catch (e) {
       emergencyReset();
@@ -725,7 +737,8 @@ function createStoreOverState(
  * - 'history-change': On UNDO and REDO that apply an entry
  * - 'history-drop': When an action discards undo or redo entries without undoing or redoing
  *   them: EVICT_CHUNK or EVICT_CHUNKS that drops entries, UNDO or REDO that drops an entry no
- *   longer resolving inside the document, and APPLY_REMOTE or HISTORY_CLEAR that clears history
+ *   longer resolving inside the document, APPLY_REMOTE or HISTORY_CLEAR that clears history, and
+ *   an edit that takes history past `historyMaxBytes` or drops a grouped entry at `historyLimit`
  * - 'attention-change': When the attention layer changes
  * - 'save': On MARK_SAVED
  * - 'dirty-change': When isDirty state changes
@@ -780,7 +793,7 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
   );
   if (offending.length > 0) {
     throw new Error(
-      `createDocumentStoreFromCheckpoint: ${offending.join(", ")} describe${offending.length === 1 ? "s" : ""} state and come${offending.length === 1 ? "s" : ""} from the checkpoint; only logger, reconcileMode/scheduler, and historyEvictionPolicy may be configured`,
+      `createDocumentStoreFromCheckpoint: ${offending.join(", ")} describe${offending.length === 1 ? "s" : ""} state and come${offending.length === 1 ? "s" : ""} from the checkpoint; only logger, reconcileMode/scheduler, historyEvictionPolicy, and historyMaxBytes may be configured`,
     );
   }
 }
@@ -794,7 +807,8 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
  * Only runtime configuration is accepted. Content, history limit, line ending,
  * chunk size, and the rest of the state-bearing options come from the
  * checkpoint. `historyEvictionPolicy` is the exception: when given, it replaces
- * the checkpoint's policy (see `DocumentStoreRestoreConfig`). The new store starts with empty listener and transaction state
+ * the checkpoint's policy. Checkpoints do not store `historyMaxBytes`, so pass it
+ * again to keep it (see `DocumentStoreRestoreConfig`). The new store starts with empty listener and transaction state
  * and a fresh reconciliation scheduler. A caller restoring a
  * chunked document rebuilds its `ChunkManager` as well.
  *
@@ -826,14 +840,19 @@ function restoreStoreCore(
 ): StoreCore {
   assertValidDocumentStoreRuntimeConfig(config);
   assertValidHistoryEvictionPolicy(config.historyEvictionPolicy);
+  assertValidHistoryMaxBytes(config.historyMaxBytes);
   assertRuntimeOnlyConfig(config);
   const restored = restoreCheckpoint(checkpoint, restoreOptions);
-  const policy = config.historyEvictionPolicy;
+  const { historyEvictionPolicy: evictionPolicy, historyMaxBytes: maxBytes } = config;
   const state =
-    policy === undefined || policy === restored.history.evictionPolicy
+    evictionPolicy === undefined && maxBytes === undefined
       ? restored
       : withState(restored, {
-          history: Object.freeze({ ...restored.history, evictionPolicy: policy }),
+          history: Object.freeze({
+            ...restored.history,
+            ...(evictionPolicy !== undefined && { evictionPolicy }),
+            ...(maxBytes !== undefined && { maxBytes }),
+          }),
         });
   return createStoreOverState(state, config);
 }
@@ -879,6 +898,7 @@ export function createDocumentStoreWithEventsFromCheckpoint(
  *
  * @param store - The store to transact against
  * @param fn - Callback whose return value is forwarded to the caller
+ * @param options - Pass `groupHistory` to record the edits as one undo entry
  * @returns The value returned by `fn`
  *
  * @example
@@ -895,11 +915,12 @@ export function withTransaction<T>(
   fn: (
     store: ReconcilableDocumentStore,
   ) => T & (Extract<T, { then: (...args: never[]) => unknown }> extends never ? unknown : never),
+  options?: TransactionOptions,
 ): T {
   if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
     throw new TypeError("withTransaction requires a synchronous callback");
   }
-  store.beginTransaction();
+  store.beginTransaction(options);
   let result: T;
   try {
     result = fn(store);

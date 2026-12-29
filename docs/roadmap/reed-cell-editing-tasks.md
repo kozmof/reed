@@ -52,37 +52,37 @@ Done when all tests pass, typing 20,000 characters leaves only a few pieces, and
 
 `groupHistory` (F3)
 
-- [ ] Keep the open group in the document state, with its changes in a `PStack`
-- [ ] Add the option to `withTransaction` and `beginTransaction`, in stores with and without events
-- [ ] Open the group at the outermost transaction that asks for it, and let nested transactions join
-- [ ] Close the group on undo, redo, `APPLY_REMOTE`, and `HISTORY_CLEAR`
-- [ ] Stop typing from coalescing across the start or end of a group
-- [ ] Test inner rollback, snapshots taken along the way, and more edits than `historyLimit`
+- [x] Keep the open group in the document state, with its changes in a `PStack`
+- [x] Add the option to `withTransaction` and `beginTransaction`, in stores with and without events
+- [x] Open the group at the outermost transaction that asks for it, and let nested transactions join
+- [x] Close the group on undo, redo, `APPLY_REMOTE`, and `HISTORY_CLEAR`
+- [x] Stop typing from coalescing across the start or end of a group
+- [x] Test inner rollback, snapshots taken along the way, and more edits than `historyLimit`
 
 `store.applyEdits` (simple F4)
 
-- [ ] Implement it with existing actions, applied from the last edit backward
-- [ ] Reject overlapping edits with `RangeError`
-- [ ] Test that it makes one undo entry on its own and inside a plain transaction, and joins an open group
+- [x] Implement it with existing actions, applied from the last edit backward
+- [x] Reject overlapping edits with `RangeError`
+- [x] Test that it makes one undo entry on its own and inside a plain transaction, and joins an open group
 
 History limits (F7, interim F13)
 
-- [ ] Accept `historyLimit: 0` in the options and in checkpoint restore
-- [ ] Add `historyMaxBytes` to the store options and to the restore options
-- [ ] Carry `historyMaxBytes` through `HISTORY_CLEAR`
-- [ ] Discard a group that exceeds the limit partway, and record nothing more until it closes
-- [ ] Apply the same rule when an eviction discards the entry of an open group
-- [ ] Measure the heap to set the fixed amount per change
+- [x] Accept `historyLimit: 0` in the options and in checkpoint restore
+- [x] Add `historyMaxBytes` to the store options and to the restore options
+- [x] Carry `historyMaxBytes` through `HISTORY_CLEAR`
+- [x] Discard a group that exceeds the limit partway, and record nothing more until it closes
+- [x] Apply the same rule when an eviction discards the entry of an open group
+- [x] Measure the heap to set the fixed amount per change
 
 `history-drop`
 
-- [ ] Add the grouped flag, the size, and the reason to the event
-- [ ] Fire it for `historyMaxBytes`, and for grouped entries discarded by the entry limit
-- [ ] Test that it does not fire for the entry limit when no new option is used
+- [x] Add the grouped flag, the size, and the reason to the event
+- [x] Fire it for `historyMaxBytes`, and for grouped entries discarded by the entry limit
+- [x] Test that it does not fire for the entry limit when no new option is used
 
 Release
 
-- [ ] Note that 6.1.0 and earlier cannot restore a checkpoint made with `historyLimit: 0`
+- [x] Note that 6.1.0 and earlier cannot restore a checkpoint made with `historyLimit: 0`
 
 Done when the 6.2.0 tests in §A.9 pass, and no workload reports `SLOWER` with the new options unused.
 

@@ -89,7 +89,7 @@ Notes:
 - `reconcileIfCurrent`, `getEagerSnapshot`, `whenReconciled`
 - `emergencyReset`
 
-`store.withTransaction(store, fn)` provides scoped transaction execution with rollback safety.
+`store.withTransaction(store, fn, options?)` provides scoped transaction execution with rollback safety.
 
 The store handles transaction control actions (`TRANSACTION_START/COMMIT/ROLLBACK`).
 

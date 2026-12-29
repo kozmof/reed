@@ -12,6 +12,14 @@ import { getText, isUtf8Boundary } from "../core/piece-table.js";
 import { validatePosition, validateRange, applyEdit, applyUntrackedEdit } from "./edit.js";
 import { getRedoCount, getUndoCount, historyUndo, historyRedo } from "./history.js";
 import {
+  clearHistory,
+  describeHistoryLoss,
+  endGroupEntry,
+  limitLossOf,
+  type HistoryDropReason,
+  type HistoryLoss,
+} from "./history-group.js";
+import {
   remoteSelectionTracker,
   selectionFromRanges,
   selectionRangesWithKeys,
@@ -87,17 +95,12 @@ function setSelection(state: DocumentState, ranges: readonly SelectionRange[]): 
 // Main Reducer
 // =============================================================================
 
-/** Undo and redo entries an action discarded without undoing or redoing them. */
-export interface HistoryLoss {
-  readonly undo: number;
-  readonly redo: number;
-}
-
 /**
  * A state transition, and the history it discarded without undoing or
  * redoing it, or null. That is history an eviction discarded with the chunks
  * its entries point into, the stale entries an UNDO or REDO dropped instead of
- * replaying one, and the stacks APPLY_REMOTE and HISTORY_CLEAR cleared. The
+ * replaying one, the stacks APPLY_REMOTE and HISTORY_CLEAR cleared, and what an
+ * edit discarded at the history limits (see `withUndoStack`). The
  * event layer reports it as `history-drop`, and the store warns of the history
  * an EVICT_CHUNKS discarded. An entry that changes no bytes leaves the
  * document as a drop does, so the outcome comes from the step rather than from
@@ -114,26 +117,44 @@ export interface DocumentTransition {
 }
 
 /** The entries `to` lacks that `from` had, or null when it lacks none. */
-function historyLoss(from: HistoryState, to: HistoryState): HistoryLoss | null {
+function historyLoss(
+  from: HistoryState,
+  to: HistoryState,
+  reason: HistoryDropReason,
+): HistoryLoss | null {
   if (from === to) return null;
-  const undo = Math.max(0, getUndoCount(from) - getUndoCount(to));
-  const redo = Math.max(0, getRedoCount(from) - getRedoCount(to));
-  return undo === 0 && redo === 0 ? null : { undo, redo };
+  return describeHistoryLoss(
+    from,
+    getUndoCount(from) - getUndoCount(to),
+    getRedoCount(from) - getRedoCount(to),
+    reason,
+  );
 }
+
+const DROP_REASONS = {
+  EVICT_CHUNK: "eviction",
+  EVICT_CHUNKS: "eviction",
+  APPLY_REMOTE: "remote",
+  HISTORY_CLEAR: "clear",
+} as const;
 
 /**
  * Apply UNDO or REDO. Dropping a stale entry changes only history, but still
  * moves the revision, as HISTORY_CLEAR does, so code keyed on it sees the drop.
+ * A step that does something ends the entry of an open history group first.
  */
 function stepHistory(state: DocumentState, type: "UNDO" | "REDO"): DocumentTransition {
   const nextRevision = state.revision + 1;
-  const step =
-    type === "UNDO" ? historyUndo(state, nextRevision) : historyRedo(state, nextRevision);
+  const from =
+    state.history.group === undefined
+      ? state
+      : withState(state, { history: endGroupEntry(state.history) });
+  const step = type === "UNDO" ? historyUndo(from, nextRevision) : historyRedo(from, nextRevision);
   if (step.outcome === "empty") return { state, historyDropped: null, loadRejected: null };
   return {
     state: withState(step.state, { revision: nextRevision }),
     historyDropped:
-      step.outcome === "dropped" ? historyLoss(state.history, step.state.history) : null,
+      step.outcome === "dropped" ? historyLoss(from.history, step.state.history, "stale") : null,
     loadRejected: null,
   };
 }
@@ -154,7 +175,7 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
       const next = documentReducer(state, action);
       return {
         state: next,
-        historyDropped: historyLoss(state.history, next.history),
+        historyDropped: historyLoss(state.history, next.history, DROP_REASONS[action.type]),
         loadRejected: null,
       };
     }
@@ -169,14 +190,17 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
         loadRejected: next === state ? chunkLoadRejection(state, action) : null,
       };
     }
-    default:
-      // An edit clears redo and can trim the oldest undo entry at the limit:
-      // that is how editing works, not history lost to something else.
+    default: {
+      // An edit clears redo and can trim the oldest undo entry at the entry
+      // limit: that is how editing works, not history lost to something else.
+      // Only what `withUndoStack` reports counts as dropped.
+      const next = documentReducer(state, action);
       return {
-        state: documentReducer(state, action),
-        historyDropped: null,
+        state: next,
+        historyDropped: next.history === state.history ? null : limitLossOf(next.history),
         loadRejected: null,
       };
+    }
   }
 }
 
@@ -252,13 +276,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
     case "HISTORY_CLEAR": {
       // Clear both undo and redo stacks while preserving config
       return withState(state, {
-        history: Object.freeze({
-          undoStack: null,
-          redoStack: null,
-          limit: state.history.limit,
-          coalesceTimeout: state.history.coalesceTimeout,
-          evictionPolicy: state.history.evictionPolicy,
-        }),
+        history: clearHistory(state.history),
         revision: state.revision + 1,
       });
     }
@@ -363,7 +381,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
           });
       return withState(newState, {
         revision: nextRevision,
-        history: Object.freeze({ ...newState.history, undoStack: null, redoStack: null }),
+        history: clearHistory(newState.history),
         metadata,
       });
     }

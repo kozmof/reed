@@ -6,7 +6,7 @@
  * such entries without forcing that array into existence.
  */
 
-import type { HistoryChange, HistoryEntry } from "../../types/state.js";
+import type { HistoryChange, HistoryEntry, HistoryGroup } from "../../types/state.js";
 
 /**
  * Coalesced entries, keyed to the change list they extend: every change of
@@ -101,4 +101,14 @@ export function insertedLength(change: HistoryChange, direction: 1 | -1): number
 /** Bytes `change` adds to the document when applied forward. */
 export function changeDelta(change: HistoryChange): number {
   return insertedLength(change, 1) - removedLength(change, 1);
+}
+
+/** The open group after its entry was discarded, so it records nothing more. */
+export function discardedGroup(group: HistoryGroup): HistoryGroup {
+  return Object.freeze({
+    depth: group.depth,
+    changes: null,
+    selectionBefore: null,
+    discarded: true,
+  });
 }

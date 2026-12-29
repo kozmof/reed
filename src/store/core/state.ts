@@ -51,7 +51,7 @@ export function generatePieceID(): PieceID {
 /**
  * Default configuration values.
  */
-const DEFAULT_CONFIG: Required<Omit<DocumentStoreConfigBase, "logger">> & {
+const DEFAULT_CONFIG: Required<Omit<DocumentStoreConfigBase, "logger" | "historyMaxBytes">> & {
   reconcileMode: "idle" | "sync" | "none";
 } = {
   content: "",
@@ -72,6 +72,12 @@ export function assertValidHistoryEvictionPolicy(policy: unknown): void {
     throw new Error(
       `historyEvictionPolicy must be one of ${HISTORY_EVICTION_POLICIES.map((p) => `'${p}'`).join(", ")}: ${String(policy)}`,
     );
+  }
+}
+
+export function assertValidHistoryMaxBytes(maxBytes: unknown): void {
+  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || (maxBytes as number) < 1)) {
+    throw new Error("historyMaxBytes must be a positive safe integer");
   }
 }
 
@@ -129,10 +135,11 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   }
   if (
     config.historyLimit !== undefined &&
-    (!Number.isInteger(config.historyLimit) || config.historyLimit < 1)
+    (!Number.isInteger(config.historyLimit) || config.historyLimit < 0)
   ) {
-    throw new Error("historyLimit must be a positive integer");
+    throw new Error("historyLimit must be a non-negative integer");
   }
+  assertValidHistoryMaxBytes(config.historyMaxBytes);
   if (
     config.undoGroupTimeout !== undefined &&
     (!Number.isFinite(config.undoGroupTimeout) || config.undoGroupTimeout < 0)
@@ -673,6 +680,7 @@ export function createInitialHistoryState(
   limit: number = 1000,
   coalesceTimeout: number = 0,
   evictionPolicy: HistoryEvictionPolicy = "pin-bounded",
+  maxBytes?: number,
 ): HistoryState {
   return Object.freeze({
     undoStack: null,
@@ -680,6 +688,7 @@ export function createInitialHistoryState(
     limit,
     coalesceTimeout,
     evictionPolicy,
+    ...(maxBytes !== undefined && { maxBytes }),
   });
 }
 
@@ -733,6 +742,7 @@ export function createInitialState(config: DocumentStoreConfig = {}): DocumentSt
       mergedConfig.historyLimit,
       mergedConfig.undoGroupTimeout,
       mergedConfig.historyEvictionPolicy,
+      mergedConfig.historyMaxBytes,
     ),
     metadata: createInitialMetadata(config),
     attention: emptyAttentionLayerState,
