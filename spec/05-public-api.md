@@ -41,7 +41,7 @@ Returns `ReconcilableDocumentStore` with:
 - `isCurrentSnapshot(snapshot)`
 - `dispatch(action)`
 - `batch(actions)`
-- `beginTransaction()`
+- `beginTransaction(options?)` — `{ groupHistory: true }` records the transaction's edits as one undo entry (see [history groups](03-loading-and-history.md#31-history-groups))
 - `commitTransaction()`
 - `rollbackTransaction()`
 - `isInTransaction()` — whether a transaction is open
@@ -58,7 +58,8 @@ Supported config fields (`DocumentStoreConfig`):
 
 - `content`
 - `logger` — optional diagnostics sink. Without a store logger, callback failures are reported through `console.error`. The store warns through it when `EVICT_CHUNKS`, which ChunkManager sends, discards undo or redo history, after the eviction commits. Outside a transaction it warns immediately. Inside a transaction it waits for the outermost commit. Rollback discards the warning. It also warns when it refuses a `LOAD_CHUNK` or `LOAD_CHUNKS`, at once even inside a transaction. Without it, a refused load gives no warning, and the store gives the warning for an eviction a ChunkManager dispatched to that manager's `logger`, if it has one
-- `historyLimit`
+- `historyLimit` — maximum undo entries (default 1000). `0` records no history
+- `historyMaxBytes` — maximum estimated size of the undo history in bytes, none by default (see [history limits](03-loading-and-history.md#32-history-limits))
 - `chunkSize`
 - `encoding` — currently only `'utf-8'` is supported
 - `lineEnding`
@@ -131,7 +132,8 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 
 ### 2.7 Additional store namespace exports
 
-- `store.withTransaction(store, fn)`
+- `store.withTransaction(store, fn, options?)` — takes the options of `beginTransaction`
+- `store.applyEdits(store, edits)` — apply `{ start, end, text }` edits as one undo entry and return the new state. Offsets refer to the document before any edit. Throws `RangeError` and changes nothing when edits overlap, are out of order, or reach outside the document
 - `store.isDocumentStore(value)`
 - `store.dispatchValidated(store, value)`
 - `store.setValue(store, newContent, options?)`
@@ -169,6 +171,10 @@ Auto-emitted by `store.createDocumentStoreWithEvents`:
   - Eviction emits it when the history policy discards entries.
   - `UNDO` and `REDO` emit it when the next entry fails to resolve. They discard that entry and the rest of its stack.
   - `APPLY_REMOTE` and `HISTORY_CLEAR` emit it when they clear a non-empty history.
+  - An edit emits it when it takes history past `historyMaxBytes`. The counts then include the edit's own entry if that was discarded too.
+  - An edit emits it when `historyLimit` discards an entry recorded with `groupHistory`. Other entries `historyLimit` discards are not reported.
+  - `reason` is `'eviction'`, `'stale'`, `'remote'`, `'clear'`, `'byte-limit'`, or `'entry-limit'`.
+  - `grouped` tells whether a discarded entry was recorded with `groupHistory`, and `bytesDropped` is the estimated size of all of them.
 - `attention-change` (create, delete, or content edits that rewrite stored points)
 - `save` (`MARK_SAVED`)
 - `dirty-change` (when dirty flag changes)

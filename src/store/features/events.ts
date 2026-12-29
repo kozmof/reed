@@ -10,6 +10,7 @@ import type { ContentChangeAction, DocumentAction } from "../../types/actions.js
 import { byteOffset, type ByteOffset, type AttentionID } from "../../types/branded.js";
 import { utf8ByteLength } from "../core/encoding.js";
 import { MAX_OBSERVER_REENTRANT_STEPS, reportCaughtError } from "./diagnostics.js";
+import type { HistoryDropReason, HistoryLoss } from "./history-group.js";
 
 // =============================================================================
 // Event Types
@@ -170,6 +171,8 @@ export interface HistoryChangeEvent extends DocumentEvent {
  * - APPLY_REMOTE clears both stacks, since history is not rebased against
  *   remote edits.
  * - HISTORY_CLEAR clears both stacks.
+ * - An edit takes history past `historyMaxBytes`, or past `historyLimit` when
+ *   the entry that discards was recorded with `groupHistory`.
  *
  * Nothing is undone or redone. Dropping history does not move the selection,
  * but the same eviction can: an endpoint inside the evicted chunk collapses to
@@ -179,10 +182,16 @@ export interface HistoryDropEvent extends DocumentEvent {
   readonly type: "history-drop";
   readonly prevState: DocumentState;
   readonly nextState: DocumentState;
-  /** Undo entries discarded. */
+  /** Undo entries discarded. Counts the edit's own entry when a limit discards that too. */
   readonly undoDropped: number;
   /** Redo entries discarded. */
   readonly redoDropped: number;
+  /** Why they were discarded. The store always sets it. */
+  readonly reason?: HistoryDropReason;
+  /** Whether any of them was recorded with `groupHistory`. The store always sets it. */
+  readonly grouped?: boolean;
+  /** Their estimated size, as `historyMaxBytes` counts it. The store always sets it. */
+  readonly bytesDropped?: number;
 }
 
 /**
@@ -618,6 +627,10 @@ export function createHistoryChangeEvent(
   );
 }
 
+/** What `createHistoryDropEvent` reports. The fields after `redo` are optional. */
+export type DroppedHistory = Pick<HistoryLoss, "undo" | "redo"> &
+  Partial<Pick<HistoryLoss, "reason" | "grouped" | "bytes">>;
+
 /**
  * Create a history drop event. `dropped` holds the undo and redo entries the
  * action discarded without undoing or redoing them, as the reducer counted
@@ -626,29 +639,35 @@ export function createHistoryChangeEvent(
 export function createHistoryDropEvent(
   prevState: DocumentState,
   nextState: DocumentState,
-  dropped: { readonly undo: number; readonly redo: number },
+  dropped: DroppedHistory,
   origin: EventOrigin,
 ): StoreEvent<HistoryDropEvent>;
 export function createHistoryDropEvent(
   prevState: DocumentState,
   nextState: DocumentState,
-  dropped: { readonly undo: number; readonly redo: number },
+  dropped: DroppedHistory,
   origin?: EventOrigin,
 ): HistoryDropEvent;
 export function createHistoryDropEvent(
   prevState: DocumentState,
   nextState: DocumentState,
-  dropped: { readonly undo: number; readonly redo: number },
+  dropped: DroppedHistory,
   origin?: EventOrigin,
 ): HistoryDropEvent {
   const timestamp = Date.now();
-  const undoDropped = dropped.undo;
-  const redoDropped = dropped.redo;
-  return Object.freeze(
-    origin === undefined
-      ? { type: "history-drop", timestamp, prevState, nextState, undoDropped, redoDropped }
-      : { type: "history-drop", timestamp, prevState, nextState, undoDropped, redoDropped, origin },
-  );
+  const { undo: undoDropped, redo: redoDropped, reason, grouped, bytes } = dropped;
+  return Object.freeze({
+    type: "history-drop",
+    timestamp,
+    prevState,
+    nextState,
+    undoDropped,
+    redoDropped,
+    ...(reason !== undefined && { reason }),
+    ...(grouped !== undefined && { grouped }),
+    ...(bytes !== undefined && { bytesDropped: bytes }),
+    ...(origin !== undefined && { origin }),
+  });
 }
 
 /**

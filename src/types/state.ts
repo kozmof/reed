@@ -544,6 +544,29 @@ export interface HistoryEntry {
   readonly selectionAfter: HistorySelectionState;
   /** Timestamp when this entry was created */
   readonly timestamp: number;
+  /**
+   * True for an entry recorded with `groupHistory`. Typing never coalesces
+   * into it. Checkpoints do not store it.
+   */
+  readonly grouped?: boolean;
+}
+
+/**
+ * The history group of an open transaction with `groupHistory`. Its entry, once
+ * it has one, is the newest on the undo stack.
+ */
+export interface HistoryGroup {
+  /** Depth of the transaction that opened the group and closes it */
+  readonly depth: number;
+  /**
+   * Changes of the group's entry, oldest first. Null while it has no entry:
+   * before its first edit, and after UNDO, REDO, APPLY_REMOTE, or HISTORY_CLEAR.
+   */
+  readonly changes: PStack<HistoryChange>;
+  /** Selection when the group opened, for its first entry only */
+  readonly selectionBefore: HistorySelectionState | null;
+  /** True once a limit or an eviction discarded the entry. Nothing more is recorded. */
+  readonly discarded: boolean;
 }
 
 // =============================================================================
@@ -732,8 +755,12 @@ export interface HistoryState {
   readonly undoStack: PStack<HistoryEntry>;
   /** Stack of redo entries (most recent on top) */
   readonly redoStack: PStack<HistoryEntry>;
-  /** Maximum number of entries to keep */
+  /** Maximum number of entries to keep. 0 records no history. */
   readonly limit: number;
+  /** Maximum estimated size of the entries kept (see `historyMaxBytes`). Absent means none. */
+  readonly maxBytes?: number;
+  /** Present while a transaction with `groupHistory` is open */
+  readonly group?: HistoryGroup;
   /** Timeout in ms for coalescing consecutive same-type changes (0 = disabled) */
   readonly coalesceTimeout: number;
   /** What EVICT_CHUNK does when history points inside the chunk */
@@ -848,13 +875,19 @@ export type DocumentStoreRuntimeConfig = { logger?: ReedLogger } & ReconcileOpti
 
 /**
  * Settings `createDocumentStoreFromCheckpoint` accepts: the runtime settings,
- * plus `historyEvictionPolicy`, which replaces the policy stored in the
- * checkpoint. The policy only decides what a later EVICT_CHUNK does, so it can
- * change on restore. A version 1 checkpoint stores none and restores with
+ * plus `historyEvictionPolicy` and `historyMaxBytes`.
+ *
+ * `historyEvictionPolicy` replaces the policy stored in the checkpoint. The
+ * policy only decides what a later EVICT_CHUNK does, so it can change on
+ * restore. A version 1 checkpoint stores none and restores with
  * `"pin-bounded"` unless this is set.
+ *
+ * Checkpoints do not store `historyMaxBytes`, so pass it again to keep the
+ * limit. Restored history past it stays until the next edit, which reports
+ * what it discards as `history-drop`.
  */
 export type DocumentStoreRestoreConfig = DocumentStoreRuntimeConfig &
-  Pick<DocumentStoreConfigBase, "historyEvictionPolicy">;
+  Pick<DocumentStoreConfigBase, "historyEvictionPolicy" | "historyMaxBytes">;
 
 export interface ReedLogger {
   warn?(message: string, ...args: readonly unknown[]): void;
@@ -875,8 +908,19 @@ export interface DocumentStoreConfigBase {
    * the store, and gives no other warnings.
    */
   logger?: ReedLogger;
-  /** Maximum history entries (default: 1000) */
+  /** Maximum history entries (default: 1000). Set 0 to record no history. */
   historyLimit?: number;
+  /**
+   * Maximum estimated size of the undo history in bytes (default: no limit).
+   * Counts the UTF-8 text of each change plus a fixed amount per change and per
+   * entry.
+   *
+   * An edit that takes history past the limit discards the oldest entries
+   * whole, including its own entry when that alone is too large. A store with
+   * events reports it as `history-drop`. A transaction with `groupHistory` whose
+   * entry was discarded records nothing more.
+   */
+  historyMaxBytes?: number;
   /**
    * Chunk size for large-file streaming.
    * Omit to use non-chunked mode. A positive value enables chunking for an empty document.

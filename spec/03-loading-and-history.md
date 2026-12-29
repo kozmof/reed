@@ -141,7 +141,7 @@ Transaction behavior:
 - store-level transaction manager tracks depth/snapshots
 - `batch()` executes actions inside transaction and notifies listeners once
 - rollback restores snapshot
-- `withTransaction(store, fn)` wraps begin/commit/rollback for synchronous callbacks
+- `withTransaction(store, fn, options?)` wraps begin/commit/rollback for synchronous callbacks
 - async callbacks are rejected before invocation, and Promise or thenable results trigger rollback
 - complete asynchronous work before calling `withTransaction` because work already started by a callback cannot be cancelled
 - event-store transactions buffer events by nesting depth and flush on outermost commit
@@ -149,8 +149,28 @@ Transaction behavior:
 History boundaries:
 
 - `batch()` is a notification boundary, not a history-collapsing boundary.
-- Each action still contributes history unless coalesced.
+- Each action still contributes history unless coalesced or recorded in a [history group](#31-history-groups).
 - Undo and redo use the same lazy line-index updates as local edits. Aggregate-based public queries remain accurate immediately. Use `getEagerSnapshot()`, `reconcileNow()`, or `whenReconciled()` when exact cached node offsets are needed.
+
+### 3.1 History groups
+
+A transaction begun with `{ groupHistory: true }` records its edits as one undo entry.
+
+- `beginTransaction` and `withTransaction` take the option. `store.applyEdits` uses it.
+- The group opens with the outermost transaction that asks for it and closes when that transaction ends. Nested transactions join it. Rolling one back removes only its edits from the group.
+- A grouped transaction inside a plain one opens its own group.
+- Undo restores the selection from when the group opened. If the first edit carries a selection, undo restores that one.
+- `UNDO`, `REDO`, `APPLY_REMOTE`, and `HISTORY_CLEAR` end the entry when they change something. Later edits in the group go into a new entry.
+- Typing before or after a group never coalesces with it. Checkpoints do not record that an entry was grouped, so typing within `undoGroupTimeout` of the group's last edit can still join it in a restored store.
+- If a history limit or an eviction discards the entry of an open group, the group records nothing more. Undo therefore never reverts only part of a group for this reason.
+
+### 3.2 History limits
+
+- `historyLimit` counts entries. `0` records no history.
+- `historyMaxBytes` counts the estimated size of all entries. It adds the UTF-8 bytes of the text in each change, both texts for a replacement, and fixed amounts for each change and each entry.
+- Both discard whole entries, oldest first. An entry larger than `historyMaxBytes` is discarded at once.
+- Undo and redo move entries between the stacks and do not change the total size.
+- Checkpoints do not store `historyMaxBytes`. Pass it again on restore.
 
 ## 4. Related Events
 
@@ -164,7 +184,8 @@ History boundaries:
   `overLimit` or `EVICT_CHUNKS`. If an undo or redo entry fails to resolve,
   Reed drops it and the rest of its stack while preserving the document.
   `APPLY_REMOTE` and `HISTORY_CLEAR` emit this event when they clear a
-  non-empty history.
+  non-empty history. An edit emits it when `historyMaxBytes` discards entries,
+  or when `historyLimit` discards a grouped one.
 - `attention-change` when attention records are created, deleted, or migrated
 - `dirty-change`
 

@@ -15,6 +15,7 @@ import type {
   DocumentState,
   LineIndexState,
   HistoryEntry,
+  HistoryGroup,
   HistoryChange,
   HistoryInsertChange,
   HistoryDeleteChange,
@@ -25,7 +26,7 @@ import type {
   SelectionState,
   NonEmptyReadonlyArray,
 } from "../../types/state.js";
-import { pstackPush, pstackPeek, pstackPop, pstackTrimToSize } from "../../types/state.js";
+import { pstackPush, pstackPeek, pstackPop, pstackToArray } from "../../types/state.js";
 import type { ByteOffset, ReadonlyUint8Array } from "../../types/branded.js";
 import type { DeleteBoundaryContext, ReadTextFn } from "../../types/operations.js";
 import { byteOffset, byteLength } from "../../types/branded.js";
@@ -72,6 +73,7 @@ import {
   lastHistoryChange,
   removedLength,
 } from "./history-entry.js";
+import { extendEntrySize, withUndoStack } from "./history-group.js";
 
 // =============================================================================
 // Position Validation
@@ -308,6 +310,8 @@ function canCoalesce(
   now: number,
 ): boolean {
   if (timeout <= 0) return false;
+  // Typing after a group must not join it and be undone with it.
+  if (lastEntry.grouped === true) return false;
   if (now - lastEntry.timestamp > timeout) return false;
   const last = lastHistoryChange(lastEntry);
   if (!last) return false;
@@ -518,6 +522,10 @@ export function historyPush(
   selectionAfter: () => HistorySelectionState,
 ): DocumentState {
   const history = state.history;
+  if (history.limit === 0) return state;
+  if (history.group !== undefined) {
+    return pushToGroup(state, history.group, changes, now, selectionBefore, selectionAfter);
+  }
   if (history.coalesceTimeout <= 0) {
     // Nothing coalesces, so the selection is needed and derived now.
     const entry: HistoryEntry = Object.freeze({
@@ -528,16 +536,8 @@ export function historyPush(
     });
     return pushEntry(state, entry);
   }
-  // Derived on first read: an entry the next keystroke replaces never needs it.
-  let deriveAfter: (() => HistorySelectionState) | undefined = selectionAfter;
-  let anchoredAfter: HistorySelectionState | undefined;
-  const readSelectionAfter = (): HistorySelectionState => {
-    if (deriveAfter !== undefined) {
-      anchoredAfter = deriveAfter();
-      deriveAfter = undefined;
-    }
-    return anchoredAfter!;
-  };
+  // An entry the next keystroke replaces never needs it.
+  const readSelectionAfter = onFirstRead(selectionAfter);
 
   // Try to coalesce with the last entry
   const change = changes[0];
@@ -572,11 +572,7 @@ export function historyPush(
     coalescedTails.set(mergedEntry, { base, tail: merged });
     const [, restUndo] = pstackPop(history.undoStack!);
     return withState(state, {
-      history: Object.freeze({
-        ...history,
-        undoStack: pstackPush(restUndo, mergedEntry),
-        redoStack: null,
-      }),
+      history: withUndoStack(history, pstackPush(restUndo, mergedEntry)),
     });
   }
 
@@ -596,18 +592,73 @@ export function historyPush(
 
 /** Push `entry` as a new undo entry, trimming the stack and clearing redo. */
 function pushEntry(state: DocumentState, entry: HistoryEntry): DocumentState {
-  const history = state.history;
-  // Trim undo stack if it exceeds limit.
-  // The persistent AVL split keeps this O(log limit) after the stack saturates.
-  const undoStack = pstackTrimToSize(pstackPush(history.undoStack, entry), history.limit);
-
+  const { history } = state;
   return withState(state, {
-    history: Object.freeze({
-      ...history,
-      undoStack,
-      redoStack: null, // Clear redo stack on new change
-    }),
+    history: withUndoStack(history, pstackPush(history.undoStack, entry)),
   });
+}
+
+/** `derive`, called once on the first read and dropped then. */
+function onFirstRead<T>(derive: () => T): () => T {
+  let pending: (() => T) | undefined = derive;
+  let value: T | undefined;
+  return () => {
+    if (pending !== undefined) {
+      value = pending();
+      pending = undefined;
+    }
+    return value!;
+  };
+}
+
+/**
+ * Add `changes` to the entry of the open group, or start that entry.
+ *
+ * The group collects its changes in a persistent stack, so an append costs
+ * O(log n) and leaves the entries of earlier states as they were. The entry
+ * builds its array only when read, which `endGroupEntry` does once at the end.
+ */
+function pushToGroup(
+  state: DocumentState,
+  group: HistoryGroup,
+  changes: NonEmptyReadonlyArray<HistoryChange>,
+  now: number,
+  selectionBefore: () => HistorySelectionState,
+  selectionAfter: () => HistorySelectionState,
+): DocumentState {
+  if (group.discarded) return state;
+  const { history } = state;
+  let collected = group.changes;
+  for (const change of changes) collected = pstackPush(collected, change);
+  const readChanges = onFirstRead(() => Object.freeze(pstackToArray(collected)));
+  const readSelectionAfter = onFirstRead(selectionAfter);
+  const makeEntry = (before: HistorySelectionState): HistoryEntry =>
+    Object.freeze({
+      get changes() {
+        return readChanges();
+      },
+      selectionBefore: before,
+      get selectionAfter() {
+        return readSelectionAfter();
+      },
+      timestamp: now,
+      grouped: true,
+    });
+
+  let entry: HistoryEntry;
+  let older = history.undoStack;
+  if (group.changes === null) {
+    // Nothing coalesces into the entry below any more (see `historyPush`).
+    void pstackPeek(older)?.selectionAfter;
+    entry = makeEntry(selectionBefore());
+  } else {
+    const [open, rest] = pstackPop(older!);
+    older = rest;
+    entry = makeEntry(open.selectionBefore);
+    if (history.maxBytes !== undefined) extendEntrySize(entry, open, changes);
+  }
+  const extended = { ...history, group: Object.freeze({ ...group, changes: collected }) };
+  return withState(state, { history: withUndoStack(extended, pstackPush(older, entry)) });
 }
 
 // =============================================================================
@@ -1084,7 +1135,11 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
     newState,
     changes as unknown as NonEmptyReadonlyArray<HistoryChange>,
     op.timestamp ?? state.revision,
-    () => anchorSelection(pieceTable, selectionBefore),
+    // The first entry of a group restores the selection from when the group
+    // opened, unless the edit says which selection it comes from.
+    () =>
+      (op.selection === undefined ? state.history.group?.selectionBefore : null) ??
+      anchorSelection(pieceTable, selectionBefore),
     // Redo restores the selection the edit left in the state, anchored in the
     // edited document like any other history selection.
     deferAnchorSelection(newState.pieceTable, selectionAfter),

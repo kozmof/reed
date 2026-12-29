@@ -14,6 +14,7 @@ import {
   isDocumentStore,
   withTransaction,
 } from "../store/features/store.js";
+import { applyEdits } from "../store/features/apply-edits.js";
 import { DocumentActions, serializeAction, deserializeAction } from "../store/features/actions.js";
 import {
   createInitialState,
@@ -79,6 +80,7 @@ export const store = Object.freeze({
   // Safe boundaries and live-store helpers
   dispatchValidated,
   setValue: setStoreValue,
+  applyEdits,
 
   // Type guards
   isTextEditAction,

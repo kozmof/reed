@@ -75,6 +75,19 @@ export interface DocumentStore {
   batch(actions: readonly DocumentAction[]): DocumentState;
 }
 
+/** Options for `beginTransaction` and `withTransaction`. */
+export interface TransactionOptions {
+  /**
+   * Record every edit of the transaction as one undo entry (default: false).
+   *
+   * Nested transactions join the group whether or not they ask for one. A
+   * nested transaction that asks for one inside a plain transaction opens its
+   * own. UNDO, REDO, APPLY_REMOTE, and HISTORY_CLEAR end the entry, and edits
+   * after them go into a new one.
+   */
+  readonly groupHistory?: boolean;
+}
+
 /**
  * Explicit transaction control methods, separated from the document-action dispatch channel.
  * Each method has its own error contract (see createDocumentStore for details).
@@ -83,8 +96,9 @@ export interface TransactionControl {
   /**
    * Begin a transaction (or nest within an existing one).
    * On throw, the store has already called emergencyReset internally.
+   * @param options - Pass `groupHistory` to record the edits as one undo entry
    */
-  beginTransaction(): void;
+  beginTransaction(options?: TransactionOptions): void;
 
   /**
    * Commit the current transaction level.

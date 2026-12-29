@@ -41,6 +41,7 @@ import { isContinuationByte } from "../core/encoding.js";
 import { MAX_CONTINUATION_BYTES } from "../core/utf8-seam.js";
 import {
   changeDelta,
+  discardedGroup,
   forEachHistoryChange,
   removedLength,
   someHistoryChange,
@@ -1381,11 +1382,15 @@ export function historyForEviction(
   // Keep only the entries newer than the cut. The split shares structure.
   const keepNewerThan = (stack: HistoryState["undoStack"], cut: number) =>
     cut < 0 ? stack : pstackTrimToSize(stack, pstackSize(stack) - cut - 1);
-  return Object.freeze({
-    ...history,
-    undoStack: keepNewerThan(history.undoStack, undoCut),
-    redoStack: keepNewerThan(history.redoStack, redoCut),
-  });
+  const undoStack = keepNewerThan(history.undoStack, undoCut);
+  const redoStack = keepNewerThan(history.redoStack, redoCut);
+  const { group } = history;
+  if (group !== undefined && group.changes !== null && undoStack === null) {
+    // The entry of the open group went too, so the group records nothing more
+    // (see `withUndoStack`).
+    return Object.freeze({ ...history, undoStack, redoStack, group: discardedGroup(group) });
+  }
+  return Object.freeze({ ...history, undoStack, redoStack });
 }
 
 /**

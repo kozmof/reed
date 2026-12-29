@@ -52,6 +52,7 @@ export type {
   HistoryEvictionPolicy,
   HistoryChange,
   HistoryEntry,
+  HistoryGroup,
   HistoryState,
   DocumentMetadata,
   DocumentState,
@@ -122,6 +123,7 @@ export type {
   Unsubscribe,
   DocumentStore,
   TransactionControl,
+  TransactionOptions,
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
   ReadonlyDocumentStore,
@@ -157,7 +159,7 @@ export type {
 export { createReconciliationScheduler } from "./store/index.js";
 
 // Diff types
-export type { DiffEdit, DiffResult, SetValueOptions } from "./store/index.js";
+export type { DiffEdit, DiffResult, SetValueOptions, TextEdit } from "./store/index.js";
 
 // Event types
 export type {
@@ -170,6 +172,7 @@ export type {
   SelectionChangeEvent,
   HistoryChangeEvent,
   HistoryDropEvent,
+  HistoryDropReason,
   AttentionChangeEvent,
   SaveEvent,
   DirtyChangeEvent,

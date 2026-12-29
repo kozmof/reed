@@ -5,6 +5,7 @@ import { isTextEditAction } from "../../types/actions.js";
 import type {
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
+  TransactionOptions,
   Unsubscribe,
 } from "../../types/store.js";
 import { makeBatch } from "./transaction.js";
@@ -236,7 +237,8 @@ export function withEvents(
     // History events. UNDO and REDO that apply an entry change history; an
     // action that discards entries without undoing or redoing them drops it
     // (see `DocumentTransition`): an eviction, an UNDO or REDO that meets an
-    // entry that no longer replays, APPLY_REMOTE, and HISTORY_CLEAR. The piece
+    // entry that no longer replays, APPLY_REMOTE, HISTORY_CLEAR, and an edit
+    // past a history limit. The piece
     // table cannot tell a dropped entry apart from replaying one that changes
     // no bytes, so the reducer's transition says which it was.
     if (historyDropped !== null) {
@@ -362,9 +364,9 @@ export function withEvents(
    * Begin a transaction, pushing a new event buffer level. A nested level
    * keeps the outermost transaction's id. An outermost one takes the next id.
    */
-  function beginTransaction(): void {
+  function beginTransaction(options?: TransactionOptions): void {
     if (disposed) return;
-    withLevelsDetached(() => baseStore.beginTransaction());
+    withLevelsDetached(() => baseStore.beginTransaction(options));
     const transactionId = pendingEventLevels[0]?.transactionId ?? ++lastTransactionId;
     pendingEventLevels.push({ transactionId, events: [] });
   }

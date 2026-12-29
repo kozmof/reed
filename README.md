@@ -109,6 +109,34 @@ doc.dispatch(DocumentActions.setSelection([{ anchor: byteOffset(3), head: byteOf
 
 `dispatch` returns the resulting `DocumentState`. Use that state for subsequent reads.
 
+### Several edits as one undo step
+
+Pass `store.applyEdits` edits in ascending order, with offsets into the current document.
+
+```ts
+const at = position.byteOffset;
+
+store.applyEdits(doc, [
+  { start: at(0), end: at(0), text: "// " }, // equal offsets insert
+  { start: at(8), end: at(11), text: "new" },
+]);
+```
+
+Set `groupHistory` to combine any edits made in a transaction.
+
+```ts
+store.withTransaction(
+  doc,
+  () => {
+    doc.dispatch(store.DocumentActions.insert(at(0), "a"));
+    doc.dispatch(store.DocumentActions.insert(at(5), "b"));
+  },
+  { groupHistory: true },
+);
+```
+
+One undo reverts the whole group. Set `historyMaxBytes` when creating the store to bound the memory large groups can take.
+
 ### Undo / redo
 
 Dispatch undo and redo actions, and query history to update your controls.
