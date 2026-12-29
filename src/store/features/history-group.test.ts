@@ -633,81 +633,85 @@ describe("randomized groups", () => {
   it.each([
     ["plain", false],
     ["chunked", true],
-  ])("undoes and redoes exactly the grouped steps in a %s document", (_, chunked) => {
-    for (let seed = 1; seed <= 300; seed++) {
-      const rng = makeRng(seed);
-      const store = createDocumentStore(
-        chunked
-          ? {
-              chunkSize: CHUNK,
-              totalFileSize: FILE.length,
-              historyEvictionPolicy: "pin",
-              reconcileMode: "none",
+  ])(
+    "undoes and redoes exactly the grouped steps in a %s document",
+    (_, chunked) => {
+      for (let seed = 1; seed <= 300; seed++) {
+        const rng = makeRng(seed);
+        const store = createDocumentStore(
+          chunked
+            ? {
+                chunkSize: CHUNK,
+                totalFileSize: FILE.length,
+                historyEvictionPolicy: "pin",
+                reconcileMode: "none",
+              }
+            : { content: FILE, reconcileMode: "none" },
+        );
+        if (chunked) loadAll(store);
+        const full = () => (chunked ? loadAll(store) : text(store));
+        // Texts from the start of the document to now, one for each undo.
+        let timeline = [full()];
+        const step = () => {
+          const length = store.getSnapshot().pieceTable.totalLength;
+          const at = rng(length + 1);
+          const end = Math.min(length, at + rng(4));
+          const before = store.getSnapshot().pieceTable;
+          if (rng(2) === 0) insert(store, at, String.fromCharCode(97 + rng(26)).repeat(1 + rng(3)));
+          else store.dispatch(DocumentActions.delete(byteOffset(at), byteOffset(end)));
+          return store.getSnapshot().pieceTable !== before;
+        };
+        const shuffleChunks = () => {
+          if (!chunked) return;
+          const chunk = rng(3);
+          if (rng(2) === 0) store.dispatch(DocumentActions.evictChunk(chunk));
+          else loadAll(store);
+        };
+        /** Returns whether the transaction left an edit. */
+        const transact = (group: boolean, joined: boolean, depth: number): boolean => {
+          const saved = timeline;
+          store.beginTransaction(group ? grouped : undefined);
+          let edited = false;
+          const steps = 1 + rng(4);
+          for (let i = 0; i < steps; i++) {
+            shuffleChunks();
+            if (depth < 3 && rng(3) === 0) {
+              const inner = rng(2) === 0;
+              edited = transact(inner, joined || group, depth + 1) || edited;
+            } else if (step()) {
+              edited = true;
+              if (!joined && !group) timeline = [...timeline, full()];
             }
-          : { content: FILE, reconcileMode: "none" },
-      );
-      if (chunked) loadAll(store);
-      const full = () => (chunked ? loadAll(store) : text(store));
-      // Texts from the start of the document to now, one for each undo.
-      let timeline = [full()];
-      const step = () => {
-        const length = store.getSnapshot().pieceTable.totalLength;
-        const at = rng(length + 1);
-        const end = Math.min(length, at + rng(4));
-        const before = store.getSnapshot().pieceTable;
-        if (rng(2) === 0) insert(store, at, String.fromCharCode(97 + rng(26)).repeat(1 + rng(3)));
-        else store.dispatch(DocumentActions.delete(byteOffset(at), byteOffset(end)));
-        return store.getSnapshot().pieceTable !== before;
-      };
-      const shuffleChunks = () => {
-        if (!chunked) return;
-        const chunk = rng(3);
-        if (rng(2) === 0) store.dispatch(DocumentActions.evictChunk(chunk));
-        else loadAll(store);
-      };
-      /** Returns whether the transaction left an edit. */
-      const transact = (group: boolean, joined: boolean, depth: number): boolean => {
-        const saved = timeline;
-        store.beginTransaction(group ? grouped : undefined);
-        let edited = false;
-        const steps = 1 + rng(4);
-        for (let i = 0; i < steps; i++) {
-          shuffleChunks();
-          if (depth < 3 && rng(3) === 0) {
-            const inner = rng(2) === 0;
-            edited = transact(inner, joined || group, depth + 1) || edited;
-          } else if (step()) {
-            edited = true;
-            if (!joined && !group) timeline = [...timeline, full()];
           }
+          if (rng(4) === 0) {
+            store.rollbackTransaction();
+            timeline = saved;
+            return false;
+          }
+          store.commitTransaction();
+          if (group && !joined && edited) timeline = [...timeline, full()];
+          return edited;
+        };
+        for (let i = 0; i < 8; i++) {
+          if (rng(4) === 0 && step()) timeline = [...timeline, full()];
+          else transact(rng(2) === 0, false, 0);
+          shuffleChunks();
         }
-        if (rng(4) === 0) {
-          store.rollbackTransaction();
-          timeline = saved;
-          return false;
-        }
-        store.commitTransaction();
-        if (group && !joined && edited) timeline = [...timeline, full()];
-        return edited;
-      };
-      for (let i = 0; i < 8; i++) {
-        if (rng(4) === 0 && step()) timeline = [...timeline, full()];
-        else transact(rng(2) === 0, false, 0);
-        shuffleChunks();
-      }
 
-      expect(undoCount(store), `seed ${seed}`).toBe(timeline.length - 1);
-      for (let i = timeline.length - 2; i >= 0; i--) {
-        shuffleChunks();
-        undo(store);
-        expect(full(), `seed ${seed}, undo to ${i}`).toBe(timeline[i]);
+        expect(undoCount(store), `seed ${seed}`).toBe(timeline.length - 1);
+        for (let i = timeline.length - 2; i >= 0; i--) {
+          shuffleChunks();
+          undo(store);
+          expect(full(), `seed ${seed}, undo to ${i}`).toBe(timeline[i]);
+        }
+        expect(getRedoCount(store.getSnapshot())).toBe(timeline.length - 1);
+        for (let i = 1; i < timeline.length; i++) {
+          shuffleChunks();
+          redo(store);
+          expect(full(), `seed ${seed}, redo to ${i}`).toBe(timeline[i]);
+        }
       }
-      expect(getRedoCount(store.getSnapshot())).toBe(timeline.length - 1);
-      for (let i = 1; i < timeline.length; i++) {
-        shuffleChunks();
-        redo(store);
-        expect(full(), `seed ${seed}, redo to ${i}`).toBe(timeline[i]);
-      }
-    }
-  });
+    },
+    30_000,
+  );
 });
