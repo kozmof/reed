@@ -61,6 +61,7 @@ import { asFittedKey, byteKey, loadedSumAtOrBelow } from "../core/chunk-anchor.j
 import { decodedCharLength } from "../core/decoded-metrics.js";
 import { PersistentMap } from "../core/persistent-map.js";
 import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
+import { findLineAtPosition } from "../core/line-index-query.js";
 import { changeLineLengthsLazy, type LineLengthChange } from "../core/line-index.js";
 import {
   getBytes,
@@ -106,7 +107,7 @@ import {
   toggleBlockIndex,
   withChunkColumns,
 } from "../core/table-state.js";
-import { evictableRange, replaceChunkBytes } from "./chunk-actions.js";
+import { replaceChunkBytes, uneditedRange } from "./chunk-actions.js";
 import {
   applyChange,
   applyUntrackedEdit,
@@ -170,7 +171,7 @@ type EditedPart = "cell" | "rows" | "cells-before" | "cells-after";
  */
 function placeEnds(
   { pieceTable }: DocumentState,
-  { start: from, end: to, bytes, part }: CellTextEdit,
+  { start: from, end: to, bytes, part }: EndsEdit,
   start: number | null,
   end: number | null,
 ): Omit<PlacedEnds, "id"> {
@@ -216,20 +217,31 @@ function placeEnds(
   };
 }
 
-/**
- * Where `ends` go when `edits`, in ascending order, change the text of `state`. The
- * result is that of making the edits one at a time from the last to the first.
- */
-function moveEnds(
-  state: DocumentState,
-  edits: readonly CellTextEdit[],
-  ends: readonly AttentionEnds[],
-): readonly PlacedEnds[] {
-  // shifts[i] is how far the edits before edit i move what follows them.
+/** What an edit does to attentions. */
+type EndsEdit = Omit<CellTextEdit, "key">;
+
+/** Item `i` is how far the edits before edit `i` move what follows them. */
+function shiftsOf(edits: readonly EndsEdit[]): readonly number[] {
   const shifts = [0];
   for (const { start, end, bytes } of edits) {
     shifts.push(shifts.at(-1)! + bytes.length - (end - start));
   }
+  return shifts;
+}
+
+/**
+ * Where `ends` go when `edits`, in ascending order, change the text of `state`. The
+ * result is that of making the edits one at a time from the last to the first.
+ *
+ * `edits` can leave out those that no end is in. `shiftAt` tells how far the text at an
+ * offset moves by everything before it, given how many of `edits` start before it.
+ */
+function moveEnds(
+  state: DocumentState,
+  edits: readonly EndsEdit[],
+  ends: readonly AttentionEnds[],
+  shiftAt: (offset: number, count: number) => number,
+): readonly PlacedEnds[] {
   const editsUpTo = (offset: number) =>
     partitionPoint(edits.length, (i) => edits[i]!.start <= offset);
   return ends.map(({ id, ...ends }) => {
@@ -267,8 +279,8 @@ function moveEnds(
     }
     return {
       id,
-      start: start === null ? null : start + shifts[startEdits]!,
-      end: end === null ? null : end + shifts[endEdits]!,
+      start: start === null ? null : start + shiftAt(ends.start!, startEdits),
+      end: end === null ? null : end + shiftAt(ends.end!, endEdits),
       startFollows,
       endFollows,
     };
@@ -283,9 +295,16 @@ function withAttentionsMoved(
 ): DocumentState {
   const ends = attentionEndsTouched(state.attention, state.pieceTable.root, edits);
   if (ends.length === 0) return next;
-  const placed = moveEnds(state, edits, ends);
-  const attention = placeAttentionEnds(next.attention, next.pieceTable.root, placed);
-  return attention === next.attention ? next : withState(next, { attention });
+  const shifts = shiftsOf(edits);
+  return withEndsPlaced(
+    next,
+    moveEnds(state, edits, ends, (_, count) => shifts[count]!),
+  );
+}
+
+function withEndsPlaced<S extends DocumentState>(state: S, placed: readonly PlacedEnds[]): S {
+  const attention = placeAttentionEnds(state.attention, state.pieceTable.root, placed);
+  return attention === state.attention ? state : (withState(state, { attention }) as S);
 }
 
 /** Replace [start, end) with `bytes`, which can hold whole rows. */
@@ -315,7 +334,10 @@ function spliceText(state: DocumentState, { start, end, bytes, key }: CellTextEd
   );
 }
 
-/** Apply `edits`, in ascending order, none of which adds or removes a line break. */
+/**
+ * Apply `edits`, in ascending order, none of which adds or removes a line break. The
+ * caller moves the attentions.
+ */
 function editCells(state: DocumentState, edits: readonly CellTextEdit[]): DocumentState {
   const { pieceTable, lineIndex } = state;
   if (edits.length === 0) return state;
@@ -335,11 +357,10 @@ function editCells(state: DocumentState, edits: readonly CellTextEdit[]): Docume
       charDelta: decodedCharLength(bytes) - decodedCharLength(removed),
     });
   }
-  const next = withState(state, {
+  return withState(state, {
     pieceTable: pieceTableApplyEdits(pieceTable, tableEdits, inserted),
     lineIndex: changeLineLengthsLazy(lineIndex, lineChanges),
   });
-  return withAttentionsMoved(state, next, edits);
 }
 
 // =============================================================================
@@ -619,6 +640,70 @@ function columnGaps(
   return gaps;
 }
 
+/**
+ * The attentions of a document whose columns change, and the edits of the rows that
+ * their ends are in. No line breaks come or go, so an end moves by as much as the start
+ * of its row does, and by the edits before it in the row.
+ */
+class RowMarks {
+  readonly #state: DocumentState;
+  readonly #ends: readonly AttentionEnds[];
+  /** The lines that ends are in, in ascending order. */
+  readonly #lines: readonly number[];
+  readonly #edits: EndsEdit[] = [];
+  /** How many of the edits are in earlier lines, for each of the lines with edits. */
+  readonly #firstEdit = new Map<number, number>();
+  readonly #isMarked: ReadonlySet<number>;
+
+  constructor(state: DocumentState) {
+    const { attention, pieceTable } = state;
+    this.#state = state;
+    this.#ends = attentionEndsTouched(attention, pieceTable.root, [
+      { start: 0, end: pieceTable.totalLength },
+    ]);
+    const lines = new Set<number>();
+    for (const { start, end } of this.#ends) {
+      if (start !== null) lines.add(this.#lineAt(start));
+      if (end !== null) lines.add(this.#lineAt(end));
+    }
+    this.#lines = [...lines].sort((a, b) => a - b);
+    this.#isMarked = lines;
+  }
+
+  #lineAt(offset: number): number {
+    const { lineIndex } = this.#state;
+    return (
+      findLineAtPosition(lineIndex.root, byteOffset(offset))?.lineNumber ?? lineIndex.lineCount - 1
+    );
+  }
+
+  /** The lines of [from, to) that ends are in. */
+  linesIn(from: number, to: number): readonly number[] {
+    const before = (line: number) =>
+      partitionPoint(this.#lines.length, (i) => this.#lines[i]! < line);
+    return this.#lines.slice(before(from), before(to));
+  }
+
+  /** Add an edit of `line`. Edits come in the order of the text. */
+  add(line: number, edit: EndsEdit): void {
+    if (!this.#isMarked.has(line)) return;
+    if (!this.#firstEdit.has(line)) this.#firstEdit.set(line, this.#edits.length);
+    this.#edits.push(edit);
+  }
+
+  /** `next`, which has the new columns, with the ends on their cells. */
+  place<S extends DocumentState>(next: S): S {
+    if (this.#ends.length === 0) return next;
+    const shifts = shiftsOf(this.#edits);
+    const placed = moveEnds(this.#state, this.#edits, this.#ends, (offset, count) => {
+      const line = this.#lineAt(offset);
+      const inRow = shifts[count]! - shifts[this.#firstEdit.get(line) ?? count]!;
+      return lineStart(next, line) - lineStart(this.#state, line) + inRow;
+    });
+    return withEndsPlaced(next, placed);
+  }
+}
+
 /** Bring every resident row in line with the columns of `next`. */
 function toggleColumns(state: DocumentState, record: TableState): Step {
   const table = tableOf(state);
@@ -640,11 +725,12 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
   // Look at every chunk before changing any text, as an edit can hold the next one.
   // History can point inside such a chunk. Undo gets there only after it has brought
   // these columns back, and the bytes with them.
-  const rebuilt = new Set(chunks.filter((chunk) => evictableRange(state, chunk) !== null));
+  const rebuilt = new Set(chunks.filter((chunk) => uneditedRange(state, chunk) !== null));
 
   const gaps = columnGaps(before, after);
   const hidden = new HiddenEditor(table);
   const edits: CellTextEdit[] = [];
+  const marks = new RowMarks(state);
   const deltas = new Map<number, number>();
   const blocks = pieceTable.chunked
     ? [...new Set([...chunks, ...table.blocks.keys()])].sort((a, b) => a - b)
@@ -653,7 +739,20 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
     const key = keyOfBlock(pieceTable, block);
     const fileRows = fileRowsReader(state, block);
     for (const { line, first, count } of linesOfBlock(state, block)) {
-      if (typeof first[0] === "number" && rebuilt.has(block)) continue;
+      if (typeof first[0] === "number" && rebuilt.has(block)) {
+        // The chunk changes as a whole. Its cells are those of the file, and only
+        // attentions need to know what happens in their rows.
+        for (const marked of marks.linesIn(line, line + count)) {
+          const ref = rowAfter(first, marked - line);
+          const row = rowOfTable(state, marked)!;
+          for (const edit of rowEdits(state, row, gaps, before, (columns) =>
+            columns.map((column) => startCell(fileRows(ref), ref, column)),
+          )) {
+            marks.add(marked, edit);
+          }
+        }
+        continue;
+      }
       for (let i = 0; i < count; i++) {
         const ref = rowAfter(first, i);
         const row = rowOfTable(state, line + i)!;
@@ -671,6 +770,7 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
           });
         })) {
           edits.push({ ...edit, key });
+          marks.add(line + i, edit);
           delta += edit.bytes.length - (edit.end - edit.start);
         }
         deltas.set(key, (deltas.get(key) ?? 0) + delta);
@@ -679,8 +779,9 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
   }
 
   let text = withTable(editCells(state, edits), { ...next, hidden: hidden.finish() });
+  if (chunks.length > 0) text = rebuildChunks(text, rebuilt, after);
+  text = marks.place(text);
   if (chunks.length > 0) {
-    text = rebuildChunks(text, rebuilt, after);
     const baseLengths = baseChunkLengths(text.table, text.pieceTable.chunkMap);
     text = withState(text, {
       pieceTable: Object.freeze({ ...text.pieceTable, baseLengths }),
@@ -1088,7 +1189,7 @@ function setCells(
     });
   });
   edits.sort((a, b) => a.start - b.start);
-  return { state: editCells(state, edits), changes };
+  return { state: withAttentionsMoved(state, editCells(state, edits), edits), changes };
 }
 
 /** Whether `cells` names a cell again that `seen` holds. Adds it otherwise. */

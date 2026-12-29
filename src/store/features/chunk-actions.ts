@@ -37,11 +37,7 @@ import {
   withChunkColumns,
 } from "../core/table-state.js";
 import { tableChunkProblem, tableDeclarationProblem } from "./table-rules.js";
-import {
-  attentionEndsTouched,
-  hasAttentionForPiece,
-  placeAttentionEnds,
-} from "../core/attention.js";
+import { hasAttentionForPiece } from "../core/attention.js";
 import {
   deriveLoadedChunks,
   keySpan,
@@ -558,7 +554,7 @@ export function evictableRange(state: DocumentState, chunkIndex: number): Evicta
  * of place, so a chunk edits have split costs about as little as one they
  * have not.
  */
-function uneditedRange(state: DocumentState, chunkIndex: number): EvictableRange {
+export function uneditedRange(state: DocumentState, chunkIndex: number): EvictableRange {
   const chunkBytes = state.pieceTable.chunkMap.get(chunkIndex);
   if (chunkBytes === undefined) return null;
   const { pieceTable, table } = state;
@@ -593,11 +589,9 @@ export function chunkIdentity(bytes: ReadonlyUint8Array): object {
 
 /**
  * Give chunk `chunkIndex`, which no edit split or touched, other bytes with as many
- * lines. The caller corrects the selection, revision, and base lengths.
- *
- * An attention can be anchored to the start or the end of the chunk, but not inside it.
- * The new piece keeps the ID of the first one, so an attention at the start stays where
- * it is. One at the end goes to the new end.
+ * lines. The caller corrects the selection, revision, and base lengths, and places the
+ * attentions on the chunk. The new piece keeps the ID of the first one, so an attention
+ * at the start of the chunk is where it was.
  */
 export function replaceChunkBytes(
   state: DocumentState,
@@ -631,19 +625,7 @@ export function replaceChunkBytes(
     bytes.length,
     state.revision + 1,
   );
-  const newEnd = start + bytes.length;
-  const attention = placeAttentionEnds(
-    state.attention,
-    next.root,
-    attentionEndsTouched(state.attention, pieceTable.root, [{ start: end, end }]).map((ends) => ({
-      id: ends.id,
-      start: ends.start === end ? newEnd : null,
-      end: ends.end === end ? newEnd : null,
-      startFollows: false,
-      endFollows: false,
-    })),
-  );
-  return withState(state, { pieceTable: next, lineIndex, attention });
+  return withState(state, { pieceTable: next, lineIndex });
 }
 
 /**

@@ -691,7 +691,7 @@ function pstackBalance<T>(value: T, left: PStack<T>, right: PStack<T>): NonNulla
 /**
  * Join two balanced sequences around `value`, preserving in-order sequence.
  */
-function pstackJoin<T>(left: PStack<T>, value: T, right: PStack<T>): NonNullable<PStack<T>> {
+export function pstackJoin<T>(left: PStack<T>, value: T, right: PStack<T>): NonNullable<PStack<T>> {
   const leftHeight = left?.height ?? 0;
   const rightHeight = right?.height ?? 0;
 

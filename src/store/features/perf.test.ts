@@ -18,6 +18,7 @@ import {
   withTransaction,
 } from "./store.js";
 import { createCheckpoint, encodeCheckpoint, decodeCheckpoint } from "./checkpoint.js";
+import { getUndoCount } from "./history.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
 import { exportTable } from "./table-export.js";
 import { createInitialState, withLineIndexState } from "../core/state.js";
@@ -966,6 +967,26 @@ describe("Attentions and tables", () => {
     });
     assertPerf("insert × 5000 at scattered rows", ms, 7_500, 5_000);
     expect(query.getRowCount(store.getSnapshot()).resident).toBe(rows + 5_000);
+    store.dispose();
+  });
+
+  it("takes remote text with a long history", () => {
+    const rows = 2_000;
+    const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });
+    for (let i = 0; i < 100; i++) {
+      store.table.pasteCells(
+        0,
+        0,
+        Array.from({ length: rows }, () => [String(i)]),
+      );
+    }
+    const ITERS = 500;
+    const ms = bench(() => {
+      const change = { type: "insert", start: byteOffset(0), text: "x" } as const;
+      store.dispatch(DocumentActions.applyRemote([change]));
+    }, ITERS);
+    assertPerf("remote insert after 100 pastes", ms, 1_000, ITERS);
+    expect(getUndoCount(store.getSnapshot())).toBe(100);
     store.dispose();
   });
 

@@ -771,6 +771,42 @@ describe("chunks that are not loaded", () => {
     expect(text()).toBe("a0|b0\na1|b1\ny|\na2|b2\na3|b3\n");
   });
 
+  it("can go after a column operation when an attention on them is gone", () => {
+    const steps: ((table: Store["table"]) => void)[] = [
+      (table) => table.insertColumn(0, { value: "n" }),
+      (table) => table.insertColumn(1, { value: "n" }),
+      (table) => table.deleteColumn(0),
+      (table) => table.deleteColumn(1),
+    ];
+    for (const step of steps) {
+      const opened = chunkedTable(file);
+      const { store, subject, table, text } = opened;
+      loadAll(opened);
+      // In chunk 0, over the chunks 0 and 1, and at the start of chunk 2.
+      for (const [start, end] of [
+        [6, 8],
+        [3, 14],
+        [18, 20],
+      ] as const) {
+        store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(end)));
+      }
+      step(table);
+      expect(subject.evict(0)).toBe(false);
+      const changed = text();
+      for (const id of store.getSnapshot().attention.attentions.keys()) {
+        store.dispatch(DocumentActions.deleteAttention(id));
+      }
+      for (let chunk = 0; chunk < 3; chunk++) {
+        expect(chunkHoldReason(store.getSnapshot(), chunk)).toBe(null);
+        expect(subject.evict(chunk)).toBe(true);
+      }
+      loadAll(opened);
+      expect(text()).toBe(changed);
+      store.dispatch(DocumentActions.undo());
+      expect(text()).toBe("a0|b0\na1|b1\na2|b2\na3|b3\n");
+    }
+  });
+
   it("stay for text that undo changes, also where a column made them shorter", () => {
     const opened = chunkedTable([parse("a0|b0|longest a1|b1|longest"), parse("a2|b2|c2")]);
     const { store, subject, table, text } = opened;

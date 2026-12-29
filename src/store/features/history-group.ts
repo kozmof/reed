@@ -25,11 +25,10 @@ import {
   discardedGroup,
   forEachHistoryChange,
   insertedLength,
-  isTextChange,
   removedLength,
 } from "./history-entry.js";
 
-import { extendEntrySummary } from "./history-anchor.js";
+import { extendEntrySummary, withoutTextChanges } from "./history-anchor.js";
 import { recordSelection } from "./table-selection.js";
 
 type UndoStack = HistoryState["undoStack"];
@@ -341,22 +340,12 @@ export function clearTextHistory(history: HistoryState): HistoryState {
   const ended = endGroupEntry(history);
   let grouped = false;
   let bytes = 0;
-  const keep = (stack: UndoStack): UndoStack => {
-    let kept: UndoStack = null;
-    visitOldest(stack, pstackSize(stack), (entry) => {
-      const changes = entry.changes.filter((change) => !isTextChange(change));
-      if (changes.length === entry.changes.length) kept = pstackPush(kept, entry);
-      else if (changes.length > 0) {
-        kept = pstackPush(kept, Object.freeze({ ...entry, changes: Object.freeze(changes) }));
-      } else {
-        grouped ||= entry.grouped === true;
-        bytes += historyEntrySize(entry);
-      }
-    });
-    return kept;
+  const discard = (entry: HistoryEntry) => {
+    grouped ||= entry.grouped === true;
+    bytes += historyEntrySize(entry);
   };
-  const undoStack = keep(ended.undoStack);
-  const redoStack = keep(ended.redoStack);
+  const undoStack = withoutTextChanges(ended.undoStack, discard);
+  const redoStack = withoutTextChanges(ended.redoStack, discard);
   const next = Object.freeze({ ...ended, undoStack, redoStack });
   const undo = pstackSize(ended.undoStack) - pstackSize(undoStack);
   const redo = pstackSize(ended.redoStack) - pstackSize(redoStack);

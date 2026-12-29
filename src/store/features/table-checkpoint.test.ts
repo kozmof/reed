@@ -387,6 +387,22 @@ describe("a document that was not a table", () => {
     expect(show(undeclared)).toBe("a0|b0");
   });
 
+  it("keeps a chunk that history points into", () => {
+    const store = chunked();
+    load(store, 0, 1);
+    store.dispatch(DocumentActions.insert(byteOffset(0), "x"));
+    store.dispatch(DocumentActions.undo());
+    const pinned = save(store) as { history: { evictionPolicy: string } };
+    const restored = restoreTable({
+      ...pinned,
+      history: { ...pinned.history, evictionPolicy: "pin" },
+    });
+    restored.dispatch(DocumentActions.evictChunk(0));
+    expect(restored.getSnapshot().pieceTable.chunkMap.has(0)).toBe(true);
+    restored.dispatch(DocumentActions.redo());
+    expect(show(restored)).toBe("xa0|b0 a1|b1 a2|b2");
+  });
+
   it("drops history of text between chunks that belongs to no row", () => {
     const store = chunked();
     load(store, 0, 2);

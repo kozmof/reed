@@ -18,7 +18,7 @@ import type {
   SelectionState,
 } from "../../types/state.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
-import { pstackSize, pstackTrimToSize } from "../../types/state.js";
+import { pstackJoin, pstackPop, pstackSize, pstackTrimToSize } from "../../types/state.js";
 import type { ByteOffset } from "../../types/branded.js";
 import { byteOffset } from "../../types/branded.js";
 import type { FittedKey, GapSide, KeyLayout, LoadedNode } from "../core/chunk-anchor.js";
@@ -1267,6 +1267,8 @@ interface ChangeSummary {
   readonly delta: number;
   /** How many of them are row or column operations of a table. */
   readonly operations: number;
+  /** How many of them change text at a position. */
+  readonly texts: number;
 }
 
 type StackNode = NonNullable<HistoryState["undoStack"]>;
@@ -1276,6 +1278,7 @@ const EMPTY_SUMMARY: ChangeSummary = {
   maxKey: -Infinity,
   delta: 0,
   operations: 0,
+  texts: 0,
 };
 const entrySummaryCache = new WeakMap<HistoryEntry, ChangeSummary>();
 // Stack nodes are shared between successive stacks, so a push or pop computes
@@ -1288,6 +1291,7 @@ function combineSummaries(a: ChangeSummary, b: ChangeSummary): ChangeSummary {
     maxKey: Math.max(a.maxKey, b.maxKey),
     delta: a.delta + b.delta,
     operations: a.operations + b.operations,
+    texts: a.texts + b.texts,
   };
 }
 
@@ -1300,8 +1304,10 @@ function addToSummary(
     summary.minKey = Math.min(summary.minKey, key);
     summary.maxKey = Math.max(summary.maxKey, key);
   };
-  if (isTextChange(change)) include(change.afterChunk);
-  else {
+  if (isTextChange(change)) {
+    summary.texts++;
+    include(change.afterChunk);
+  } else {
     if (change.type === "operation") summary.operations++;
     for (const [key] of change.keyDeltas) include(key);
   }
@@ -1349,6 +1355,30 @@ function nodeSummary(node: StackNode | null): ChangeSummary {
 /** How many row and column operations of a table the stacks of `history` hold. */
 export function countOperations({ undoStack, redoStack }: HistoryState): number {
   return nodeSummary(undoStack).operations + nodeSummary(redoStack).operations;
+}
+
+/**
+ * `node` without its text changes, and without the entries that hold nothing else,
+ * which go to `discard`. Parts of the stack that have no text changes are kept as they
+ * are, so t entries with some in a stack of n cost O(t log n).
+ */
+export function withoutTextChanges(
+  node: HistoryState["undoStack"],
+  discard: (entry: HistoryEntry) => void,
+): HistoryState["undoStack"] {
+  if (node === null || nodeSummary(node).texts === 0) return node;
+  const older = withoutTextChanges(node.left, discard);
+  const newer = withoutTextChanges(node.right, discard);
+  const entry = node.value;
+  if (entrySummary(entry).texts === 0) return pstackJoin(older, entry, newer);
+  const changes = entry.changes.filter((change) => !isTextChange(change));
+  if (changes.length > 0) {
+    return pstackJoin(older, Object.freeze({ ...entry, changes: Object.freeze(changes) }), newer);
+  }
+  discard(entry);
+  if (older === null || newer === null) return older ?? newer;
+  const [last, rest] = pstackPop(older);
+  return pstackJoin(rest, last, newer);
 }
 
 /** Add the names of the row and column operations in `node` to `names`. */
@@ -1442,6 +1472,7 @@ function firstInside(node: StackNode | null, firstIndex: number, track: ChunkTra
 /** Where each stack must be cut to evict a chunk (see `firstInside`). */
 interface EvictionCuts {
   readonly anchoredStart: number;
+  readonly rowAligned: boolean;
   readonly undoCut: number;
   readonly redoCut: number;
 }
@@ -1451,7 +1482,8 @@ interface EvictionCuts {
 // keeps the cache over its limit, ChunkManager offers the chunks it keeps
 // again after every load (it skips them only while the document is unchanged
 // since they were refused). The cuts depend only on the history, the chunk,
-// and the chunk's anchored start. Loading or evicting other chunks leaves the
+// the chunk's anchored start, and `rowAligned`, which differs when a document
+// is opened as a table with the history it had. Loading or evicting other chunks leaves the
 // anchored start unchanged, and every edit, undo, and redo replaces the
 // history object, so the cuts are kept per history object.
 const evictionCutCache = new WeakMap<HistoryState, Map<number, EvictionCuts>>();
@@ -1464,12 +1496,13 @@ function evictionCuts(
 ) {
   let byChunk = evictionCutCache.get(history);
   const cached = byChunk?.get(chunkIndex);
-  if (cached !== undefined && cached.anchoredStart === anchoredStart) return cached;
+  if (cached?.anchoredStart === anchoredStart && cached.rowAligned === rowAligned) return cached;
   const key = chunkIndex - 1;
   const cut = (stack: HistoryState["undoStack"], direction: 1 | -1) =>
     firstInside(stack, 0, { key, direction, start: anchoredStart, rowAligned });
   const cuts: EvictionCuts = {
     anchoredStart,
+    rowAligned,
     undoCut: cut(history.undoStack, -1),
     redoCut: cut(history.redoStack, 1),
   };
