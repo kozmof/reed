@@ -24,8 +24,12 @@ import {
   describeChunkGeometry,
   insertChunkPieceAt,
   isChunkByteLengthValid,
+  getRawByte,
   pieceTableDelete,
 } from "../core/piece-table.js";
+import { LF } from "../core/cell-format.js";
+import { createTableState } from "../core/table-state.js";
+import { tableChunkProblem, tableDeclarationProblem } from "./table-rules.js";
 import { hasAttentionForPiece } from "../core/attention.js";
 import { deriveLoadedChunks, keySpan, loadedChunkLengths } from "../core/chunk-anchor.js";
 import { declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
@@ -208,6 +212,7 @@ function declarationsAgree(a: ChunkMetadata, b: ChunkMetadata): boolean {
 function planDeclaration(
   pieceTable: DocumentState["pieceTable"],
   metadata: readonly ChunkMetadata[],
+  table: { readonly columns: number | undefined } | null,
 ):
   | { readonly entries: MetadataByChunk; readonly chunkOffsets: readonly number[] | null }
   | { readonly problem: string } {
@@ -229,7 +234,21 @@ function planDeclaration(
     if (entries.get(chunkIndex)?.lineCount === undefined) entries.set(chunkIndex, entry);
   }
   const geometry = checkDeclaredGeometry(pieceTable, entries);
-  return "problem" in geometry ? geometry : { entries, chunkOffsets: geometry.chunkOffsets };
+  if ("problem" in geometry) return geometry;
+  const { chunkOffsets } = geometry;
+  if (table !== null) {
+    const problem =
+      chunkOffsets === null
+        ? "a table needs every chunk declared at once, with lengths that add up to totalFileSize"
+        : tableDeclarationProblem(entries.values(), table.columns);
+    if (problem !== null) return { problem };
+  }
+  return { entries, chunkOffsets };
+}
+
+/** What `planDeclaration` has to check for a table that is not declared yet. */
+function undeclaredTable(state: DocumentState, action: DeclareChunkMetadataAction) {
+  return state.table?.fileColumns === null ? { columns: action.columns } : null;
 }
 
 /** Why a DECLARE_CHUNK_METADATA is refused, or null when it is accepted. */
@@ -237,8 +256,12 @@ export function chunkDeclarationRejection(
   state: DocumentState,
   action: DeclareChunkMetadataAction,
 ): string | null {
-  const plan = planDeclaration(state.pieceTable, action.metadata);
-  return "problem" in plan ? plan.problem : null;
+  const plan = planDeclaration(state.pieceTable, action.metadata, undeclaredTable(state, action));
+  if ("problem" in plan) return plan.problem;
+  const declared = state.table?.fileColumns ?? null;
+  return declared !== null && action.columns !== undefined && action.columns !== declared
+    ? `the table is already declared with ${declared} columns`
+    : null;
 }
 
 export function declareChunkMetadata(
@@ -248,7 +271,7 @@ export function declareChunkMetadata(
   // Validate the complete declaration before changing either side-cache. The
   // reducer is the final invariant boundary because callers may dispatch the
   // public action directly instead of going through StreamingDocumentLoader.
-  const plan = planDeclaration(state.pieceTable, action.metadata);
+  const plan = planDeclaration(state.pieceTable, action.metadata, undeclaredTable(state, action));
   if ("problem" in plan) return state;
   const { entries, chunkOffsets } = plan;
 
@@ -272,6 +295,7 @@ export function declareChunkMetadata(
   if (!changed) return state;
 
   return withState(state, {
+    ...(state.table?.fileColumns === null && { table: createTableState(action.columns!, 0) }),
     pieceTable: Object.freeze({ ...state.pieceTable, chunkMetadata: metadata, chunkOffsets }),
     lineIndex: withUnloadedLineCounts(state.lineIndex, unloadedCounts, unloadedLineCount),
   });
@@ -312,7 +336,9 @@ export function chunkLoadRejection(
   for (const { chunkIndex, data } of chunks) {
     if (seen.has(chunkIndex) || pieceTable.chunkMap.has(chunkIndex)) continue;
     seen.add(chunkIndex);
-    const problem = chunkLoadProblem(pieceTable, chunkIndex, data.length);
+    const problem =
+      chunkLoadProblem(pieceTable, chunkIndex, data.length) ??
+      tableChunkProblem(state, chunkIndex, unwrapReadonlyUint8Array(data));
     if (problem !== null) return problem;
   }
   return null;
@@ -338,6 +364,9 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
     // byte through its get trap.
     const data = new Uint8Array(unwrapReadonlyUint8Array(chunk.data));
     if (chunkLoadProblem(state.pieceTable, chunk.chunkIndex, data.length) !== null) return state;
+    if (state.table !== undefined) {
+      if (state.table.fileColumns === null || data[data.length - 1] !== LF) return state;
+    }
     prepared.push({ chunkIndex: chunk.chunkIndex, data });
   }
   if (prepared.length === 0) return state;
@@ -384,6 +413,7 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
       nextPieceID,
       nextExpectedChunk,
     });
+    const linesBefore = lineIndex.lineCount;
     lineIndex = repairChunkLines(
       lineIndex,
       next,
@@ -392,6 +422,10 @@ export function loadChunks(state: DocumentState, action: LoadChunksAction): Docu
       chunk.data.length,
       state.revision + prepared.length,
     );
+    // A chunk of a table holds whole rows, so every line it adds is a row.
+    if (state.table !== undefined && lineIndex.lineCount - linesBefore !== declaredLineCount) {
+      return state;
+    }
     pieceTable = next;
   }
   lineIndex = withUnloadedLineCounts(lineIndex, asReadonlyMap(unloadedCounts), unloadedLineCount);
@@ -448,11 +482,16 @@ function evictableRange(state: DocumentState, chunkIndex: number): EvictableRang
 function uneditedRange(state: DocumentState, chunkIndex: number): EvictableRange {
   const chunkBytes = state.pieceTable.chunkMap.get(chunkIndex);
   if (chunkBytes === undefined) return null;
-  const range = findPristineChunkRange(state.pieceTable.root, chunkIndex, chunkBytes.length);
-  if (range === null || hasAddPieceTouchingRange(state.pieceTable.root, range.start, range.end)) {
-    return null;
+  const { pieceTable } = state;
+  const range = findPristineChunkRange(pieceTable.root, chunkIndex, chunkBytes.length);
+  if (range === null) return null;
+  if (pieceTable.rowAligned) {
+    // The chunk ends with LF, so what follows it is another row. Text before it is
+    // part of its first row unless it ends with LF too.
+    const { start } = range;
+    return start === 0 || getRawByte(pieceTable, byteOffset(start - 1)) === LF ? range : null;
   }
-  return range;
+  return hasAddPieceTouchingRange(pieceTable.root, range.start, range.end) ? null : range;
 }
 
 /**

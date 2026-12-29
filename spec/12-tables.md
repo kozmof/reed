@@ -4,13 +4,15 @@
 
 Reed can convert CSV and TSV files into a form where each line is a row, load them as chunks that hold whole rows, and read their cells.
 
-| Concern                       | Location                                                                            |
-| ----------------------------- | ----------------------------------------------------------------------------------- |
-| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                     |
-| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                               |
-| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                    |
-| Cell reads                    | `src/store/core/cell-index.ts`                                                      |
-| Tests                         | `cell-format.test.ts`, `row-plan.test.ts` and `cell-index.test.ts` beside the files |
+| Concern                       | Location                                                                                                   |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                                            |
+| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                                                      |
+| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                                           |
+| Cell reads                    | `src/store/core/cell-index.ts`                                                                             |
+| Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                      |
+| Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                        |
+| Tests                         | `cell-format.test.ts`, `row-plan.test.ts`, `cell-index.test.ts` and `table-rules.test.ts` beside the files |
 
 ## 2. Canonical form
 
@@ -78,3 +80,35 @@ Row numbers are resident line numbers. Use `query.toFileLine` and `query.toResid
 ### 4.1 Cell index
 
 The first read of a row scans it for delimiters. The result is kept in a `WeakMap` keyed by the line node. Editing a line replaces its node (see [invariant 2.7](../docs/invariants.md)), so nothing has to be invalidated. The index is not part of the state, and documents whose cells are never read do not pay for it.
+
+## 5. Table stores
+
+Pass `table: {}` to a function that creates a store to edit the document as a table. The option is off by default, and stores without it work as before.
+
+- `content` must end with LF, or be empty. The first row sets the number of columns
+- With `chunked: true`, pass `totalFileSize`. Declare every chunk with its line count, and the number of columns, in one `DECLARE_CHUNK_METADATA` before the first load. `createStreamingDocumentLoader` does this when its config has `columns`
+- `normalizeInsertedLineEndings: true` is rejected
+- `table.validateOnLoad` says when loaded text is checked. `"lazy"`, the default, checks a row when it is first read, which throws `TableFormatError` for a row that is not in the canonical form. `"eager"` checks everything on load. Use it for text that did not come from `planRowAlignedChunks`
+
+`query.getColumnCount` reads the number of columns from the state, so it is known before any row loads.
+
+### 5.1 Text edits
+
+`INSERT`, `DELETE`, `REPLACE` and `APPLY_EDITS` have to stay inside one cell. The store throws a `RangeError` and changes nothing when an edit
+
+- inserts a line break, US or DLE
+- removes US or LF
+- goes after the last row
+- starts or ends inside an escape
+
+`APPLY_REMOTE` follows the same rules, except that its text can hold whole escapes. One bad change rejects the whole action.
+
+The reducer applies these checks whenever the state holds a table record (`state.table`).
+
+### 5.2 Chunks
+
+Every chunk holds whole rows. A load is rejected, with a warning through the `logger`, when the bytes do not end with LF or do not hold the declared number of rows.
+
+Text typed where chunks are missing goes into the row that follows the gap, whatever side the caret was on. It stays in that row when the missing chunks load.
+
+A chunk stays in memory while edits change one of its rows. Edits in the rows next to it do not keep it. A chunk whose first row is joined to the text before it is never evicted. No accepted edit joins rows, so this only guards states made with `documentReducer` directly.

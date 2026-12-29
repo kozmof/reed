@@ -145,16 +145,17 @@ Canonical form and conversion
 Cell index and reads
 
 - [x] Add the `WeakMap` cell index (§A.3)
-- [ ] Check loaded rows when their cell index is built (§A.3.2), in stores with `table`
+- [x] Check loaded rows when their cell index is built (§A.3.2), in stores with `table`
 - [x] Add the `query` and `rendering` read functions for rows and cells (§A.4)
 - [ ] Add the read functions for row and column references, and take the column count from the table record (§A.4)
 
 Cell mode
 
-- [ ] Add the `table` option, its types, and the table record in the state (§A.1.1)
-- [ ] Enforce the canonical form at every entry point (§A.5.4)
-- [ ] Enforce chunk rules R2, R3, and R4 (§A.8.1)
-- [ ] Keep text inserted at an unloaded gap with the following row (§A.8.10)
+- [x] Add the `table` option, its types, and the table record in the state (§A.1.1). `collaboration` comes with collaboration, after 7.0.0
+- [x] Enforce the canonical form at every entry point (§A.5.4). Changes of `APPLY_REMOTE` are checked one by one, not as a whole
+- [x] Enforce chunk rules R2, R3, and R4 (§A.8.1)
+- [x] Keep text inserted at an unloaded gap with the following row (§A.8.10)
+- [ ] Check the text of a restored checkpoint with `validateOnLoad: "eager"`
 
 Table operations and history
 

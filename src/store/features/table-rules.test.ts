@@ -1,0 +1,300 @@
+/**
+ * Test stores that edit a table: what they accept, and where text goes when chunks
+ * are missing.
+ */
+
+import { describe, expect, it } from "vitest";
+import { query } from "../../api/query.js";
+import type { DocumentAction } from "../../types/actions.js";
+import { byteLength, byteOffset } from "../../types/branded.js";
+import type { DocumentStoreConfig } from "../../types/state.js";
+import { TableFormatError } from "../core/cell-format.js";
+import { getValue } from "../core/piece-table.js";
+import { DocumentActions } from "./actions.js";
+import { documentReducer } from "./reducer.js";
+import { createStreamingDocumentLoader } from "./streaming-loader.js";
+import { createDocumentStore } from "./store.js";
+
+const encode = (text: string) => new TextEncoder().encode(text);
+/** Write a table with "|" for US and "~" for DLE. */
+const table = (text: string) => text.replaceAll("|", "\u001f").replaceAll("~", "\u0010");
+const show = (text: string) => text.replaceAll("\u001f", "|").replaceAll("\u0010", "~");
+const at = byteOffset;
+
+const open = (text: string, config: DocumentStoreConfig["table"] = {}) =>
+  createDocumentStore({ content: table(text), table: config, reconcileMode: "none" });
+
+/** A store for the rows in `chunks`, and the warnings it gives. */
+function openChunks(
+  chunks: readonly string[],
+  columns = 2,
+  config: DocumentStoreConfig["table"] = {},
+) {
+  const warnings: string[] = [];
+  const data = chunks.map((chunk) => encode(table(chunk)));
+  const store = createDocumentStore({
+    chunked: true,
+    table: config,
+    totalFileSize: data.reduce((sum, { length }) => sum + length, 0),
+    reconcileMode: "none",
+    logger: { warn: (message: string) => warnings.push(message), error: () => {} },
+  });
+  const metadata = data.map(({ length }, chunkIndex) => ({
+    chunkIndex,
+    byteLength: length,
+    lineCount: chunks[chunkIndex]!.split("\n").length - 1,
+  }));
+  store.dispatch(DocumentActions.declareChunkMetadata(metadata, columns));
+  return {
+    store,
+    warnings,
+    data,
+    metadata,
+    load: (index: number) => store.dispatch(DocumentActions.loadChunk(index, data[index]!)),
+    text: () => show(getValue(store.getSnapshot().pieceTable)),
+  };
+}
+
+describe("creating a table store", () => {
+  it("keeps a record only in the state of a table", () => {
+    expect("table" in createDocumentStore({ content: "a\n" }).getSnapshot()).toBe(false);
+    expect(open("a|b\nc|d\n").getSnapshot().table).toMatchObject({ fileColumns: 2, fileRows: 2 });
+    expect(open("").getSnapshot().table).toMatchObject({ fileColumns: 0, fileRows: 0 });
+  });
+
+  it.each([
+    [{ content: "a" }, TableFormatError],
+    [{ normalizeInsertedLineEndings: true }, /cannot be combined/],
+    [{ chunked: true }, /requires totalFileSize/],
+    [{ table: { validateOnLoad: "never" } }, /'lazy' or 'eager'/],
+    [{ table: 1 }, TypeError],
+  ])("rejects %o", (config, error) => {
+    expect(() => createDocumentStore({ table: {}, ...config } as DocumentStoreConfig)).toThrow(
+      error,
+    );
+  });
+
+  it("checks the content at once only with validateOnLoad: eager", () => {
+    for (const [text, problem] of [
+      ["a|b\nc\n", "row 1 is not valid: it has 1 cells in a table of 2 columns"],
+      ["a\r\n", "row 0 is not valid: it holds a CR"],
+      ["a\n~x\n", "row 1 is not valid: it holds an unknown escape"],
+      ["~\n", "row 0 is not valid: it holds an unknown escape"],
+    ] as const) {
+      expect(() => open(text, { validateOnLoad: "eager" })).toThrow(problem);
+      const store = open(text);
+      expect(() => {
+        for (let row = 0; row < 2; row++) query.getCellCount(store.getSnapshot(), row);
+      }).toThrow(problem);
+    }
+    expect(() => open("a|~~~n~~x\n", { validateOnLoad: "eager" })).not.toThrow();
+  });
+});
+
+describe("text edits of a table", () => {
+  const text = "a|b~~\n|~n\n";
+  const cases: readonly (readonly [string, DocumentAction, string | null])[] = [
+    ["typing in a cell", DocumentActions.insert(at(1), "x"), "ax|b~~\n|~n\n"],
+    ["typing in an empty cell", DocumentActions.insert(at(6), "x"), "a|b~~\nx|~n\n"],
+    ["typing before an escape", DocumentActions.insert(at(3), "x"), "a|bx~~\n|~n\n"],
+    ["typing after an escape", DocumentActions.insert(at(5), "x"), "a|b~~x\n|~n\n"],
+    ["replacing an escape", DocumentActions.replace(at(3), at(5), "x"), "a|bx\n|~n\n"],
+    ["a line break", DocumentActions.insert(at(1), "\n"), null],
+    ["a CR", DocumentActions.replace(at(0), at(1), "\r"), null],
+    ["a delimiter", DocumentActions.insert(at(1), "\u001f"), null],
+    ["an escape", DocumentActions.insert(at(1), "\u0010n"), null],
+    ["typing inside an escape", DocumentActions.insert(at(4), "x"), null],
+    ["deleting half an escape", DocumentActions.delete(at(3), at(4)), null],
+    ["deleting a delimiter", DocumentActions.delete(at(1), at(2)), null],
+    ["replacing across a line break", DocumentActions.replace(at(4), at(6), ""), null],
+    ["typing after the last row", DocumentActions.insert(at(10), "x"), null],
+    [
+      "one bad edit of several",
+      DocumentActions.applyEdits([
+        { start: at(0), end: at(1), text: "x" },
+        { start: at(1), end: at(2), text: "" },
+      ]),
+      null,
+    ],
+    [
+      "remote text with an escape",
+      DocumentActions.applyRemote([{ type: "insert", start: at(1), text: "\u0010n" }]),
+      "a~n|b~~\n|~n\n",
+    ],
+    [
+      "remote text with a broken escape",
+      DocumentActions.applyRemote([{ type: "insert", start: at(1), text: "\u0010" }]),
+      null,
+    ],
+    [
+      "a remote change that joins rows",
+      DocumentActions.applyRemote([
+        { type: "insert", start: at(1), text: "x" },
+        { type: "delete", start: at(6), length: byteLength(1) },
+      ]),
+      null,
+    ],
+  ];
+
+  it.each(cases)("%s", (_, action, expected) => {
+    const store = open(text);
+    const before = store.getSnapshot();
+    if (expected === null) {
+      expect(() => store.dispatch(action)).toThrow(RangeError);
+      expect(store.getSnapshot()).toBe(before);
+    } else {
+      store.dispatch(action);
+      expect(show(getValue(store.getSnapshot().pieceTable))).toBe(expected);
+    }
+  });
+
+  it("rejects typing into an empty table", () => {
+    expect(() => open("").dispatch(DocumentActions.insert(at(0), "x"))).toThrow(RangeError);
+  });
+});
+
+describe("chunks of a table", () => {
+  const chunks = ["a0|b0\n", "a1|b1\na2|b2\n", "a3|b3\n"];
+
+  it("has its columns before any row loads", () => {
+    const { store } = openChunks(chunks);
+    expect(query.getColumnCount(store.getSnapshot())).toBe(2);
+    expect(query.getRowCount(store.getSnapshot())).toEqual({ resident: 0, total: 4 });
+  });
+
+  it("needs a whole declaration first", () => {
+    const { data, metadata } = openChunks(chunks);
+    const declare = (entries: typeof metadata, columns?: number) => {
+      const warnings: string[] = [];
+      const store = createDocumentStore({
+        chunked: true,
+        table: {},
+        totalFileSize: 24,
+        logger: { warn: (message: string) => warnings.push(message), error: () => {} },
+      });
+      store.dispatch(DocumentActions.declareChunkMetadata(entries, columns));
+      store.dispatch(DocumentActions.loadChunk(0, data[0]!));
+      expect(store.getSnapshot().pieceTable.totalLength).toBe(0);
+      expect(warnings).toHaveLength(2);
+      expect(warnings[1]).toContain("needs all of its chunks declared first");
+      return warnings[0];
+    };
+    expect(declare(metadata)).toContain("needs its number of columns");
+    expect(declare(metadata, 0)).toContain("columns must be a positive integer");
+    expect(declare(metadata.slice(1), 2)).toContain("every chunk declared at once");
+    for (const lineCount of [undefined, 0]) {
+      const entries = [metadata[0]!, { ...metadata[1]!, lineCount: lineCount! }, metadata[2]!];
+      expect(declare(entries, 2)).toContain("chunk 1 of a table needs its number of rows");
+    }
+  });
+
+  it("does not change its columns", () => {
+    const { store, warnings, metadata } = openChunks(chunks);
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata, 2));
+    expect(warnings).toEqual([]);
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata, 3));
+    expect(warnings[0]).toContain("already declared with 2 columns");
+    expect(query.getColumnCount(store.getSnapshot())).toBe(2);
+  });
+
+  it("rejects a chunk that does not hold the declared rows", () => {
+    const { store, warnings } = openChunks(chunks);
+    const load = (index: number, text: string) => {
+      store.dispatch(DocumentActions.loadChunk(index, encode(table(text))));
+      expect(store.getSnapshot().pieceTable.totalLength).toBe(0);
+      return warnings.pop();
+    };
+    expect(load(0, "a0|b01")).toContain("chunk 0 does not end with LF");
+    expect(load(1, "a1|b1xa2|b2\n")).toContain("chunk 1 has 1 rows, but 2 are declared");
+    expect(load(0, "a|\r|b\n")).toContain("chunk 0 holds a CR");
+  });
+
+  it("checks rows on load only with validateOnLoad: eager", () => {
+    const bad = ["a0|b0\n", "a1|b1\na2|b2\n", "a3bb3\n"];
+    const eager = openChunks(bad, 2, { validateOnLoad: "eager" });
+    eager.load(0);
+    eager.load(2);
+    expect(eager.text()).toBe("a0|b0\n");
+    expect(eager.warnings[0]).toContain("row 0 of chunk 2 is not valid: it has 1 cells");
+    eager.store.dispatch(
+      DocumentActions.loadChunk(
+        1,
+        Uint8Array.from([97, 31, 98, 10, 97, 31, 255, 51, 52, 53, 54, 10]),
+      ),
+    );
+    expect(eager.warnings[1]).toContain("row 1 of chunk 1 is not valid: it is not valid UTF-8");
+    const lazy = openChunks(bad);
+    lazy.load(2);
+    expect(() => query.getCellText(lazy.store.getSnapshot(), 0, 0)).toThrow(TableFormatError);
+  });
+
+  it("takes its columns from the config of a loader", async () => {
+    const { data, metadata } = openChunks(chunks);
+    const store = createDocumentStore({ chunked: true, table: {}, totalFileSize: 24 });
+    const source = { loadChunk: async (index: number) => data[index]! };
+    expect(() => createStreamingDocumentLoader(store, source, metadata)).toThrow(
+      "needs its number of columns",
+    );
+    const loader = createStreamingDocumentLoader(store, source, metadata, { columns: 2 });
+    await loader.setViewport(1, 1);
+    expect(show(getValue(store.getSnapshot().pieceTable))).toContain("a1|b1\na2|b2\n");
+    loader.dispose();
+  });
+
+  it.each([
+    ["without placing the caret", false],
+    ["at the caret", true],
+  ])("keeps text typed after a gap in its row, %s", (_, caret) => {
+    const { store, load, text } = openChunks(chunks);
+    load(0);
+    load(2);
+    const start = at(6);
+    if (caret) store.dispatch(DocumentActions.setSelection([{ anchor: start, head: start }]));
+    store.dispatch(DocumentActions.insert(start, "X"));
+    expect(text()).toBe("a0|b0\nXa3|b3\n");
+    load(1);
+    expect(text()).toBe("a0|b0\na1|b1\na2|b2\nXa3|b3\n");
+    if (caret) expect(store.getSnapshot().selection.ranges[0].head).toBe(19);
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe(chunks.join(""));
+  });
+
+  it("keeps a caret with the row after a gap", () => {
+    const { store, load } = openChunks(chunks);
+    load(0);
+    load(2);
+    expect(query.getCellCount(store.getSnapshot(), 1)).toEqual({ count: 2, complete: true });
+    store.dispatch(DocumentActions.setSelection([{ anchor: at(6), head: at(6) }]));
+    load(1);
+    expect(store.getSnapshot().selection.ranges[0].head).toBe(18);
+  });
+
+  it("evicts a chunk next to edited rows, but not an edited one", () => {
+    const { store, load, text } = openChunks(chunks);
+    for (const index of [0, 1, 2]) load(index);
+    store.dispatch(DocumentActions.insert(at(6), "X"));
+    for (const index of [0, 1, 2]) store.dispatch(DocumentActions.evictChunk(index));
+    expect(text()).toBe("Xa1|b1\na2|b2\n");
+    store.dispatch(DocumentActions.undo());
+    // Redo would need the chunk, though its text is what was loaded.
+    store.dispatch(DocumentActions.evictChunk(1));
+    expect(text()).toBe("a1|b1\na2|b2\n");
+    store.dispatch(DocumentActions.redo());
+    expect(text()).toBe("Xa1|b1\na2|b2\n");
+  });
+
+  it("refuses to evict a chunk joined to the text before it", () => {
+    const { store, load } = openChunks(chunks);
+    load(0);
+    load(1);
+    // Only a state edited without the checks can have joined rows.
+    const { table: record, ...plain } = store.getSnapshot();
+    const deleted = documentReducer(plain, DocumentActions.delete(at(5), at(6)));
+    const joined = { ...deleted, table: record! };
+    for (const chunk of [0, 1]) {
+      expect(documentReducer(joined, DocumentActions.evictChunk(chunk, true))).toBe(joined);
+    }
+    const undone = { ...documentReducer(deleted, DocumentActions.undo()), table: record! };
+    expect(documentReducer(undone, DocumentActions.evictChunk(1))).not.toBe(undone);
+  });
+});

@@ -52,6 +52,66 @@ export class TableFormatError extends Error {
   override readonly name = "TableFormatError";
 }
 
+const strictDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function isValidUtf8(bytes: Uint8Array): boolean {
+  try {
+    strictDecoder.decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What keeps `bytes`, whole rows of a table with `columns` columns, from being in
+ * the canonical form, or null when nothing does. Rows count from 0.
+ *
+ * @complexity O(n) in the length of `bytes`
+ */
+export function canonicalFormProblem(
+  bytes: Uint8Array,
+  columns: number,
+): { readonly row: number; readonly problem: string } | null {
+  let row = 0;
+  let cells = 1;
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i]!;
+    if (byte > US) continue;
+    if (byte === US) cells++;
+    else if (byte === LF) {
+      if (cells !== columns) {
+        return { row, problem: `it has ${cells} cells in a table of ${columns} columns` };
+      }
+      row++;
+      cells = 1;
+    } else if (byte === DLE) {
+      if (ESCAPE_LETTERS[bytes[++i] ?? 0] === 0) {
+        return { row, problem: "it holds an unknown escape" };
+      }
+    } else if (byte === CR) return { row, problem: "it holds a CR" };
+  }
+  if (bytes.length > 0 && bytes[bytes.length - 1] !== LF) {
+    return { row, problem: "it does not end with LF" };
+  }
+  if (isValidUtf8(bytes)) return null;
+  // Find the row only now, as this is rare.
+  for (let start = 0, at = 0; ; at++) {
+    const end = bytes.indexOf(LF, start) + 1;
+    if (end === 0 || !isValidUtf8(bytes.subarray(start, end))) {
+      return { row: at, problem: "it is not valid UTF-8" };
+    }
+    start = end;
+  }
+}
+
+/** Whether `text` can be the text of one cell, with its escapes complete. */
+export function isCellText(text: string): boolean {
+  if (/[\n\r]/.test(text) || text.includes(CELL_DELIMITER)) return false;
+  if (!text.includes(CELL_ESCAPE)) return true;
+  return Array.from(text.matchAll(ESCAPE_PAIR)).every(([, letter]) => UNESCAPED.has(letter!));
+}
+
 /**
  * The text that stands for `value` in a table document. Most values stay as they
  * are. A surrogate without its pair becomes U+FFFD, since UTF-8 cannot hold it.

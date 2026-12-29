@@ -30,6 +30,8 @@ import { byteOffset, byteLength, pieceID } from "../../types/branded.js";
 import type { ByteOffset, ByteLength, PieceID } from "../../types/branded.js";
 import { textEncoder } from "./encoding.js";
 import { emptyAttentionLayerState } from "./attention-state.js";
+import { canonicalFormProblem, LF, TableFormatError } from "./cell-format.js";
+import { countFirstRowCells, createTableState } from "./table-state.js";
 import { GrowableBuffer } from "./growable-buffer.js";
 import {
   asReadonlyMap,
@@ -52,7 +54,7 @@ export function generatePieceID(): PieceID {
  * Default configuration values.
  */
 const DEFAULT_CONFIG: Required<
-  Omit<DocumentStoreConfigBase, "logger" | "historyMaxBytes" | "chunked">
+  Omit<DocumentStoreConfigBase, "logger" | "historyMaxBytes" | "chunked" | "table">
 > & {
   reconcileMode: "idle" | "sync" | "none";
 } = {
@@ -114,8 +116,29 @@ export function assertValidDocumentStoreRuntimeConfig(config: DocumentStoreRunti
   }
 }
 
+/** Check the `table` option, which a restored store takes too. */
+export function assertValidTableConfig(table: unknown): void {
+  if (table === undefined) return;
+  if (typeof table !== "object" || table === null) {
+    throw new TypeError(`table must be an object: ${String(table)}`);
+  }
+  const { validateOnLoad } = table as { validateOnLoad?: unknown };
+  if (validateOnLoad !== undefined && validateOnLoad !== "lazy" && validateOnLoad !== "eager") {
+    throw new Error(`table.validateOnLoad must be 'lazy' or 'eager': ${String(validateOnLoad)}`);
+  }
+}
+
 function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   assertValidDocumentStoreRuntimeConfig(config);
+  assertValidTableConfig(config.table);
+  if (config.table !== undefined) {
+    if (config.normalizeInsertedLineEndings === true) {
+      throw new Error("table cannot be combined with normalizeInsertedLineEndings");
+    }
+    if (config.chunked === true && !config.totalFileSize) {
+      throw new Error("table with chunked: true requires totalFileSize");
+    }
+  }
   if (config.content !== undefined && typeof config.content !== "string") {
     throw new TypeError("content must be a string");
   }
@@ -252,10 +275,12 @@ export function freezeLineIndexState<M extends EvaluationMode = EvaluationMode>(
  * Create an empty piece table state.
  * @param chunked - Whether the content loads as chunks.
  * @param totalFileSize - Known total byte length of the file. 0 = unknown.
+ * @param rowAligned - Whether every chunk holds whole lines.
  */
 export function createEmptyPieceTableState(
   chunked: boolean = false,
   totalFileSize: number = 0,
+  rowAligned: boolean = false,
 ): PieceTableState {
   return freezePieceTableState({
     root: null,
@@ -265,6 +290,7 @@ export function createEmptyPieceTableState(
     totalLength: 0,
     chunkMap: new Map<number, ReadonlyUint8Array>(),
     chunked,
+    rowAligned,
     chunkOffsets: null,
     nextExpectedChunk: 0,
     loadedChunks: new Set<number>(),
@@ -444,7 +470,10 @@ export function createPieceTableState(content: string): PieceTableState {
   return createPieceTableFromBytes(textEncoder.encode(content));
 }
 
-function createPieceTableFromBytes(originalBuffer: Uint8Array): PieceTableState {
+function createPieceTableFromBytes(
+  originalBuffer: Uint8Array,
+  rowAligned = false,
+): PieceTableState {
   prepareBufferMetrics(originalBuffer);
   if (originalBuffer.length === 0) {
     return createEmptyPieceTableState();
@@ -469,6 +498,7 @@ function createPieceTableFromBytes(originalBuffer: Uint8Array): PieceTableState 
     totalLength: originalBuffer.length,
     chunkMap: new Map<number, ReadonlyUint8Array>(),
     chunked: false,
+    rowAligned,
     chunkOffsets: null,
     nextExpectedChunk: 0,
     loadedChunks: new Set<number>(),
@@ -726,15 +756,18 @@ export function createInitialState(config: DocumentStoreConfig = {}): DocumentSt
   const mergedConfig = { ...DEFAULT_CONFIG, ...config };
   const content = mergedConfig.content;
   const bytes = textEncoder.encode(content);
+  const { table } = config;
+  const rowAligned = table !== undefined;
+  const lineIndex = createLineIndexFromBytes(content, bytes, mergedConfig.maxDirtyRanges);
 
   return Object.freeze({
     revision: 0,
     selectionRevision: 0,
     pieceTable:
       content.length > 0
-        ? createPieceTableFromBytes(bytes)
-        : createEmptyPieceTableState(mergedConfig.chunked, mergedConfig.totalFileSize),
-    lineIndex: createLineIndexFromBytes(content, bytes, mergedConfig.maxDirtyRanges),
+        ? createPieceTableFromBytes(bytes, rowAligned)
+        : createEmptyPieceTableState(mergedConfig.chunked, mergedConfig.totalFileSize, rowAligned),
+    lineIndex,
     selection: createInitialSelectionState(),
     history: createInitialHistoryState(
       mergedConfig.historyLimit,
@@ -744,7 +777,34 @@ export function createInitialState(config: DocumentStoreConfig = {}): DocumentSt
     ),
     metadata: createInitialMetadata(config),
     attention: emptyAttentionLayerState,
+    ...(table !== undefined && {
+      table: createTableFromBytes(
+        bytes,
+        lineIndex.lineCount - 1,
+        mergedConfig.chunked === true,
+        table.validateOnLoad === "eager",
+      ),
+    }),
   });
+}
+
+/** The table record of a document that starts with `bytes`, or loads its rows as chunks. */
+function createTableFromBytes(
+  bytes: Uint8Array,
+  rows: number,
+  chunked: boolean,
+  validate: boolean,
+) {
+  if (chunked) return createTableState(null, 0);
+  if (bytes.length > 0 && bytes[bytes.length - 1] !== LF) {
+    throw new TableFormatError("the content of a table must end with LF");
+  }
+  const columns = countFirstRowCells(bytes);
+  const found = validate ? canonicalFormProblem(bytes, columns) : null;
+  if (found !== null) {
+    throw new TableFormatError(`row ${found.row} is not valid: ${found.problem}`);
+  }
+  return createTableState(columns, rows);
 }
 
 /**

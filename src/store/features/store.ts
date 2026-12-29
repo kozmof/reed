@@ -49,6 +49,7 @@ import {
   type WarnSink,
 } from "./diagnostics.js";
 import { withEvents } from "./event-store.js";
+import { chunkFormatProblem } from "./table-rules.js";
 import {
   createReconciliationScheduler,
   type ReconciliationSchedulerOptions,
@@ -128,7 +129,7 @@ interface EvictionWarning {
  */
 function createStoreOverState(
   initialState: DocumentState,
-  config: DocumentStoreRuntimeConfig,
+  config: DocumentStoreRuntimeConfig & Pick<DocumentStoreConfig, "table">,
 ): StoreCore {
   // Internal mutable state
   let state = initialState;
@@ -138,6 +139,7 @@ function createStoreOverState(
   }> = [];
   const reconcileMode = config.reconcileMode ?? "idle";
   const logger = config.logger;
+  const validateOnLoad = config.table?.validateOnLoad === "eager";
   let disposed = false;
   // Clone the listeners array when it changes during notification so the active
   // iteration keeps its snapshot. Otherwise, mutate it in place. Adding a listener
@@ -416,7 +418,14 @@ function createStoreOverState(
   function commit(action: DocumentAction): DocumentTransition {
     if (disposed) return { state, historyDropped: null, chunkRejected: null };
     const from = state.pieceTable;
-    const transition = reduceDocument(state, action);
+    const formatProblem =
+      validateOnLoad && (action.type === "LOAD_CHUNK" || action.type === "LOAD_CHUNKS")
+        ? chunkFormatProblem(state, action)
+        : null;
+    const transition =
+      formatProblem === null
+        ? reduceDocument(state, action)
+        : { state, historyDropped: null, chunkRejected: formatProblem };
     const changed = transition.state !== state;
     if (changed) setState(transition.state);
     // A refused load changes nothing a rollback could undo, so warn at once

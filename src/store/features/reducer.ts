@@ -32,6 +32,7 @@ import {
   selectionRangesWithKeys,
 } from "./history-anchor.js";
 import { createPoint, createAttention, deleteAttention } from "../core/attention.js";
+import { assertCellEdit } from "./table-rules.js";
 import {
   chunkDeclarationRejection,
   chunkLoadRejection,
@@ -230,6 +231,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
     case "INSERT": {
       const position = validateBoundaryPosition(state, action.start, "INSERT start");
       if (action.text.length === 0) return state;
+      if (state.table !== undefined) assertCellEdit(state, position, position, action.text);
       const insertText = state.metadata.normalizeInsertedLineEndings
         ? normalizeLineEndings(action.text, state.metadata.lineEnding)
         : action.text;
@@ -252,6 +254,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       if (end - start <= 0) return state;
       validateBoundaryPosition(state, start, "DELETE start");
       validateBoundaryPosition(state, end, "DELETE end");
+      if (state.table !== undefined) assertCellEdit(state, start, end, "");
       return applyEdit(state, {
         kind: "delete",
         position: start,
@@ -270,6 +273,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       if (!valid) return state;
       validateBoundaryPosition(state, start, "REPLACE start");
       validateBoundaryPosition(state, end, "REPLACE end");
+      if (state.table !== undefined) assertCellEdit(state, start, end, action.text);
       const replaceText = state.metadata.normalizeInsertedLineEndings
         ? normalizeLineEndings(action.text, state.metadata.lineEnding)
         : action.text;
@@ -292,6 +296,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
         if (start === end && text.length === 0) return;
         validateBoundaryPosition(state, start, `edits[${i}].start`);
         validateBoundaryPosition(state, end, `edits[${i}].end`);
+        if (state.table !== undefined) assertCellEdit(state, start, end, text);
         edits.push({
           start,
           end,
@@ -356,6 +361,9 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
             change.start,
             "APPLY_REMOTE insert start",
           );
+          if (state.table !== undefined) {
+            assertCellEdit(newState, position, position, insertText, true);
+          }
           // A remote offset cannot say which side of an unloaded chunk it is
           // on. Text inserted at the local cursor goes where the cursor is, as
           // local typing would, which keeps remote text typed into a document
@@ -387,6 +395,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
           if (!valid || end - start <= 0) continue;
           validateBoundaryPosition(newState, start, "APPLY_REMOTE delete start");
           validateBoundaryPosition(newState, end, "APPLY_REMOTE delete end");
+          if (state.table !== undefined) assertCellEdit(newState, start, end, "", true);
           didApplyChange = true;
           // Untracked edits keep no history, so only the text is needed. It
           // keeps a leading U+FEFF, which the line index counts.

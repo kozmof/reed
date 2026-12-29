@@ -18,6 +18,7 @@ import { isValidChunkMetadata } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
 import { createChunkManager, type ChunkLoader, type ChunkManagerConfig } from "./chunk-manager.js";
 import { checkDeclaredGeometry } from "./chunk-actions.js";
+import { tableDeclarationProblem } from "./table-rules.js";
 
 // =============================================================================
 // Public interfaces
@@ -44,6 +45,12 @@ export interface StreamingDocumentLoaderConfig {
    * when not provided.
    */
   chunkManagerConfig?: ChunkManagerConfig;
+
+  /**
+   * How many columns the file has. Required for a store with `table`: pass
+   * `columns` of the plan that `planRowAlignedChunks` returned.
+   */
+  columns?: number;
 }
 
 /**
@@ -159,6 +166,10 @@ export function createStreamingDocumentLoader(
   if ("problem" in geometry) {
     throw new RangeError(`createStreamingDocumentLoader: ${geometry.problem}`);
   }
+  if (store.getSnapshot().table?.fileColumns === null) {
+    const problem = tableDeclarationProblem(metadata, config.columns);
+    if (problem !== null) throw new RangeError(`createStreamingDocumentLoader: ${problem}`);
+  }
   const { totalFileSize } = pieceTable;
   const declaredBytes = metadata.reduce((sum, { byteLength }) => sum + byteLength, 0);
   if (totalFileSize > 0 && declaredBytes !== totalFileSize) {
@@ -180,7 +191,7 @@ export function createStreamingDocumentLoader(
   // Declare all chunk metadata upfront so the store can answer total line-count
   // queries even while most chunks are not yet loaded.
   if (metadata.length > 0) {
-    store.dispatch(DocumentActions.declareChunkMetadata([...metadata]));
+    store.dispatch(DocumentActions.declareChunkMetadata([...metadata], config.columns));
   }
 
   async function setViewport(startChunkIndex: number, endChunkIndex: number): Promise<void> {

@@ -46,6 +46,7 @@ Functional suites (`pnpm test`):
 - `src/store/features/declared-layout.test.ts`: declared chunk layouts, their checkpoints, `planFixedChunks`, and the byte limit on loaded chunks
 - `src/store/core/cell-format.test.ts`: how cell values are written and read back
 - `src/store/core/cell-index.test.ts`: reading rows and cells, checked against splitting the text
+- `src/store/features/table-rules.test.ts`: which edits and chunks a table store accepts, and typing next to missing chunks
 - `src/store/features/table-model.test.ts`: the undo rules for tables, on a model with random edits, loads and evictions. Set `TABLE_FUZZ_RUNS` to run more
 - `src/store/features/row-plan.test.ts`: reading CSV and TSV into row-aligned chunks, checked against a naive reader
 - `src/store/core/file-lines.test.ts`: conversion between resident and file lines, checked against the rebuilt file

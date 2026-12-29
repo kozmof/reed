@@ -620,6 +620,7 @@ function restorePieceTable(
     totalLength,
     chunkMap: readonlyChunkMap,
     chunked,
+    rowAligned: false,
     chunkOffsets,
     nextExpectedChunk,
     loadedChunks,
@@ -1108,7 +1109,9 @@ function findStackReplayFailure(
       const insert = insertedLength(change, direction);
       const start = change.position + loadedLengthAtOrBelow(pieceTable, change.afterChunk);
       // Without chunks only the length matters, and every key is NO_CHUNK.
-      const layout = chunked ? doc : { root: null, totalLength: length, nextExpectedChunk: 0 };
+      const layout = chunked
+        ? doc
+        : { root: null, totalLength: length, nextExpectedChunk: 0, rowAligned: false };
       const failure = changeReplayFailure(layout, start, remove, insert, change.afterChunk);
       if (failure === "range") {
         return {

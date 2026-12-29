@@ -153,6 +153,19 @@ export { createStreamingDocumentLoader, planFixedChunks } from "./store/index.js
 
 // Tables
 export type {
+  TableConfig,
+  ColumnRef,
+  RowRef,
+  RowRange,
+  TableColumn,
+  RowSegment,
+  TableOperation,
+  HiddenRow,
+  HiddenCell,
+  ChunkColumns,
+  TableState,
+} from "./types/index.js";
+export type {
   CellCount,
   CellLocation,
   CellRange,

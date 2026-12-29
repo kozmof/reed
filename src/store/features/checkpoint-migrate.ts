@@ -876,7 +876,7 @@ function anchorV1Positions(data: CheckpointWireData): CheckpointWireData {
         // `endpointSides`). Malformed offsets are kept for restore to report.
         const [anchorSide, headSide] =
           isInt(range[0]) && isInt(range[1])
-            ? endpointSides(range[0], range[1])
+            ? endpointSides(range[0], range[1], false)
             : (["before", "before"] as const);
         const [anchorPos, anchorKey] = anchor(doc, range[0], anchorSide);
         const [headPos, headKey] = anchor(doc, range[1], headSide);

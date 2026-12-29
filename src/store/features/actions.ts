@@ -115,7 +115,7 @@ function normalizeDeserializedAction(action: DocumentAction): DocumentAction {
         action.maxLoadedBytes,
       );
     case "DECLARE_CHUNK_METADATA":
-      return DocumentActions.declareChunkMetadata(action.metadata);
+      return DocumentActions.declareChunkMetadata(action.metadata, action.columns);
   }
 }
 
@@ -382,11 +382,16 @@ export const DocumentActions = {
    * Allows getLineCountFromIndex to include unloaded chunk line counts.
    * Does not increment state.revision and does not emit a content-change event.
    * @param metadata - Array of chunk metadata entries
+   * @param columns - How many columns the file has, for a store with `table`
    */
-  declareChunkMetadata(metadata: readonly ChunkMetadata[]): DeclareChunkMetadataAction {
+  declareChunkMetadata(
+    metadata: readonly ChunkMetadata[],
+    columns?: number,
+  ): DeclareChunkMetadataAction {
     return Object.freeze({
       type: "DECLARE_CHUNK_METADATA",
       metadata: freezeChunkMetadata(metadata),
+      ...(columns !== undefined && { columns }),
     });
   },
 };

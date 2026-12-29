@@ -47,7 +47,10 @@ export function asFittedKey(key: number): FittedKey {
  * tree and which chunks have ever loaded. It holds no text, so keeping it
  * does not keep chunk bytes alive.
  */
-export type KeyLayout = Pick<PieceTableState, "root" | "totalLength" | "nextExpectedChunk">;
+export type KeyLayout = Pick<
+  PieceTableState,
+  "root" | "totalLength" | "nextExpectedChunk" | "rowAligned"
+>;
 
 /** Placement key of the bytes in `piece` (constant across the piece). */
 export function pieceKey(piece: PieceNode): number {

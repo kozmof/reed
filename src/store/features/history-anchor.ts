@@ -130,10 +130,15 @@ function freezeSelection<R extends SelectionRange | HistorySelectionRange>(
  * A cursor takes the side text typed there takes, so it stays next to that
  * text. A range's start stays with the content after it and its end with the
  * content before it, so a chunk that loads at either edge lands outside the
- * range (see `GapSide`).
+ * range (see `GapSide`). With `rowAligned`, a cursor stays with the line that
+ * starts at the gap, as text typed there does.
  */
-export function endpointSides(anchor: number, head: number): readonly [GapSide, GapSide] {
-  if (anchor === head) return ["before", "before"];
+export function endpointSides(
+  anchor: number,
+  head: number,
+  rowAligned: boolean,
+): readonly [GapSide, GapSide] {
+  if (anchor === head) return rowAligned ? ["after", "after"] : ["before", "before"];
   return anchor < head ? ["after", "before"] : ["before", "after"];
 }
 
@@ -160,7 +165,7 @@ export function selectionRange(
   if (pieceTable.nextExpectedChunk === 0 || (anchorKey === undefined && headKey === undefined)) {
     return Object.freeze({ anchor, head });
   }
-  const [anchorSide, headSide] = endpointSides(anchor, head);
+  const [anchorSide, headSide] = endpointSides(anchor, head, pieceTable.rowAligned);
   const keep = (offset: number, key: number | undefined, side: GapSide): key is number =>
     key !== undefined &&
     endpointKeyFitsAt(pieceTable, offset, key) &&
@@ -270,6 +275,8 @@ export function insertionKey(
   offset: number,
 ): FittedKey {
   if (pieceTable.nextExpectedChunk === 0) return asFittedKey(NO_CHUNK);
+  // The text goes into the line at `offset`, wherever the caret came from.
+  if (pieceTable.rowAligned) return placementKey(pieceTable, offset, undefined, "after");
   // The primary range first: it is the one an edit usually comes from.
   let key = endpointKeyAt(pieceTable, selection.ranges[selection.primaryIndex], offset);
   for (let i = 0; key === undefined && i < selection.ranges.length; i++) {
@@ -670,6 +677,7 @@ export class RemoteBatchSelection implements RemoteSelectionTracker {
   /** The placement key for text inserted at `offset` (see `insertionKey`). */
   insertionKey(pieceTable: PieceTableState, offset: number): FittedKey {
     if (pieceTable.nextExpectedChunk === 0) return asFittedKey(NO_CHUNK);
+    if (pieceTable.rowAligned) return placementKey(pieceTable, offset, undefined, "after");
     // Each range once: a caret has both endpoints at the offset.
     const stamp = ++this.#stamp;
     const candidates: number[] = [];
@@ -920,7 +928,7 @@ function anchorChunkedUncached(
 ): HistorySelectionState {
   return freezeSelection(
     selection.ranges.map((range): HistorySelectionRange => {
-      const [anchorSide, headSide] = endpointSides(range.anchor, range.head);
+      const [anchorSide, headSide] = endpointSides(range.anchor, range.head, layout.rowAligned);
       const anchorKey = placementKey(layout, range.anchor, range.anchorAfterChunk, anchorSide);
       const headKey = placementKey(layout, range.head, range.headAfterChunk, headSide);
       return Object.freeze({
@@ -961,8 +969,8 @@ export function deferAnchorSelection(
   selection: SelectionState,
 ): () => HistorySelectionState {
   if (pieceTable.nextExpectedChunk === 0) return () => anchorUnchunked(selection);
-  const { root, totalLength, nextExpectedChunk } = pieceTable;
-  const layout: KeyLayout = { root, totalLength, nextExpectedChunk };
+  const { root, totalLength, nextExpectedChunk, rowAligned } = pieceTable;
+  const layout: KeyLayout = { root, totalLength, nextExpectedChunk, rowAligned };
   const loaded = loadedChunkLengths(pieceTable);
   return () => anchorChunked(layout, loaded, selection);
 }
@@ -1315,6 +1323,8 @@ function nodeSummary(node: StackNode | null): ChangeSummary {
  */
 interface ChunkTrack {
   readonly key: number;
+  /** Text at the chunk's very start is inside it (see `PieceTableState.rowAligned`). */
+  readonly rowAligned: boolean;
   readonly direction: 1 | -1;
   start: number;
 }
@@ -1331,11 +1341,15 @@ interface ChunkTrack {
  * it resolves by counting the chunk's bytes, which eviction removes. A change
  * that removes bytes from the start on removes the chunk's own bytes, which
  * only a loaded chunk has.
+ *
+ * With `rowAligned`, text at the chunk's start went into its first line, which
+ * is gone without the chunk, so that is inside too.
  */
 function changeInsideChunk(change: HistoryChange, track: ChunkTrack): boolean {
   if (change.afterChunk > track.key) return false;
   if (change.afterChunk === track.key) {
     if (change.position > track.start) return true;
+    if (track.rowAligned && change.position === track.start) return true;
     const removed = removedLength(change, track.direction);
     if (removed > 0 && change.position + removed > track.start) return true;
   }
@@ -1386,13 +1400,18 @@ interface EvictionCuts {
 // history object, so the cuts are kept per history object.
 const evictionCutCache = new WeakMap<HistoryState, Map<number, EvictionCuts>>();
 
-function evictionCuts(history: HistoryState, chunkIndex: number, anchoredStart: number) {
+function evictionCuts(
+  history: HistoryState,
+  chunkIndex: number,
+  anchoredStart: number,
+  rowAligned: boolean,
+) {
   let byChunk = evictionCutCache.get(history);
   const cached = byChunk?.get(chunkIndex);
   if (cached !== undefined && cached.anchoredStart === anchoredStart) return cached;
   const key = chunkIndex - 1;
   const cut = (stack: HistoryState["undoStack"], direction: 1 | -1) =>
-    firstInside(stack, 0, { key, direction, start: anchoredStart });
+    firstInside(stack, 0, { key, direction, start: anchoredStart, rowAligned });
   const cuts: EvictionCuts = {
     anchoredStart,
     undoCut: cut(history.undoStack, -1),
@@ -1421,7 +1440,8 @@ function evictionCutsAt(
   start: number,
 ): { readonly undoCut: number; readonly redoCut: number } {
   if (history.undoStack === null && history.redoStack === null) return NO_CUTS;
-  return evictionCuts(history, chunkIndex, toAnchoredOffset(pieceTable, chunkIndex - 1, start));
+  const anchoredStart = toAnchoredOffset(pieceTable, chunkIndex - 1, start);
+  return evictionCuts(history, chunkIndex, anchoredStart, pieceTable.rowAligned);
 }
 
 /**
@@ -1432,7 +1452,7 @@ function evictionCutsAt(
  * and lies past the chunk's start in the document it applies to. Such a
  * position resolves by counting the chunk's bytes, so it cannot be resolved
  * once they are gone. The chunk's start is fine: it stays meaningful without
- * the chunk's bytes.
+ * the chunk's bytes, except with `rowAligned` (see `changeInsideChunk`).
  *
  * Each change records its position in the document it applies to, not in the
  * current one, and edits before the chunk move the chunk. The guard therefore

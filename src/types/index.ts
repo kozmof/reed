@@ -172,3 +172,18 @@ export {
   LINE_ZERO,
   COLUMN_ZERO,
 } from "./branded.js";
+
+// Table types
+export type {
+  TableConfig,
+  ColumnRef,
+  RowRef,
+  RowRange,
+  TableColumn,
+  RowSegment,
+  TableOperation,
+  HiddenRow,
+  HiddenCell,
+  ChunkColumns,
+  TableState,
+} from "./table.js";

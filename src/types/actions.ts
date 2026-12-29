@@ -329,6 +329,11 @@ export interface DeclareChunkMetadataAction {
    * values does nothing, and with a line count it lacked adds the count.
    */
   readonly metadata: readonly ChunkMetadata[];
+  /**
+   * How many columns the file has. A store with `table` requires it, together with
+   * every chunk and its line count. Other stores ignore it.
+   */
+  readonly columns?: number;
 }
 
 // =============================================================================
@@ -824,6 +829,12 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
             );
           }
         }
+      }
+      if (
+        declAction.columns !== undefined &&
+        (!isNonNegativeInteger(declAction.columns) || declAction.columns === 0)
+      ) {
+        errors.push('DECLARE_CHUNK_METADATA "columns" must be a positive integer when present');
       }
       break;
     }

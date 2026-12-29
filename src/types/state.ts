@@ -6,6 +6,7 @@
 import type { ByteOffset, ByteLength, CharOffset, PieceID, ReadonlyUint8Array } from "./branded.js";
 import type { AttentionLayerState } from "./attention.js";
 import type { GrowableBuffer } from "../store/core/growable-buffer.js";
+import type { TableConfig, TableState } from "./table.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
 import type {
   ReconciliationScheduler,
@@ -184,6 +185,12 @@ export interface PieceTableState {
   readonly chunkMap: ReadonlyMap<number, ReadonlyUint8Array>;
   /** Whether the document loads its content as chunks. */
   readonly chunked: boolean;
+  /**
+   * Whether every chunk holds whole lines, as in a store with `table`. Text typed
+   * where chunks are missing then stays with the text after the gap, since it
+   * goes into the line that starts there.
+   */
+  readonly rowAligned: boolean;
   /**
    * The declared layout, or null when there is none. Holds the file offset at
    * which each chunk starts, followed by the file size, so chunk `i` covers
@@ -857,6 +864,8 @@ export interface DocumentState<M extends EvaluationMode = EvaluationMode> {
    * automatically. CREATE_ATTENTION and DELETE_ATTENTION change the set.
    */
   readonly attention: AttentionLayerState;
+  /** Rows and columns of the table, in a store created with `table` only. */
+  readonly table?: TableState;
 }
 
 // =============================================================================
@@ -941,6 +950,16 @@ export interface DocumentStoreConfigBase {
    * for chunks of one size.
    */
   chunked?: boolean;
+  /**
+   * Edit the document as a table (default: off). The text must be in the canonical
+   * form, which `planRowAlignedChunks` makes from CSV and TSV. The store then has
+   * `table` functions that change rows, columns and cells, and other edits have to
+   * stay inside one cell.
+   *
+   * With `chunked`, pass `totalFileSize` and declare every chunk, its line count,
+   * and the number of columns before the first load.
+   */
+  table?: TableConfig;
   /** File encoding. Reed currently supports UTF-8 only. */
   encoding?: "utf-8";
   /** Line ending style (default: 'lf') */

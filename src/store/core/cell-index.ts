@@ -9,7 +9,14 @@
 import type { DocumentState, LineIndexNode } from "../../types/state.js";
 import { byteOffset, type ByteOffset } from "../../types/branded.js";
 import { lowerBound } from "./binary-search.js";
-import { CELL_DELIMITER, decodeCell, LF, US } from "./cell-format.js";
+import {
+  canonicalFormProblem,
+  CELL_DELIMITER,
+  decodeCell,
+  LF,
+  TableFormatError,
+  US,
+} from "./cell-format.js";
 import { contentDecoder } from "./encoding.js";
 import { isWholeFileLine } from "./file-lines.js";
 import { findLineAtPosition, findLineByNumber, iterateLineRange } from "./line-index-query.js";
@@ -92,10 +99,23 @@ interface CellBoundaries {
 
 const boundariesByLine = new WeakMap<LineIndexNode, CellBoundaries>();
 
-function cellBoundaries(state: DocumentState, node: LineIndexNode, start: number): CellBoundaries {
+/**
+ * The boundaries of line `row`, which starts at `start`. In a table, the first read
+ * of a row also checks that it is in the canonical form.
+ */
+function cellBoundaries(
+  state: DocumentState,
+  node: LineIndexNode,
+  row: number,
+  start: number,
+): CellBoundaries {
   const cached = boundariesByLine.get(node);
   if (cached !== undefined) return cached;
   const bytes = getBytes(state.pieceTable, byteOffset(start), byteOffset(start + node.lineLength));
+  if (state.table !== undefined) {
+    const found = canonicalFormProblem(bytes, state.table.visibleColumns.length);
+    if (found !== null) throw new TableFormatError(`row ${row} is not valid: ${found.problem}`);
+  }
   const delimiters: number[] = [];
   for (let i = bytes.indexOf(US); i >= 0; i = bytes.indexOf(US, i + 1)) delimiters.push(i);
   const boundaries = {
@@ -111,7 +131,7 @@ function* rowsBetween(state: DocumentState, first: number, last: number): Genera
   for (const { node, lineNumber, startOffset } of lines) {
     // Only the line after the last LF is empty. It is not a row.
     if (node.lineLength === 0) return;
-    const { delimiters, contentLength } = cellBoundaries(state, node, startOffset);
+    const { delimiters, contentLength } = cellBoundaries(state, node, lineNumber, startOffset);
     yield {
       row: lineNumber,
       start: startOffset,
@@ -145,8 +165,9 @@ export function getRowCount(state: DocumentState): RowCount {
   return Object.freeze({ resident, total: resident + unloadedLineCount });
 }
 
-/** The cells of the first row, or 0 without rows. */
+/** The columns of a table. Without a table record, the cells of the first row, or 0. */
 export function getColumnCount(state: DocumentState): number {
+  if (state.table !== undefined) return state.table.visibleColumns.length;
   const first = rowAt(state, 0);
   return first === null ? 0 : cellCount(first);
 }
