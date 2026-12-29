@@ -233,7 +233,7 @@ describe("getVisibleLines", () => {
   });
 
   it("reports resident coordinates separately from expected unloaded lines", () => {
-    const initial = createInitialState({ chunkSize: 64 });
+    const initial = createInitialState({ chunked: true });
     const state = documentReducer(
       initial,
       DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 64, lineCount: 3 }]),
@@ -622,7 +622,7 @@ describe("estimateTotalHeight (large document sampling)", () => {
   });
 
   it("uses base height for unloaded lines in large documents", () => {
-    const initial = createInitialState({ chunkSize: 64 });
+    const initial = createInitialState({ chunked: true });
     const declared = documentReducer(
       initial,
       DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 64, lineCount: 150 }]),

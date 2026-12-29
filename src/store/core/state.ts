@@ -58,7 +58,6 @@ const DEFAULT_CONFIG: Required<
 } = {
   content: "",
   historyLimit: 1000,
-  chunkSize: 65536,
   encoding: "utf-8",
   lineEnding: "lf",
   undoGroupTimeout: 0,
@@ -123,11 +122,9 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   if (config.encoding !== undefined && config.encoding !== "utf-8") {
     throw new Error(`encoding must be 'utf-8': ${String(config.encoding)}`);
   }
-  if (
-    config.chunkSize !== undefined &&
-    (!Number.isInteger(config.chunkSize) || config.chunkSize < 0)
-  ) {
-    throw new Error("chunkSize must be a non-negative integer");
+  // Ignoring it would quietly open an empty document that accepts no chunks.
+  if ("chunkSize" in config && config.chunkSize !== undefined) {
+    throw new TypeError("Reed 7.0.0 removed chunkSize: pass chunked: true instead");
   }
   if (
     config.totalFileSize !== undefined &&
@@ -138,13 +135,8 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   if (config.chunked !== undefined && typeof config.chunked !== "boolean") {
     throw new TypeError(`chunked must be a boolean: ${String(config.chunked)}`);
   }
-  if (config.chunked === true) {
-    if (config.content !== undefined && config.content.length > 0) {
-      throw new Error("chunked: true requires empty content, because chunks supply the content");
-    }
-    if (!config.chunkSize && !config.totalFileSize) {
-      throw new Error("chunked: true without chunkSize requires a positive totalFileSize");
-    }
+  if (config.chunked === true && config.content !== undefined && config.content.length > 0) {
+    throw new Error("chunked: true requires empty content, because chunks supply the content");
   }
   if (
     config.historyLimit !== undefined &&
@@ -258,15 +250,12 @@ export function freezeLineIndexState<M extends EvaluationMode = EvaluationMode>(
 
 /**
  * Create an empty piece table state.
- * @param chunkSize - Bytes per chunk for large-file streaming. 0 = non-chunked (default).
+ * @param chunked - Whether the content loads as chunks.
  * @param totalFileSize - Known total byte length of the file. 0 = unknown.
- * @param chunked - Whether the content loads as chunks. Pass true with a
- *   `chunkSize` of 0 to take every chunk length from a declared layout.
  */
 export function createEmptyPieceTableState(
-  chunkSize: number = 0,
+  chunked: boolean = false,
   totalFileSize: number = 0,
-  chunked: boolean = chunkSize > 0,
 ): PieceTableState {
   return freezePieceTableState({
     root: null,
@@ -276,7 +265,6 @@ export function createEmptyPieceTableState(
     totalLength: 0,
     chunkMap: new Map<number, ReadonlyUint8Array>(),
     chunked,
-    chunkSize,
     chunkOffsets: null,
     nextExpectedChunk: 0,
     loadedChunks: new Set<number>(),
@@ -481,7 +469,6 @@ function createPieceTableFromBytes(originalBuffer: Uint8Array): PieceTableState 
     totalLength: originalBuffer.length,
     chunkMap: new Map<number, ReadonlyUint8Array>(),
     chunked: false,
-    chunkSize: 0,
     chunkOffsets: null,
     nextExpectedChunk: 0,
     loadedChunks: new Set<number>(),
@@ -731,8 +718,7 @@ export function createInitialMetadata(config: DocumentStoreConfig = {}): Documen
 /**
  * Create initial document state from configuration.
  *
- * When `content` is empty and `chunked` or a positive `chunkSize` is configured,
- * the piece table is initialized in chunked mode and `chunkMap` starts empty.
+ * With `chunked`, the piece table starts in chunked mode with an empty `chunkMap`.
  * The caller then populates the document by dispatching `LOAD_CHUNK` actions.
  */
 export function createInitialState(config: DocumentStoreConfig = {}): DocumentState {
@@ -741,21 +727,13 @@ export function createInitialState(config: DocumentStoreConfig = {}): DocumentSt
   const content = mergedConfig.content;
   const bytes = textEncoder.encode(content);
 
-  // Only an explicit `chunked` or chunkSize enables chunked mode, and only for
-  // empty content. A non-zero DEFAULT_CONFIG.chunkSize alone does not.
-  const configuredChunkSize = config.chunkSize ?? 0;
-  const chunked = content.length === 0 && (config.chunked ?? configuredChunkSize > 0);
-  const chunkSize = chunked ? configuredChunkSize : 0;
-
-  const totalFileSize = mergedConfig.totalFileSize ?? 0;
-
   return Object.freeze({
     revision: 0,
     selectionRevision: 0,
     pieceTable:
       content.length > 0
         ? createPieceTableFromBytes(bytes)
-        : createEmptyPieceTableState(chunkSize, totalFileSize, chunked),
+        : createEmptyPieceTableState(mergedConfig.chunked, mergedConfig.totalFileSize),
     lineIndex: createLineIndexFromBytes(content, bytes, mergedConfig.maxDirtyRanges),
     selection: createInitialSelectionState(),
     history: createInitialHistoryState(

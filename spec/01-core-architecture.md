@@ -27,7 +27,7 @@ The dependency-light attention initializer lives in `src/store/core/attention-st
 - `originalBuffer: Uint8Array` (immutable)
 - `addBuffer: GrowableBuffer` (append-only, structural sharing)
 - `totalLength: number`
-- chunk-streaming fields (`chunked`, `chunkMap`, `chunkSize`, `chunkOffsets`, `loadedChunks`, `chunkMetadata`, `totalFileSize`). `chunked` says whether the document loads chunks. `chunkOffsets` holds the declared layout, or `null`
+- chunk-streaming fields (`chunked`, `chunkMap`, `chunkOffsets`, `loadedChunks`, `chunkMetadata`, `totalFileSize`). `chunked` says whether the document loads chunks. `chunkOffsets` holds the declared layout, or `null`
 
 `PieceNode` is immutable and stores:
 

@@ -28,7 +28,7 @@ import {
 } from "../core/piece-table.js";
 import { hasAttentionForPiece } from "../core/attention.js";
 import { deriveLoadedChunks, keySpan, loadedChunkLengths } from "../core/chunk-anchor.js";
-import { awaitsChunkLayout, declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
+import { declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
 import { deriveUnloadedLineCounts } from "../core/file-lines.js";
 import {
   carrySelectionAcrossChunks,
@@ -153,51 +153,55 @@ export function hasAttentionAnchoredToChunk(state: DocumentState, chunkIndex: nu
 type MetadataByChunk = ReadonlyMap<number, ChunkMetadata>;
 
 /**
- * Check the chunk lengths in `entries` against the file geometry. Returns the
- * layout the document has once they are declared, or null while it has none, or
- * `problem` when the lengths do not fit.
- *
- * `entries` sets the layout when it covers every chunk, adds up to
- * `totalFileSize`, and no chunk has loaded yet.
+ * Check the chunk lengths in `entries` against the file geometry, the chunks
+ * already declared, and the chunks in memory. Returns the layout the document
+ * has once they are declared, or null while the declarations do not cover the
+ * file, or `problem` when the lengths do not fit.
  */
 export function checkDeclaredGeometry(
   pieceTable: DocumentState["pieceTable"],
   entries: MetadataByChunk,
 ): { readonly chunkOffsets: readonly number[] | null } | { readonly problem: string } {
-  const { chunkSize, totalFileSize, chunkOffsets } = pieceTable;
-  if (chunkOffsets === null && pieceTable.loadedChunks.size === 0) {
-    const declared = declaredChunkOffsets(entries, totalFileSize);
-    if (declared !== null) return { chunkOffsets: declared };
-  }
-  if (awaitsChunkLayout(pieceTable)) {
-    return {
-      problem:
-        "a store without chunkSize needs one declaration that covers every chunk from 0 " +
-        `and adds up to totalFileSize=${totalFileSize}`,
-    };
-  }
-
+  const { totalFileSize, chunkOffsets, chunkMetadata, chunkMap } = pieceTable;
   const chunkCount = knownChunkCount(pieceTable);
   for (const { chunkIndex, byteLength } of entries.values()) {
     if (byteLength === 0) return { problem: `chunk ${chunkIndex} declares 0 bytes` };
-    if (chunkCount === undefined) {
-      if (byteLength <= chunkSize) continue;
-      return {
-        problem: `chunk ${chunkIndex} declares ${byteLength} bytes, above chunkSize=${chunkSize}`,
-      };
-    }
-    if (chunkIndex >= chunkCount) {
+    if (chunkCount !== undefined && chunkIndex >= chunkCount) {
       return { problem: `chunk ${chunkIndex} is out of range for ${chunkCount} chunks` };
     }
     const expected =
-      chunkOffsets === null
-        ? Math.min(chunkSize, totalFileSize - chunkIndex * chunkSize)
-        : chunkOffsets[chunkIndex + 1]! - chunkOffsets[chunkIndex]!;
+      chunkMetadata.get(chunkIndex)?.byteLength ?? chunkMap.get(chunkIndex)?.length ?? byteLength;
     if (byteLength !== expected) {
       return { problem: `chunk ${chunkIndex} declares ${byteLength} bytes; expected ${expected}` };
     }
   }
-  return { chunkOffsets };
+  if (chunkOffsets !== null || totalFileSize === 0) return { chunkOffsets };
+
+  const all = new Map([...chunkMetadata, ...entries]);
+  let declaredBytes = 0;
+  for (const { byteLength } of all.values()) declaredBytes += byteLength;
+  if (declaredBytes > totalFileSize) {
+    return {
+      problem: `the chunks declare ${declaredBytes} bytes, above totalFileSize=${totalFileSize}`,
+    };
+  }
+  const offsets = declaredChunkOffsets(all, totalFileSize);
+  if (offsets !== null && pieceTable.nextExpectedChunk > all.size) {
+    return {
+      problem:
+        `${all.size} chunks make up the file, but chunk ${pieceTable.nextExpectedChunk - 1} ` +
+        "has already loaded",
+    };
+  }
+  return { chunkOffsets: offsets };
+}
+
+/** Whether two declarations of one chunk agree. A missing line count agrees with any. */
+function declarationsAgree(a: ChunkMetadata, b: ChunkMetadata): boolean {
+  return (
+    a.byteLength === b.byteLength &&
+    (a.lineCount === undefined || b.lineCount === undefined || a.lineCount === b.lineCount)
+  );
 }
 
 /** What a DECLARE_CHUNK_METADATA asks for, or why it is refused. */
@@ -212,18 +216,17 @@ function planDeclaration(
   if (metadata.length === 0) return { entries, chunkOffsets: pieceTable.chunkOffsets };
   for (const entry of metadata) {
     if (!isValidChunkMetadata(entry)) {
-      return { problem: "every entry needs a non-negative integer index, length and line count" };
+      return {
+        problem: "every entry needs a non-negative integer index and length, and line count if any",
+      };
     }
     const { chunkIndex } = entry;
     for (const prior of [entries.get(chunkIndex), pieceTable.chunkMetadata.get(chunkIndex)]) {
-      if (
-        prior !== undefined &&
-        (prior.byteLength !== entry.byteLength || prior.lineCount !== entry.lineCount)
-      ) {
+      if (prior !== undefined && !declarationsAgree(prior, entry)) {
         return { problem: `chunk ${chunkIndex} is already declared with other values` };
       }
     }
-    entries.set(chunkIndex, entry);
+    if (entries.get(chunkIndex)?.lineCount === undefined) entries.set(chunkIndex, entry);
   }
   const geometry = checkDeclaredGeometry(pieceTable, entries);
   return "problem" in geometry ? geometry : { entries, chunkOffsets: geometry.chunkOffsets };
@@ -254,11 +257,16 @@ export function declareChunkMetadata(
   let unloadedLineCount = state.lineIndex.unloadedLineCount;
   let changed = chunkOffsets !== state.pieceTable.chunkOffsets;
   for (const entry of entries.values()) {
-    if (state.pieceTable.loadedChunks.has(entry.chunkIndex)) continue;
-    if (metadata.has(entry.chunkIndex)) continue;
-    metadata.set(entry.chunkIndex, entry);
-    unloadedCounts.set(entry.chunkIndex, entry.lineCount);
-    unloadedLineCount += entry.lineCount;
+    const { chunkIndex, lineCount } = entry;
+    const prior = metadata.get(chunkIndex);
+    // A declared chunk only changes when this adds the line count it lacks.
+    if (prior !== undefined && (prior.lineCount !== undefined || lineCount === undefined)) continue;
+    metadata.set(chunkIndex, entry);
+    // Eviction adds the line count of a chunk that is in memory.
+    if (lineCount !== undefined && !state.pieceTable.chunkMap.has(chunkIndex)) {
+      unloadedCounts.set(chunkIndex, lineCount);
+      unloadedLineCount += lineCount;
+    }
     changed = true;
   }
   if (!changed) return state;
@@ -300,9 +308,6 @@ export function chunkLoadRejection(
   const chunks = action.type === "LOAD_CHUNK" ? [action] : action.chunks;
   if (chunks.length === 0) return null;
   if (!pieceTable.chunked) return "the store is not in chunked mode";
-  if (awaitsChunkLayout(pieceTable)) {
-    return "the store has no chunkSize, so declare every chunk with DECLARE_CHUNK_METADATA first";
-  }
   const seen = new Set<number>();
   for (const { chunkIndex, data } of chunks) {
     if (seen.has(chunkIndex) || pieceTable.chunkMap.has(chunkIndex)) continue;
@@ -321,7 +326,7 @@ export function loadChunk(state: DocumentState, action: LoadChunkAction): Docume
 }
 
 export function loadChunks(state: DocumentState, action: LoadChunksAction): DocumentState {
-  if (!state.pieceTable.chunked || awaitsChunkLayout(state.pieceTable)) return state;
+  if (!state.pieceTable.chunked) return state;
   if (action.chunks.length === 0) return state;
 
   const prepared: Array<{ chunkIndex: number; data: Uint8Array }> = [];
@@ -548,21 +553,21 @@ function evictRange(
     nextRevision,
   );
 
-  const metadata = state.pieceTable.chunkMetadata.get(chunkIndex);
-  if (metadata !== undefined) {
+  const lineCount = state.pieceTable.chunkMetadata.get(chunkIndex)?.lineCount;
+  if (lineCount !== undefined) {
     const counts = PersistentMap.from(lineIndex.unloadedLineCountsByChunk).with(
       chunkIndex,
-      metadata.lineCount,
+      lineCount,
     );
     lineIndex = withUnloadedLineCounts(
       lineIndex,
       asReadonlyMap(counts),
-      lineIndex.unloadedLineCount + metadata.lineCount,
+      lineIndex.unloadedLineCount + lineCount,
     );
     deriveUnloadedLineCounts(
       state.lineIndex.unloadedLineCountsByChunk,
       lineIndex.unloadedLineCountsByChunk,
-      [[chunkIndex, metadata.lineCount]],
+      [[chunkIndex, lineCount]],
       [],
     );
   }

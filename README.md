@@ -321,13 +321,21 @@ const manager = createChunkManager(streamedDoc, loader);
 await manager.ensureLoaded(0);
 ```
 
-The store rejects loads until every chunk is declared. `createStreamingDocumentLoader` declares them for you. Without it, dispatch `DocumentActions.declareChunkMetadata(metadata)` before the first load.
+For chunks of one size, let `planFixedChunks` write the metadata.
 
-`chunkSize` is deprecated, and Reed 7.0.0 removes it. Use it only to load a file without declaring its chunks. In 7.0.0, `chunked: true` alone is enough for that.
+```ts
+import { planFixedChunks } from "@kozmof/reed";
+
+const metadata = planFixedChunks(totalFileSize, 65_536);
+```
+
+Leave out `lineCount` when you do not know it, as `planFixedChunks` does. Line counts for the whole file then leave out the chunks that are not loaded.
+
+`createStreamingDocumentLoader` declares the metadata for you. With `createChunkManager`, declaring is optional. Dispatch `DocumentActions.declareChunkMetadata(metadata)` to have Reed check the length of each chunk, reject chunks past the end of the file, and count unloaded lines.
 
 `createChunkManager` keeps at most 8 chunks loaded by default. Set `maxLoadedChunks` to change that, and `maxLoadedBytes` to also limit their total size.
 
-Chunk metadata makes `query.getLineCount(state)` report the expected total before every chunk is loaded. Use `query.getLineCountInfo(state)` to keep expected counts separate from the resident line tree used by rendering selectors.
+Line counts in the metadata make `query.getLineCount(state)` report the expected total before every chunk is loaded. Use `query.getLineCountInfo(state)` to keep expected counts separate from the resident line tree used by rendering selectors.
 
 Line numbers elsewhere in the API count only resident lines. Convert them when some chunks are not loaded.
 

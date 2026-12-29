@@ -16,10 +16,10 @@ export const CHECKPOINT_FORMAT = "reed-checkpoint";
 export type CheckpointFormat = typeof CHECKPOINT_FORMAT;
 
 /**
- * Current checkpoint format version. Restore also accepts version 1, which it
- * migrates forward (see `checkpoint-migrate.ts`).
+ * Current checkpoint format version. Restore also accepts versions 1 and 2,
+ * which it migrates forward (see `checkpoint-migrate.ts`).
  */
-export const CHECKPOINT_VERSION = 2;
+export const CHECKPOINT_VERSION = 3;
 
 /**
  * Capture fidelity.
@@ -52,11 +52,11 @@ export type CheckpointPiece =
 /** A chunk index and its base64-encoded bytes. */
 export type CheckpointChunk = readonly [chunkIndex: number, bytes: string];
 
-/** One pre-declared chunk metadata record. */
+/** One pre-declared chunk metadata record. The line count is omitted when unknown. */
 export type CheckpointChunkMetadata = readonly [
   chunkIndex: number,
   byteLength: number,
-  lineCount: number,
+  lineCount?: number,
 ];
 
 /** Serialized `PieceTableState`. */
@@ -69,8 +69,8 @@ export interface CheckpointPieceTable {
   readonly originalBuffer: string;
   /** Base64-encoded add buffer, valid prefix only. */
   readonly addBuffer: string;
-  /** Bytes per chunk, or 0 for a document without chunking. */
-  readonly chunkSize: number;
+  /** Whether the document loads its content as chunks. */
+  readonly chunked: boolean;
   /** High-water mark for sequential chunk loading. */
   readonly nextExpectedChunk: number;
   /** Declared total file size, or 0 when unknown. */
@@ -185,6 +185,8 @@ export interface CheckpointHistory {
   readonly coalesceTimeout: number;
   /** History eviction policy. Absent means `"pin-bounded"`, the default. */
   readonly evictionPolicy?: HistoryEvictionPolicy;
+  /** The store's `historyMaxBytes`. Absent means no limit. */
+  readonly maxBytes?: number;
   readonly undo: readonly CheckpointHistoryEntry[];
   readonly redo: readonly CheckpointHistoryEntry[];
 }
@@ -337,8 +339,6 @@ export type CheckpointErrorCode =
   | "ATTENTION_DANGLING"
   /** `'normalized'` capture was requested for a chunked document. */
   | "CHUNKED_NORMALIZE"
-  /** A document chunked without `chunkSize` was captured before its layout was declared. */
-  | "LAYOUT_UNDECLARED"
   /** A configured restore resource limit was exceeded. */
   | "RESOURCE_LIMIT";
 

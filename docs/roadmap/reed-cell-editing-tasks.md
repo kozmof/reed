@@ -131,8 +131,9 @@ Core changes
 - [ ] Rewrite the models for §A.10.5 and §A.11.7 from the rules in the plan, run them, and commit them. The original code is lost
 - [x] Add `APPLY_EDITS`, and check edits that span chunk boundaries (§5 item 3)
 - [x] Reimplement `store.applyEdits` on `APPLY_EDITS`
-- [ ] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)
-- [ ] Remove `chunkSize` from `getValueStream`
+- [x] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)
+- [x] Remove `chunkSize` from `getValueStream`
+- [x] Move checkpoints to version 3, with `chunked` in place of `chunkSize`
 
 Canonical form and conversion
 
@@ -179,6 +180,9 @@ Release
 - [ ] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
   - 6.1.0: `scan.collectPieces` returns fewer pieces, and attention ranges follow D1
   - 7.0.0: `isTextEditAction` and `ContentChangeAction` include `APPLY_EDITS`, which has no `start` property
+  - 7.0.0: `chunkSize` is gone from the store config, `PieceTableState` and `getValueStream`. Chunks load without a declaration and are only checked against one, so a `chunkSize` with a `totalFileSize` becomes `planFixedChunks`
+  - 7.0.0: `ChunkMetadata.lineCount` is optional, and `isComplete` is false for a declared layout with missing chunks
+  - 7.0.0: checkpoints use version 3, which older versions of Reed cannot restore. They also store `historyMaxBytes`
   - 6.2.0: a store wrapper must pass on the `beginTransaction` argument, and Reed 6.0 cannot restore a checkpoint with `historyLimit: 0`
   - 6.3.0: Reed 6.0 cannot restore a checkpoint with varying chunk lengths or without `chunkSize`, and `PieceTableState` gained `chunked` and `chunkOffsets`
 

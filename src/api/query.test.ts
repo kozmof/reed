@@ -41,7 +41,7 @@ describe("query selectors", () => {
   });
 
   it("distinguishes resident and expected line counts for unloaded chunks", () => {
-    const documentStore = createDocumentStore({ chunkSize: 64, reconcileMode: "none" });
+    const documentStore = createDocumentStore({ chunked: true, reconcileMode: "none" });
     documentStore.dispatch(
       DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 64, lineCount: 10 }]),
     );

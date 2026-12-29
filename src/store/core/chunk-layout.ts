@@ -1,12 +1,12 @@
 /**
  * Where each chunk of a file starts and ends.
  *
- * A chunked document gets this in one of two ways. A declared layout gives the
- * length of every chunk before the first load, so lengths can vary. Without
- * one, every chunk is taken to hold `chunkSize` bytes, except the last.
+ * Declared metadata that covers the whole file is a layout: it gives the number
+ * of chunks and the length of each. Until then only the length of the chunks
+ * declared so far is known.
  */
 
-import type { ChunkMetadata, PieceTableState } from "../../types/state.js";
+import type { ChunkMetadata, DocumentState, PieceTableState } from "../../types/state.js";
 
 /**
  * The file offset at which each chunk starts, followed by the file size, when
@@ -30,24 +30,56 @@ export function declaredChunkOffsets(
   return offset === totalFileSize ? Object.freeze(offsets) : null;
 }
 
-/** The parts of a piece table that say how the file is cut into chunks. */
-type ChunkGeometry = Pick<
-  PieceTableState,
-  "chunked" | "chunkSize" | "chunkOffsets" | "totalFileSize"
->;
-
-/** How many chunks the file has, or undefined while that is not known. O(1). */
-export function knownChunkCount(pieceTable: ChunkGeometry): number | undefined {
-  const { chunkOffsets, chunkSize, totalFileSize } = pieceTable;
-  if (chunkOffsets !== null) return chunkOffsets.length - 1;
-  return chunkSize > 0 && totalFileSize > 0 ? Math.ceil(totalFileSize / chunkSize) : undefined;
+/** How many chunks the file has, or undefined without a declared layout. O(1). */
+export function knownChunkCount({
+  chunkOffsets,
+}: Pick<PieceTableState, "chunkOffsets">): number | undefined {
+  return chunkOffsets === null ? undefined : chunkOffsets.length - 1;
 }
 
 /**
- * True when the document is chunked but has neither a `chunkSize` nor a
- * declared layout, so the length of a chunk cannot be checked. Nothing loads
- * until the layout is declared.
+ * Whether every line of the file is resident, as far as the declarations say.
+ * Without a layout, a missing chunk with no declared line count goes unnoticed.
+ * O(1).
  */
-export function awaitsChunkLayout(pieceTable: ChunkGeometry): boolean {
-  return pieceTable.chunked && pieceTable.chunkSize === 0 && pieceTable.chunkOffsets === null;
+export function allLinesResident({
+  pieceTable,
+  lineIndex,
+}: Pick<DocumentState, "pieceTable" | "lineIndex">): boolean {
+  const chunkCount = knownChunkCount(pieceTable);
+  return chunkCount === undefined
+    ? lineIndex.unloadedLineCount === 0
+    : pieceTable.chunkMap.size === chunkCount;
+}
+
+/**
+ * Metadata for a file of `totalFileSize` bytes cut into chunks of `chunkSize`
+ * bytes, the last one shorter when the file does not divide evenly.
+ *
+ * It holds no line counts, since those need the content. A chunk that starts or
+ * ends inside a character or a CRLF pair is fine: the document joins them when
+ * both chunks are loaded.
+ *
+ * @throws RangeError when a size is not a positive safe integer
+ *
+ * @example
+ * ```ts
+ * const doc = store.createDocumentStore({ chunked: true, totalFileSize });
+ * const loader = createStreamingDocumentLoader(
+ *   doc,
+ *   { loadChunk: (i) => read(i * 65536, 65536) },
+ *   planFixedChunks(totalFileSize, 65536),
+ * );
+ * ```
+ */
+export function planFixedChunks(totalFileSize: number, chunkSize: number): ChunkMetadata[] {
+  for (const [name, value] of Object.entries({ totalFileSize, chunkSize })) {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(`planFixedChunks: ${name} must be a positive integer: ${String(value)}`);
+    }
+  }
+  return Array.from({ length: Math.ceil(totalFileSize / chunkSize) }, (_, chunkIndex) => ({
+    chunkIndex,
+    byteLength: Math.min(chunkSize, totalFileSize - chunkIndex * chunkSize),
+  }));
 }

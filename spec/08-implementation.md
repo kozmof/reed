@@ -92,7 +92,7 @@ Fully implemented:
 - Reducer handles both load and evict paths (byte decode, piece-table updates, line-index update)
 - `createChunkManager` runtime: async loading, in-flight deduplication, LRU eviction, chunk pinning
 - `createStreamingDocumentLoader` runtime: metadata declaration, viewport loading, pinned/prefetched windows
-- `chunked`, `chunkSize` (deprecated), `totalFileSize` in config
+- `chunked` and `totalFileSize` in config, and `planFixedChunks` for chunks of one size
 
 ### 2.3 Attention layer
 

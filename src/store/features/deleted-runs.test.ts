@@ -24,7 +24,7 @@ describe("a delete over several runs", () => {
       const chunkCount = randomInt(rng, 2, 4);
       const length = chunkSize * chunkCount;
       const store = createDocumentStore({
-        chunkSize,
+        chunked: true,
         totalFileSize: length,
         reconcileMode: "none",
       });

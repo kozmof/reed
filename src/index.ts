@@ -149,7 +149,7 @@ export { createChunkManager } from "./store/index.js";
 
 // Streaming document loader types
 export type { StreamingDocumentLoaderConfig, StreamingDocumentLoader } from "./store/index.js";
-export { createStreamingDocumentLoader } from "./store/index.js";
+export { createStreamingDocumentLoader, planFixedChunks } from "./store/index.js";
 
 // Reconciliation scheduler
 export type {

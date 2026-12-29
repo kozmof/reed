@@ -259,7 +259,7 @@ describe("chunk boundary model", () => {
 
     for (const seed of [3, 17, 97, 389]) {
       const store = createDocumentStore({
-        chunkSize,
+        chunked: true,
         totalFileSize: bytes.length,
         reconcileMode: "none",
       });

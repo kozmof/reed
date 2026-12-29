@@ -84,7 +84,7 @@ it("matches contiguous replacement boundaries across Unicode and fragmented piec
 
 it("preserves raw byte offsets across split and malformed chunk sequences", () => {
   const bytes = Uint8Array.of(0xff, 0x61, 0xf0, 0x9f, 0x98, 0x80, 0x62);
-  let state = createInitialState({ chunkSize: 2 });
+  let state = createInitialState({ chunked: true });
   for (let start = 0; start < bytes.length; start += 2)
     state = documentReducer(
       state,

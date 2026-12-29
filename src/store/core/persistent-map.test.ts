@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { PersistentMap } from "./persistent-map.js";
+import { PersistentMap, PersistentSet } from "./persistent-map.js";
 
 describe("persistent ordered map", () => {
   it("matches Map through updates, deletions, reinsertion and branching", () => {
@@ -103,4 +103,23 @@ it("diffs shared maps through rotations, deletions, undefined values, and branch
     expect(previous.changedKeys(previous)).toEqual([]);
     previous = round % 5 === 0 ? previous.with("branch", round) : next;
   }
+});
+
+it("reads a persistent set as a Set, and leaves earlier versions as they were", () => {
+  const empty = PersistentSet.from(new Set<number>());
+  const set = empty.with(3).with(1).with(3);
+  const expected = new Set([3, 1]);
+  expect(empty.size).toBe(0);
+  expect(set.size).toBe(2);
+  expect([set.has(1), set.has(2)]).toEqual([true, false]);
+  expect([...set]).toEqual([...expected]);
+  expect([...set.keys()]).toEqual([...expected.keys()]);
+  expect([...set.entries()]).toEqual([...expected.entries()]);
+  const seen: unknown[] = [];
+  set.forEach((value, value2, source) => seen.push([value, value2, source === set]));
+  expect(seen).toEqual([
+    [3, 3, true],
+    [1, 1, true],
+  ]);
+  expect(Object.prototype.toString.call(set)).toBe("[object Set]");
 });

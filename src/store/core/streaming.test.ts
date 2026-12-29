@@ -28,7 +28,7 @@ describe("getValueStream", () => {
       const content = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5";
       const state = createInitialState({ content });
 
-      const chunks = [...getValueStream(state.pieceTable, { chunkSize: 10 })];
+      const chunks = [...getValueStream(state.pieceTable, { bufferSize: 10 })];
       const reconstructed = chunks.map((c) => c.content).join("");
 
       expect(reconstructed).toBe(content);
@@ -38,7 +38,7 @@ describe("getValueStream", () => {
       const content = "AAAAAAAAAA" + "BBBBBBBBBB" + "CCCCCCCCCC";
       const state = createInitialState({ content });
 
-      const chunks = [...getValueStream(state.pieceTable, { chunkSize: 10 })];
+      const chunks = [...getValueStream(state.pieceTable, { bufferSize: 10 })];
 
       expect(chunks.length).toBe(3);
       expect(chunks[0]!.byteOffset).toBe(0);
@@ -50,7 +50,7 @@ describe("getValueStream", () => {
       const content = "A".repeat(25);
       const state = createInitialState({ content });
 
-      const chunks = [...getValueStream(state.pieceTable, { chunkSize: 10 })];
+      const chunks = [...getValueStream(state.pieceTable, { bufferSize: 10 })];
 
       expect(chunks.length).toBe(3);
       expect(chunks[0]!.isLast).toBe(false);
@@ -60,11 +60,11 @@ describe("getValueStream", () => {
   });
 
   describe("chunk size", () => {
-    it("should respect chunkSize option", () => {
+    it("should respect the bufferSize option", () => {
       const content = "A".repeat(100);
       const state = createInitialState({ content });
 
-      const chunks = [...getValueStream(state.pieceTable, { chunkSize: 20 })];
+      const chunks = [...getValueStream(state.pieceTable, { bufferSize: 20 })];
 
       expect(chunks.length).toBe(5);
       for (let i = 0; i < 4; i++) {
@@ -77,7 +77,7 @@ describe("getValueStream", () => {
       const content = "Small";
       const state = createInitialState({ content });
 
-      const chunks = [...getValueStream(state.pieceTable, { chunkSize: 1000 })];
+      const chunks = [...getValueStream(state.pieceTable, { bufferSize: 1000 })];
 
       expect(chunks.length).toBe(1);
       expect(chunks[0]!.content).toBe("Small");
@@ -93,12 +93,12 @@ describe("getValueStream", () => {
       expect(chunks[0]!.content).toBe("Test");
     });
 
-    it("should reject non-positive and non-integral chunk sizes", () => {
+    it("should reject non-positive and non-integral buffer sizes", () => {
       const state = createInitialState({ content: "abc" });
 
-      for (const chunkSize of [0, -1, 1.5, Number.NaN]) {
-        expect(() => getValueStream(state.pieceTable, { chunkSize })).toThrow(
-          "chunkSize must be a positive integer",
+      for (const bufferSize of [0, -1, 1.5, Number.NaN]) {
+        expect(() => getValueStream(state.pieceTable, { bufferSize })).toThrow(
+          "bufferSize must be a positive integer",
         );
       }
     });
@@ -180,7 +180,7 @@ describe("getValueStream", () => {
       const content = "A🎉世界B";
       const state = createInitialState({ content });
 
-      const chunks = [...getValueStream(state.pieceTable, { chunkSize: 1 })];
+      const chunks = [...getValueStream(state.pieceTable, { bufferSize: 1 })];
 
       expect(chunks.map((chunk) => chunk.content).join("")).toBe(content);
       expect(chunks.reduce((total, chunk) => total + chunk.byteLength, 0)).toBe(
@@ -195,7 +195,7 @@ describe("getValueStream", () => {
       const content = lines.join("\n");
       const state = createInitialState({ content });
 
-      const chunks = [...getValueStream(state.pieceTable, { chunkSize: 1024 })];
+      const chunks = [...getValueStream(state.pieceTable, { bufferSize: 1024 })];
       const reconstructed = chunks.map((c) => c.content).join("");
 
       expect(reconstructed).toBe(content);
@@ -207,7 +207,7 @@ describe("getValueStream", () => {
       const state = createInitialState({ content });
 
       let processedBytes = 0;
-      for (const chunk of getValueStream(state.pieceTable, { chunkSize: 100 })) {
+      for (const chunk of getValueStream(state.pieceTable, { bufferSize: 100 })) {
         processedBytes += chunk.byteLength;
         expect(chunk.byteOffset).toBe(processedBytes - chunk.byteLength);
       }

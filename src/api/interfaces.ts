@@ -65,10 +65,17 @@ export type { FileLineRange, ResidentLine };
 export interface LineCountInfo {
   /** Lines represented by the current resident piece/line trees. */
   readonly resident: number;
-  /** Newline-terminated lines declared for chunks that are not resident. */
+  /**
+   * Newline-terminated lines declared for chunks that are not resident. Chunks
+   * declared without a line count are left out.
+   */
   readonly unloaded: number;
   /** Expected total line count, equal to `resident + unloaded` and `query.getLineCount(state)`. */
   readonly expected: number;
+  /**
+   * Whether every declared chunk is resident. Without a declared layout, chunks
+   * declared without a line count are left out.
+   */
   readonly isComplete: boolean;
 }
 

@@ -36,7 +36,7 @@ describe("hasAttentionAnchoredToChunk", () => {
     let anchoredSeen = 0;
     for (let round = 0; round < 60; round++) {
       const store = createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * CHUNK_COUNT,
         historyEvictionPolicy: "drop",
         reconcileMode: "none",

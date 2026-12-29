@@ -187,6 +187,9 @@ export {
 export { createChunkManager } from "./features/chunk-manager.js";
 export type { ChunkLoader, ChunkManagerConfig, ChunkManager } from "./features/chunk-manager.js";
 
+// Chunk planning
+export { planFixedChunks } from "./core/chunk-layout.js";
+
 // Streaming document lifecycle
 export { createStreamingDocumentLoader } from "./features/streaming-loader.js";
 export type {

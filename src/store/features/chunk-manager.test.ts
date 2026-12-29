@@ -16,7 +16,7 @@ import { documentReducer } from "./reducer.js";
 import { evictionCandidate } from "./chunk-actions.js";
 import type { DocumentState, HistoryEvictionPolicy } from "../../types/state.js";
 import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
-import { ignoreChunkSizeNotice } from "../../../test-utils/logger.js";
+import { planFixedChunks } from "../core/chunk-layout.js";
 
 const CHUNK_SIZE = 8;
 
@@ -25,7 +25,7 @@ function makeBytes(content: string): Uint8Array {
 }
 
 function makeStore() {
-  return createDocumentStore({ chunkSize: CHUNK_SIZE });
+  return createDocumentStore({ chunked: true });
 }
 
 /**
@@ -205,8 +205,11 @@ describe("ChunkManager.ensureLoaded", () => {
     manager.dispose();
   });
 
-  it("rejects out-of-range chunk indices inferred from totalFileSize", async () => {
-    const store = createDocumentStore({ chunkSize: CHUNK_SIZE, totalFileSize: CHUNK_SIZE * 2 });
+  it("rejects out-of-range chunk indices past a declared layout", async () => {
+    const store = createDocumentStore({ chunked: true, totalFileSize: CHUNK_SIZE * 2 });
+    store.dispatch(
+      DocumentActions.declareChunkMetadata(planFixedChunks(CHUNK_SIZE * 2, CHUNK_SIZE)),
+    );
     const loader = makeLoader({ 0: "aaaabbbb", 1: "bbbbcccc" });
     const manager = createChunkManager(store, loader);
 
@@ -280,7 +283,7 @@ describe("ChunkManager LRU eviction", () => {
   });
 
   it("reports a throwing pressure warning through error, keeping the load", async () => {
-    const store = createDocumentStore({ chunkSize: CHUNK_SIZE, totalFileSize: CHUNK_SIZE * 3 });
+    const store = createDocumentStore({ chunked: true, totalFileSize: CHUNK_SIZE * 3 });
     const loader = makeLoader({ 0: "aaaabbbb", 1: "bbbbcccc", 2: "ccccdddd" });
     const failure = new Error("warn failed");
     const warn = vi.fn(() => {
@@ -306,7 +309,7 @@ describe("ChunkManager LRU eviction", () => {
   });
 
   it("re-applies eviction pressure when the active chunk set shrinks", async () => {
-    const store = createDocumentStore({ chunkSize: CHUNK_SIZE, totalFileSize: CHUNK_SIZE * 3 });
+    const store = createDocumentStore({ chunked: true, totalFileSize: CHUNK_SIZE * 3 });
     const loader = makeLoader({ 0: "aaaabbbb", 1: "bbbbcccc", 2: "ccccdddd" });
     const manager = createChunkManager(store, loader, { maxLoadedChunks: 2 });
 
@@ -353,11 +356,11 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
     // chunks that stay resident, so both share one logger here.
     const warn = vi.fn();
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       historyEvictionPolicy,
       reconcileMode: "none",
-      logger: { warn: ignoreChunkSizeNotice(warn) },
+      logger: { warn: warn },
     });
     const manager = createChunkManager(store, makeLoader(chunks), {
       maxLoadedChunks: 2,
@@ -444,7 +447,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("defaults to 'pin-bounded', which keeps the cache within the limit", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       reconcileMode: "none",
     });
@@ -630,7 +633,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("does not offer refused chunks again after a pass that evicted others", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       historyEvictionPolicy: "pin",
       reconcileMode: "none",
@@ -663,7 +666,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("keeps chunks a pending ensureLoadedMany asked for when another fetch evicts", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -700,7 +703,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("keeps the chunks it loads when a fetch it waits on fails first", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -739,7 +742,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("returns toward the limit after a batch that asked for more than it", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       reconcileMode: "none",
     });
@@ -770,7 +773,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("offers a refused chunk again once a load parts it from the text that kept it", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 6,
       reconcileMode: "none",
     });
@@ -866,11 +869,11 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
     };
     const fresh = (warn: (message: string) => void = () => {}) =>
       createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
-        logger: { warn: ignoreChunkSizeNotice(warn) },
+        logger: { warn: warn },
       });
 
     it("sends the eviction that discards history through a patched dispatch", async () => {
@@ -934,11 +937,11 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
     it("takes the loss from the base store's commit through a copy of an event store", async () => {
       const warn = vi.fn();
       const store = createDocumentStoreWithEvents({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
-        logger: { warn: ignoreChunkSizeNotice(warn) },
+        logger: { warn: warn },
       });
       // Clearing history first leaves the eviction nothing to discard, which
       // only the store's own commit of the eviction can tell.
@@ -1044,7 +1047,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("keeps the warning silent when the store's own logger has no warn", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       historyEvictionPolicy: "pin-bounded",
       reconcileMode: "none",
@@ -1068,7 +1071,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
   describe("when the store has no logger", () => {
     const bare = () =>
       createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
@@ -1130,7 +1133,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
     it("warns through the manager's logger for a copy of a store with events", async () => {
       const store = createDocumentStoreWithEvents({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
@@ -1264,11 +1267,11 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
     const overLimit = async () => {
       const warn = vi.fn();
       const store = createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
-        logger: { warn: ignoreChunkSizeNotice(warn) },
+        logger: { warn: warn },
       });
       const manager = createChunkManager(withoutIsInTransaction(store), makeLoader(chunks), {
         maxLoadedChunks: 2,
@@ -1426,7 +1429,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
     it("keeps the chunk a deferred load brought in when the pass runs after the commit", async () => {
       const store = createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin",
         reconcileMode: "none",
@@ -1452,7 +1455,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
     it("protects a deferred load's chunk when the pass runs after the commit in a later task", async () => {
       const store = createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin",
         reconcileMode: "none",
@@ -1473,7 +1476,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("stops the pass when a listener disposes the manager during the eviction", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       historyEvictionPolicy: "pin",
       reconcileMode: "none",
@@ -1582,7 +1585,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
   it("measures an anchored chunk's edits again once a load parts it from them", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 6,
       historyEvictionPolicy: "drop",
       reconcileMode: "none",
@@ -1633,7 +1636,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
 
 describe("ChunkManager eviction transition", () => {
   it("evicts down to the limit with a single EVICT_CHUNKS dispatch", async () => {
-    const store = createDocumentStore({ chunkSize: CHUNK_SIZE, totalFileSize: CHUNK_SIZE * 3 });
+    const store = createDocumentStore({ chunked: true, totalFileSize: CHUNK_SIZE * 3 });
     const chunks = { 0: "aaaaaaa\n", 1: "bbbbbbb\n", 2: "ccccccc\n" };
     const manager = createChunkManager(store, makeLoader(chunks), { maxLoadedChunks: 1 });
     manager.setActiveChunks([0, 1, 2]);
@@ -1706,7 +1709,7 @@ describe("ChunkManager eviction that discards history", () => {
       for (let seed = 1; seed <= 40; seed++) {
         const rng = makeDeterministicRng(seed);
         const store = createDocumentStore({
-          chunkSize: CHUNK_SIZE,
+          chunked: true,
           totalFileSize: CHUNK_SIZE * CHUNK_COUNT,
           historyEvictionPolicy: policy,
           reconcileMode: "none",
@@ -1900,7 +1903,7 @@ describe("ChunkManager.dispose", () => {
       }),
     };
     // A second store, so the dispose searches the other manager's map.
-    const manager = createChunkManager(createDocumentStore({ chunkSize: CHUNK_SIZE }), loader);
+    const manager = createChunkManager(createDocumentStore({ chunked: true }), loader);
     await manager.ensureLoaded(0);
     // Clear the scan count from the other manager's next pass.
     other.setActiveChunks([]);
@@ -2000,8 +2003,8 @@ describe("ChunkManager config validation", () => {
 });
 
 describe("ChunkManager chunk integrity", () => {
-  it("rejects with a descriptive error when the loader returns more bytes than chunkSize", async () => {
-    const store = makeStore(); // chunkSize = 8
+  it("rejects with a descriptive error when the loader returns more bytes than the file has", async () => {
+    const store = createDocumentStore({ chunked: true, totalFileSize: 8 });
     const loader = { loadChunk: vi.fn(async () => makeBytes("aaaabbbbcccc")) }; // 12 > 8
     const manager = createChunkManager(store, loader);
 
@@ -2011,7 +2014,7 @@ describe("ChunkManager chunk integrity", () => {
   });
 
   it("rejects when the loader contradicts a chunk's declared byteLength", async () => {
-    const store = makeStore(); // chunkSize = 8
+    const store = makeStore();
     store.dispatch(
       DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 4, lineCount: 1 }]),
     );
@@ -2091,7 +2094,7 @@ describe("ChunkManager ownership of resident chunks", () => {
   const four = { 0: "aaaaaaa\n", 1: "bbbbbbb\n", 2: "ccccccc\n", 3: "ddddddd\n" };
   const setup = (loader = makeLoader(four)) => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2103,7 +2106,7 @@ describe("ChunkManager ownership of resident chunks", () => {
 
   it("evicts chunks a rolled-back pass evicted, though the rollback restores the map it scanned", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2133,7 +2136,7 @@ describe("ChunkManager ownership of resident chunks", () => {
 
   it("evicts a chunk a rollback restored after a pass forgot it, on a store that cannot say", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2179,7 +2182,7 @@ describe("ChunkManager ownership of resident chunks", () => {
 
   it("fails only the batch chunk a listener evicts as the load notifies it", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2253,7 +2256,7 @@ describe("ChunkManager ownership of resident chunks", () => {
 
   it("evicts chunks already resident when it was created, such as an earlier manager's", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2276,7 +2279,7 @@ describe("ChunkManager ownership of resident chunks", () => {
 
   it("does not take over chunks another live manager owns, and takes them once it is disposed", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2303,7 +2306,7 @@ describe("ChunkManager ownership of resident chunks", () => {
     "takes over chunks a manager dropped without dispose owned, once it is collected",
     async () => {
       const store = createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 4,
         reconcileMode: "none",
       });
@@ -2341,7 +2344,7 @@ describe("ChunkManager ownership of resident chunks", () => {
     "takes over chunks of a manager dropped while its eviction pass awaits a commit",
     async () => {
       const store = createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 4,
         reconcileMode: "none",
       });
@@ -2371,7 +2374,7 @@ describe("ChunkManager ownership of resident chunks", () => {
 
   itWithGc("does not keep a dropped store alive through its chunks' bytes", async () => {
     const { bytes, storeRef } = await (async () => {
-      const store = createDocumentStore({ chunkSize: CHUNK_SIZE, totalFileSize: CHUNK_SIZE * 4 });
+      const store = createDocumentStore({ chunked: true, totalFileSize: CHUNK_SIZE * 4 });
       const manager = createChunkManager(store, makeLoader(four));
       await manager.ensureLoaded(0);
       const chunk = store.getSnapshot().pieceTable.chunkMap.get(0)!;
@@ -2422,7 +2425,7 @@ describe("ChunkManager 'queue' fetch strategy with a loader that ignores its sig
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   const setup = () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2469,7 +2472,7 @@ describe("ChunkManager 'queue' fetch strategy with a loader that ignores its sig
 
   it("settles a batch whose worker reaches a chunk canceled while it waited", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2513,7 +2516,7 @@ describe("ChunkManager.ensureLoadedMany settling", () => {
 
   it("stays pending, holding its chunks, while a sibling fetch hangs, and rejects once it is canceled", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2553,7 +2556,7 @@ describe("ChunkManager.ensureLoadedMany settling", () => {
 
   it("waits for an open transaction to close before its deferred eviction pass", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       reconcileMode: "none",
     });
@@ -2570,7 +2573,7 @@ describe("ChunkManager.ensureLoadedMany settling", () => {
 
   it("runs its deferred pass on an idle store that cannot say whether a transaction is open", async () => {
     const base = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       reconcileMode: "none",
     });
@@ -2596,7 +2599,7 @@ describe("ChunkManager.ensureLoadedMany settling", () => {
 
   it("defers a batch load's eviction pass while the caller holds a transaction open", async () => {
     const store = createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 3,
       reconcileMode: "none",
     });
@@ -2618,7 +2621,7 @@ describe("ChunkManager.ensureLoadedMany settling", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const store = createDocumentStore({
-        chunkSize: CHUNK_SIZE,
+        chunked: true,
         totalFileSize: CHUNK_SIZE * 3,
         reconcileMode: "none",
       });
@@ -2635,7 +2638,7 @@ describe("ChunkManager.ensureLoadedMany settling", () => {
 
 describe("ChunkManager eviction after another path evicted a chunk", () => {
   it("does not offer a chunk that is already gone", async () => {
-    const store = createDocumentStore({ chunkSize: CHUNK_SIZE, totalFileSize: CHUNK_SIZE * 4 });
+    const store = createDocumentStore({ chunked: true, totalFileSize: CHUNK_SIZE * 4 });
     const chunks = { 0: "aaaaaaa\n", 1: "bbbbbbb\n", 2: "ccccccc\n", 3: "ddddddd\n" };
     const manager = createChunkManager(store, makeLoader(chunks), { maxLoadedChunks: 2 });
     manager.setActiveChunks([0, 1, 2, 3]);
@@ -2659,7 +2662,7 @@ describe("ChunkManager bytes identity of resident chunks", () => {
   const four = { 0: "aaaaaaa\n", 1: "bbbbbbb\n", 2: "ccccccc\n", 3: "ddddddd\n" };
   const makeChunkedStore = () =>
     createDocumentStore({
-      chunkSize: CHUNK_SIZE,
+      chunked: true,
       totalFileSize: CHUNK_SIZE * 4,
       reconcileMode: "none",
     });
@@ -2834,7 +2837,7 @@ describe("ChunkManager batch commit", () => {
   });
 
   it("fails only the chunk whose declared geometry changed before the commit", async () => {
-    const store = createDocumentStore({ chunkSize: CHUNK_SIZE, reconcileMode: "none" });
+    const store = createDocumentStore({ chunked: true, reconcileMode: "none" });
     const finish = new Map<number, () => void>();
     const loadChunk = vi.fn(
       (i: number) =>

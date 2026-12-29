@@ -15,7 +15,7 @@
 import type { ReadonlyUint8Array } from "../../types/branded.js";
 import type { DocumentState, ReedLogger } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore, Unsubscribe } from "../../types/store.js";
-import { awaitsChunkLayout, knownChunkCount } from "../core/chunk-layout.js";
+import { knownChunkCount } from "../core/chunk-layout.js";
 import { describeChunkGeometry, isChunkByteLengthValid } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
 import {
@@ -48,8 +48,8 @@ export interface ChunkLoader {
   /**
    * Optional: total number of chunks in the file.
    * Used by ChunkManager to validate chunk indices and bound LRU eviction.
-   * If omitted, ChunkManager takes the count from the declared layout or from
-   * totalFileSize / chunkSize, or treats the chunk count as unbounded.
+   * If omitted, ChunkManager takes the count from the declared layout, or treats
+   * the chunk count as unbounded.
    */
   readonly totalChunkCount?: number;
 }
@@ -623,13 +623,9 @@ export function createChunkManager(
   }
 
   function getChunkedModeError(): string | null {
-    const { pieceTable } = store.getSnapshot();
-    if (!pieceTable.chunked) {
-      return "ChunkManager requires a store in chunked mode (chunked: true, or chunkSize > 0)";
-    }
-    return awaitsChunkLayout(pieceTable)
-      ? "ChunkManager requires every chunk to be declared first when the store has no chunkSize"
-      : null;
+    return store.getSnapshot().pieceTable.chunked
+      ? null
+      : "ChunkManager requires a store in chunked mode (chunked: true)";
   }
 
   function getKnownTotalChunkCount(): number | undefined {

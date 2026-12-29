@@ -5,7 +5,7 @@ import { getValue } from "../core/piece-table.js";
 
 describe("StreamingDocumentLoader", () => {
   it("loads the latest viewport after an immediate A-to-B-to-A change", async () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     const loadChunk = vi.fn(async (index: number) => new Uint8Array([65 + index]));
     const loader = createStreamingDocumentLoader(
       store,
@@ -28,7 +28,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("setViewport throws on invalid chunk range (start > end)", async () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     const metadata = [
       { chunkIndex: 0, byteLength: 1, lineCount: 1 },
       { chunkIndex: 1, byteLength: 1, lineCount: 1 },
@@ -54,7 +54,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("suppresses stale prefetches after a newer viewport supersedes an older one", async () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     let resolveChunk0: (() => void) | undefined;
     let resolveChunk4: (() => void) | undefined;
 
@@ -103,7 +103,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("trims late chunks from a superseded multi-chunk viewport", async () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     const resolvers = new Map<number, () => void>();
     const loadChunk = vi.fn(async (chunkIndex: number): Promise<Uint8Array> => {
       if (chunkIndex < 2) {
@@ -146,7 +146,7 @@ describe("StreamingDocumentLoader", () => {
   it("preserves chunk order across viewport eviction and out-of-order reload", async () => {
     const chunks = ["A\n", "B\n", "C\n", "D"];
     const store = createDocumentStore({
-      chunkSize: 2,
+      chunked: true,
       totalFileSize: chunks.reduce((total, chunk) => total + chunk.length, 0),
       reconcileMode: "none",
     });
@@ -184,7 +184,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("rejects metadata with a duplicate chunk index at construction", () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     const loader = { loadChunk: vi.fn(async () => new Uint8Array([0])) };
     expect(() =>
       createStreamingDocumentLoader(store, loader, [
@@ -195,7 +195,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("rejects metadata with an out-of-range chunk index at construction", () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     const loader = { loadChunk: vi.fn(async () => new Uint8Array([0])) };
     // Two entries (totalChunks === 2) but an index of 5 leaves index 1 uncovered.
     expect(() =>
@@ -207,7 +207,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("setViewport rejects a range entirely beyond the last chunk", async () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     const loadChunk = vi.fn(async () => new Uint8Array([0]));
     const metadata = [
       { chunkIndex: 0, byteLength: 1, lineCount: 1 },
@@ -227,7 +227,7 @@ describe("StreamingDocumentLoader", () => {
   it.each([-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY])(
     "rejects invalid prefetchWindowSize %s",
     (prefetchWindowSize) => {
-      const store = createDocumentStore({ chunkSize: 1 });
+      const store = createDocumentStore({ chunked: true });
       const chunkLoader = { loadChunk: vi.fn(async () => new Uint8Array([0])) };
       expect(() =>
         createStreamingDocumentLoader(store, chunkLoader, [], { prefetchWindowSize }),
@@ -237,7 +237,7 @@ describe("StreamingDocumentLoader", () => {
   );
 
   it("rejects invalid manager config before mutating the store", () => {
-    const store = createDocumentStore({ chunkSize: 4, totalFileSize: 4 });
+    const store = createDocumentStore({ chunked: true, totalFileSize: 4 });
     const listener = vi.fn();
     store.subscribe(listener);
     const chunkLoader = {
@@ -259,7 +259,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("rejects invalid metadata values before mutating the store", () => {
-    const store = createDocumentStore({ chunkSize: 4 });
+    const store = createDocumentStore({ chunked: true });
     const chunkLoader = { loadChunk: vi.fn(async () => new Uint8Array([0])) };
 
     expect(() =>
@@ -272,7 +272,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("keeps the viewport usable after a background prefetch fails", async () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     const loadChunk = vi.fn(async (chunkIndex: number) => {
       if (chunkIndex === 1) throw new Error("prefetch failed");
       return new Uint8Array([65 + chunkIndex]);
@@ -299,7 +299,7 @@ describe("StreamingDocumentLoader", () => {
   });
 
   it("rejects metadata that contradicts known file geometry", () => {
-    const store = createDocumentStore({ chunkSize: 4, totalFileSize: 6 });
+    const store = createDocumentStore({ chunked: true, totalFileSize: 6 });
     const chunkLoader = {
       totalChunkCount: 2,
       loadChunk: vi.fn(async () => new Uint8Array([0])),
@@ -310,12 +310,12 @@ describe("StreamingDocumentLoader", () => {
         { chunkIndex: 0, byteLength: 4, lineCount: 0 },
         { chunkIndex: 1, byteLength: 1, lineCount: 0 },
       ]),
-    ).toThrow(/chunk 1 declares 1 bytes; expected 2/);
+    ).toThrow(/adds up to 5 bytes but/);
     store.dispose();
   });
 
   it("cancels pending loads outside a superseding viewport", async () => {
-    const store = createDocumentStore({ chunkSize: 1 });
+    const store = createDocumentStore({ chunked: true });
     let staleSignal: AbortSignal | undefined;
 
     const loadChunk = vi.fn((chunkIndex: number, signal?: AbortSignal): Promise<Uint8Array> => {
@@ -357,7 +357,7 @@ describe("StreamingDocumentLoader", () => {
 });
 
 it("batches adjacent prefetch completions into one store notification", async () => {
-  const store = createDocumentStore({ chunkSize: 1 });
+  const store = createDocumentStore({ chunked: true });
   const loader = createStreamingDocumentLoader(
     store,
     { loadChunk: async (index) => new Uint8Array([65 + index]) },

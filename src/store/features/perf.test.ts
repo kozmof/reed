@@ -242,7 +242,7 @@ describe("Balanced line-index queries (O(log n))", () => {
   });
 
   it("getLineCount stays O(1) with 100,000 unloaded chunks", () => {
-    const base = createInitialState({ chunkSize: 1 });
+    const base = createInitialState({ chunked: true });
     const unloadedLineCountsByChunk = new Map(
       Array.from({ length: 100_000 }, (_, chunkIndex) => [chunkIndex, 1] as const),
     );
@@ -304,7 +304,7 @@ describe("Streaming viewport latency", () => {
     const viewportChunkCount = 100;
     const chunkSize = 4_096;
     const store = createDocumentStore({
-      chunkSize,
+      chunked: true,
       totalFileSize: chunkCount * chunkSize,
       reconcileMode: "none",
     });

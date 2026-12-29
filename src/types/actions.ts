@@ -315,16 +315,19 @@ export interface EvictChunksAction {
  * This lets the line index answer line-count queries for unloaded ranges.
  * Leaves `state.revision` unchanged and emits no content-change event.
  *
- * Declare every chunk from 0 in one action before the first load, with lengths
- * that add up to `totalFileSize`, to set a declared layout. Chunk lengths can
- * then vary. Otherwise each length must be the one `chunkSize` gives.
+ * Lengths can vary. Once every chunk from 0 is declared and the lengths add up to
+ * `totalFileSize`, the document has a declared layout and knows its chunk count.
+ * Use `planFixedChunks` for a file cut into chunks of one size.
  *
  * A declaration that does not fit leaves the state unchanged, and the store warns
  * through its `logger`.
  */
 export interface DeclareChunkMetadataAction {
   readonly type: "DECLARE_CHUNK_METADATA";
-  /** Metadata entries, one per chunk. Ignore duplicates for already-loaded chunks. */
+  /**
+   * Metadata entries, one per chunk. Declaring a chunk again with the same
+   * values does nothing, and with a line count it lacked adds the count.
+   */
   readonly metadata: readonly ChunkMetadata[];
 }
 
@@ -486,7 +489,7 @@ export function isValidChunkMetadata(value: unknown): value is ChunkMetadata {
   return (
     isNonNegativeInteger(metadata.chunkIndex) &&
     isNonNegativeInteger(metadata.byteLength) &&
-    isNonNegativeInteger(metadata.lineCount)
+    (metadata.lineCount === undefined || isNonNegativeInteger(metadata.lineCount))
   );
 }
 
@@ -817,7 +820,7 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
           const m = declAction.metadata[i] as unknown;
           if (!isValidChunkMetadata(m)) {
             errors.push(
-              `DECLARE_CHUNK_METADATA metadata[${i}] must include non-negative integer chunkIndex, byteLength, and lineCount`,
+              `DECLARE_CHUNK_METADATA metadata[${i}] must include non-negative integer chunkIndex and byteLength, and lineCount when given`,
             );
           }
         }

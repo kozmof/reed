@@ -18,7 +18,6 @@ import { isValidChunkMetadata } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
 import { createChunkManager, type ChunkLoader, type ChunkManagerConfig } from "./chunk-manager.js";
 import { checkDeclaredGeometry } from "./chunk-actions.js";
-import { knownChunkCount } from "../core/chunk-layout.js";
 
 // =============================================================================
 // Public interfaces
@@ -85,9 +84,9 @@ export interface StreamingDocumentLoader {
  * @param metadata - Metadata for every chunk in the file.  The loader
  *                   declares all of it via DECLARE_CHUNK_METADATA on creation
  *                   so the store can answer line-count queries for unloaded
- *                   ranges immediately. When the store knows `totalFileSize`
- *                   and has loaded nothing yet, chunk lengths can vary as long
- *                   as they add up to it.
+ *                   ranges immediately. The lengths must add up to
+ *                   `totalFileSize` when the store knows it. `planFixedChunks`
+ *                   makes metadata for chunks of one size.
  * @param config   - Optional configuration.
  *
  * @example
@@ -108,9 +107,7 @@ export function createStreamingDocumentLoader(
   config: StreamingDocumentLoaderConfig = {},
 ): StreamingDocumentLoader {
   if (!store.getSnapshot().pieceTable.chunked) {
-    throw new Error(
-      "StreamingDocumentLoader requires a store in chunked mode (chunked: true, or chunkSize > 0)",
-    );
+    throw new Error("StreamingDocumentLoader requires a store in chunked mode (chunked: true)");
   }
 
   const prefetchWindowSize = config.prefetchWindowSize ?? 2;
@@ -131,7 +128,7 @@ export function createStreamingDocumentLoader(
     if (!isValidChunkMetadata(m) || m.byteLength === 0) {
       throw new RangeError(
         "createStreamingDocumentLoader: chunk metadata requires non-negative integer " +
-          "chunkIndex and lineCount, and a positive integer byteLength",
+          "chunkIndex, a non-negative integer lineCount if any, and a positive integer byteLength",
       );
     }
     if (m.chunkIndex >= totalChunks) {
@@ -162,14 +159,12 @@ export function createStreamingDocumentLoader(
   if ("problem" in geometry) {
     throw new RangeError(`createStreamingDocumentLoader: ${geometry.problem}`);
   }
-  const expectedChunkCount = knownChunkCount({
-    ...pieceTable,
-    chunkOffsets: geometry.chunkOffsets,
-  });
-  if (expectedChunkCount !== undefined && totalChunks !== expectedChunkCount) {
+  const { totalFileSize } = pieceTable;
+  const declaredBytes = metadata.reduce((sum, { byteLength }) => sum + byteLength, 0);
+  if (totalFileSize > 0 && declaredBytes !== totalFileSize) {
     throw new RangeError(
-      `createStreamingDocumentLoader: metadata has ${totalChunks} chunks but file geometry ` +
-        `requires ${expectedChunkCount}`,
+      `createStreamingDocumentLoader: metadata adds up to ${declaredBytes} bytes but ` +
+        `totalFileSize is ${totalFileSize}`,
     );
   }
 

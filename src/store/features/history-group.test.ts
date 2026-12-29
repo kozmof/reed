@@ -545,13 +545,18 @@ describe("history limits", () => {
     ]);
   });
 
-  it("takes historyMaxBytes again on restore, and trims on the next edit", () => {
+  it("saves historyMaxBytes, and trims to one given on restore at the next edit", () => {
     const { store } = withDrops({ historyMaxBytes: ONE * 10 });
     for (let i = 0; i < 5; i++) insert(store, 0, "x");
     const checkpoint = createCheckpoint(store.getEagerSnapshot());
-    expect(JSON.stringify(checkpoint)).not.toContain("maxBytes");
-    const without = createDocumentStoreFromCheckpoint(checkpoint);
-    expect(without.getSnapshot().history.maxBytes).toBeUndefined();
+    const same = createDocumentStoreFromCheckpoint(checkpoint);
+    expect(same.getSnapshot().history.maxBytes).toBe(ONE * 10);
+    for (const maxBytes of [0, 1.5, "9"]) {
+      const history = { ...checkpoint.history, maxBytes };
+      expect(() => createDocumentStoreFromCheckpoint({ ...checkpoint, history })).toThrow(
+        "history.maxBytes must be a positive safe integer",
+      );
+    }
     const restored = createDocumentStoreFromCheckpoint(checkpoint, { historyMaxBytes: ONE * 2 });
     expect(undoCount(restored)).toBe(5);
     insert(restored, 0, "x");
@@ -566,7 +571,7 @@ describe("eviction inside a group", () => {
   const CHUNK = 8;
   const make = () => {
     const store = createDocumentStoreWithEvents({
-      chunkSize: CHUNK,
+      chunked: true,
       totalFileSize: CHUNK * 2,
       reconcileMode: "none",
     });
@@ -651,7 +656,7 @@ describe("randomized groups", () => {
         const store = createDocumentStore(
           chunked
             ? {
-                chunkSize: CHUNK,
+                chunked: true,
                 totalFileSize: FILE.length,
                 historyEvictionPolicy: "pin",
                 reconcileMode: "none",

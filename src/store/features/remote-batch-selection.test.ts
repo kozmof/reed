@@ -70,7 +70,7 @@ function referenceRemote(state: DocumentState, changes: readonly RemoteChange[])
 /** A chunked document with some chunks not loaded, so stored keys matter. */
 function chunkedState(rng: () => number): DocumentState {
   const store = createDocumentStore({
-    chunkSize: CHUNK_SIZE,
+    chunked: true,
     totalFileSize: CHUNK_SIZE * CHUNKS.length,
     reconcileMode: "none",
   });

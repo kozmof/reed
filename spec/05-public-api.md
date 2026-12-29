@@ -21,6 +21,7 @@ Additional flat runtime exports:
 
 - `createChunkManager`
 - `createStreamingDocumentLoader`
+- `planFixedChunks`
 - `createReconciliationScheduler`
 
 Not present in current codebase:
@@ -60,8 +61,7 @@ Supported config fields (`DocumentStoreConfig`):
 - `logger` — optional diagnostics sink. Without a store logger, callback failures are reported through `console.error`. The store warns through it when `EVICT_CHUNKS`, which ChunkManager sends, discards undo or redo history, after the eviction commits. Outside a transaction it warns immediately. Inside a transaction it waits for the outermost commit. Rollback discards the warning. It also warns when it refuses a `LOAD_CHUNK`, `LOAD_CHUNKS` or `DECLARE_CHUNK_METADATA`, at once even inside a transaction. Without it, a refused action gives no warning, and the store gives the warning for an eviction a ChunkManager dispatched to that manager's `logger`, if it has one
 - `historyLimit` — maximum undo entries (default 1000). `0` records no history
 - `historyMaxBytes` — maximum estimated size of the undo history in bytes, none by default (see [history limits](03-loading-and-history.md#32-history-limits))
-- `chunked` — load the content as chunks. Without `chunkSize`, it requires `totalFileSize` and a [declared layout](03-loading-and-history.md#13-chunk-lengths)
-- `chunkSize` — deprecated, and removed in 7.0.0. The store's `logger` receives a warning when it is passed
+- `chunked` — load the content as chunks, default `false`. Requires empty `content` (see [chunk lengths](03-loading-and-history.md#13-chunk-lengths)). Passing `chunkSize`, which it replaces, throws a `TypeError`
 - `encoding` — currently only `'utf-8'` is supported
 - `lineEnding`
 - `undoGroupTimeout`
@@ -146,7 +146,7 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 - `store.unsafe.*` reconciliation helpers (`reconcileRange`, `reconcileFull`, `reconcileViewport`)
 - action validators/guards (`isDocumentAction`, `validateAction`, etc.)
 
-Import `createChunkManager`, `createStreamingDocumentLoader`, and `createReconciliationScheduler` directly from the package. These functions are flat runtime exports.
+Import `createChunkManager`, `createStreamingDocumentLoader`, `planFixedChunks`, and `createReconciliationScheduler` directly from the package. These functions are flat runtime exports.
 
 ## 3. Event Semantics
 

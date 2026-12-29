@@ -4,6 +4,7 @@
  * For O(n) traversals see `scan.*`. For rendering utilities see `rendering.*`.
  */
 
+import { allLinesResident } from "../store/core/chunk-layout.js";
 import type { DocumentState } from "../types/state.js";
 import type { ByteOffset } from "../types/branded.js";
 import { $uncostedFn } from "../types/cost-doc.js";
@@ -140,7 +141,7 @@ function getLineCountInfo(state: DocumentState) {
     resident,
     unloaded,
     expected: resident + unloaded,
-    isComplete: unloaded === 0,
+    isComplete: allLinesResident(state),
   });
 }
 

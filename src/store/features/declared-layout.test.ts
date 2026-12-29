@@ -1,6 +1,6 @@
 /**
- * Test chunked documents whose chunk lengths come from a declaration instead of
- * `chunkSize`: declaring, loading, evicting, checkpoints, and the managers.
+ * Test chunked documents and the lengths declared for their chunks:
+ * declaring, loading, evicting, checkpoints, and the managers.
  */
 
 import { describe, it, expect, vi } from "vitest";
@@ -9,6 +9,8 @@ import { byteOffset } from "../../types/branded.js";
 import { validateAction } from "../../types/actions.js";
 import { getValue } from "../core/piece-table.js";
 import { getValueStream } from "../core/piece-table-stream.js";
+import { planFixedChunks } from "../core/chunk-layout.js";
+import { query } from "../../api/query.js";
 import { deserializeAction, DocumentActions, serializeAction } from "./actions.js";
 import {
   createCheckpoint,
@@ -30,16 +32,14 @@ const metadataOf = (texts: readonly string[]): ChunkMetadata[] =>
     lineCount: text.split("\n").length - 1,
   }));
 
-function layoutStore(texts: readonly string[] = CHUNKS, config: { chunkSize?: number } = {}) {
+function layoutStore(texts: readonly string[] = CHUNKS) {
   const warn = vi.fn();
   const store = createDocumentStore({
     chunked: true,
     totalFileSize: bytes(texts),
     reconcileMode: "none",
     logger: { warn },
-    ...config,
   });
-  warn.mockClear();
   return { store, warn };
 }
 
@@ -50,31 +50,25 @@ const loaderFor = (texts: readonly string[]) => ({
 });
 
 describe("the chunked option", () => {
-  it("rejects a store it could never load into", () => {
-    expect(() => createDocumentStore({ chunked: true })).toThrow("positive totalFileSize");
+  it("rejects content, and anything but a boolean", () => {
     expect(() => createDocumentStore({ chunked: true, content: "a", totalFileSize: 1 })).toThrow(
       "requires empty content",
     );
     expect(() => createDocumentStore({ chunked: "yes" as unknown as boolean })).toThrow(TypeError);
   });
 
-  it("leaves a store with chunkSize alone as it was, unless it is false", () => {
+  it("is off by default, and needs no totalFileSize", () => {
     const chunked = (config: object) =>
       createDocumentStore(config).getSnapshot().pieceTable.chunked;
-    expect(chunked({ chunkSize: 4 })).toBe(true);
-    expect(chunked({ chunkSize: 4, content: "a" })).toBe(false);
-    expect(chunked({ chunkSize: 0 })).toBe(false);
-    expect(chunked({ chunkSize: 4, chunked: false })).toBe(false);
     expect(chunked({})).toBe(false);
+    expect(chunked({ totalFileSize: 4 })).toBe(false);
+    expect(chunked({ chunked: true })).toBe(true);
   });
 });
 
 describe("declaring a layout", () => {
-  it.each([
-    ["without chunkSize", {}],
-    ["with a chunkSize that its lengths ignore", { chunkSize: 5 }],
-  ])("loads chunks of varying length %s", (_, config) => {
-    const { store, warn } = layoutStore(CHUNKS, config);
+  it("loads chunks of varying length", () => {
+    const { store, warn } = layoutStore();
     store.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)));
     expect(store.getSnapshot().pieceTable.chunkOffsets).toEqual([0, 8, 25, 29]);
     for (const chunkIndex of [2, 0, 1]) store.dispatch(load(chunkIndex));
@@ -82,24 +76,30 @@ describe("declaring a layout", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it("refuses to load before the declaration, and says so", () => {
+  it("takes the layout from several declarations, around chunks already loaded", () => {
     const { store, warn } = layoutStore();
-    const before = store.getSnapshot();
-    expect(store.dispatch(load(0))).toBe(before);
-    expect(warn.mock.calls).toEqual([
-      [
-        "[Reed] LOAD_CHUNK was rejected and loaded nothing: the store has no chunkSize, so " +
-          "declare every chunk with DECLARE_CHUNK_METADATA first.",
-      ],
-    ]);
+    const metadata = metadataOf(CHUNKS);
+    store.dispatch(load(1));
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata.slice(0, 1)));
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata.slice(2)));
+    expect(store.getSnapshot().pieceTable.chunkOffsets).toBeNull();
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata.slice(1, 2)));
+    expect(store.getSnapshot().pieceTable.chunkOffsets).toEqual([0, 8, 25, 29]);
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it.each<[string, (metadata: ChunkMetadata[]) => ChunkMetadata[]]>([
-    ["leaves out a chunk", (metadata) => metadata.slice(1)],
-    ["leaves out the last chunk", (metadata) => metadata.slice(0, -1)],
-    ["does not add up to the file size", ([a, ...rest]) => [{ ...a!, byteLength: 9 }, ...rest]],
-    ["declares an empty chunk", (all) => [...all, { chunkIndex: 3, byteLength: 0, lineCount: 0 }]],
-  ])("refuses a declaration that %s, and says so", (_, change) => {
+  it.each<[string, (metadata: ChunkMetadata[]) => ChunkMetadata[], string]>([
+    [
+      "adds up to more than the file",
+      ([a, ...rest]) => [{ ...a!, byteLength: 9 }, ...rest],
+      "the chunks declare 30 bytes, above totalFileSize=29",
+    ],
+    [
+      "declares an empty chunk",
+      (all) => [...all, { chunkIndex: 3, byteLength: 0, lineCount: 0 }],
+      "chunk 3 declares 0 bytes",
+    ],
+  ])("refuses a declaration that %s, and says so", (_, change, reason) => {
     const { store, warn } = layoutStore();
     const before = store.getSnapshot();
     expect(store.dispatch(DocumentActions.declareChunkMetadata(change(metadataOf(CHUNKS))))).toBe(
@@ -107,9 +107,37 @@ describe("declaring a layout", () => {
     );
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0]![0]).toContain(
-      "DECLARE_CHUNK_METADATA was rejected and declared nothing: a store without chunkSize needs " +
-        "one declaration that covers every chunk from 0 and adds up to totalFileSize=29",
+      `DECLARE_CHUNK_METADATA was rejected and declared nothing: ${reason}`,
     );
+  });
+
+  it("refuses a length that contradicts a chunk in memory", () => {
+    const { store, warn } = layoutStore();
+    const loaded = store.dispatch(DocumentActions.loadChunk(1, encode("short")));
+    expect(store.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)))).toBe(loaded);
+    expect(warn.mock.calls[0]![0]).toContain("chunk 1 declares 17 bytes; expected 5");
+  });
+
+  it("refuses a layout with fewer chunks than have loaded, even after eviction", () => {
+    const { store, warn } = layoutStore();
+    store.dispatch(DocumentActions.loadChunk(3, encode("x")));
+    const evicted = store.dispatch(DocumentActions.evictChunk(3));
+    expect(store.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)))).toBe(evicted);
+    expect(warn.mock.calls[0]![0]).toContain(
+      "3 chunks make up the file, but chunk 3 has already loaded",
+    );
+  });
+
+  it("reports missing chunks that have no line count as incomplete", () => {
+    const { store } = layoutStore();
+    store.dispatch(DocumentActions.declareChunkMetadata(planFixedChunks(29, 15)));
+    const isComplete = () => query.getLineCountInfo(store.getSnapshot()).isComplete;
+    const text = encode(CHUNKS.join(""));
+    store.dispatch(DocumentActions.loadChunk(0, text.slice(0, 15)));
+    expect(store.getSnapshot().lineIndex.unloadedLineCount).toBe(0);
+    expect(isComplete()).toBe(false);
+    store.dispatch(DocumentActions.loadChunk(1, text.slice(15)));
+    expect(isComplete()).toBe(true);
   });
 
   it("does not change once declared", () => {
@@ -139,13 +167,24 @@ describe("declaring a layout", () => {
       expect.stringContaining("chunk 3 has 1 bytes"),
     ]);
   });
+});
 
-  it("keeps the fixed lengths of a store that has already loaded a chunk", () => {
-    const { store, warn } = layoutStore(["aaaa", "bbbb", "c"], { chunkSize: 4 });
-    const loaded = store.dispatch(DocumentActions.loadChunk(0, encode("aaaa")));
-    const varying = metadataOf(["aaaa", "bb", "ccc"]);
-    expect(store.dispatch(DocumentActions.declareChunkMetadata(varying))).toBe(loaded);
-    expect(warn.mock.calls[0]![0]).toContain("chunk 1 declares 2 bytes; expected 4");
+describe("planFixedChunks", () => {
+  it.each([
+    [1, 4, [1]],
+    [8, 4, [4, 4]],
+    [9, 4, [4, 4, 1]],
+  ])("cuts %d bytes into chunks of %d", (totalFileSize, chunkSize, lengths) => {
+    expect(planFixedChunks(totalFileSize, chunkSize)).toEqual(
+      lengths.map((byteLength, chunkIndex) => ({ chunkIndex, byteLength })),
+    );
+  });
+
+  it("rejects sizes that are not positive integers", () => {
+    for (const size of [0, -1, 1.5, NaN, Infinity]) {
+      expect(() => planFixedChunks(size, 4)).toThrow("totalFileSize must be a positive integer");
+      expect(() => planFixedChunks(4, size)).toThrow("chunkSize must be a positive integer");
+    }
   });
 });
 
@@ -157,9 +196,9 @@ describe("checkpoints of a declared layout", () => {
     store.dispatch(load(2));
     store.dispatch(DocumentActions.insert(byteOffset(8), "X"));
     const saved = encodeCheckpoint(store.getEagerSnapshot());
-    expect(JSON.parse(saved).pieceTable.chunkSize).toBe(0);
+    expect(JSON.parse(saved).pieceTable.chunked).toBe(true);
     const { pieceTable } = decodeCheckpoint(saved);
-    expect(pieceTable).toMatchObject({ chunked: true, chunkSize: 0, chunkOffsets: [0, 8, 25, 29] });
+    expect(pieceTable).toMatchObject({ chunked: true, chunkOffsets: [0, 8, 25, 29] });
 
     const restored = createDocumentStoreFromCheckpoint(JSON.parse(saved), {
       reconcileMode: "none",
@@ -170,20 +209,28 @@ describe("checkpoints of a declared layout", () => {
     expect(getValue(restored.getSnapshot().pieceTable)).toBe(CHUNKS.join(""));
   });
 
-  it("are refused before the declaration, which the format cannot record", () => {
+  it.each([
+    ["nothing", []],
+    ["one chunk, without its line count", [{ chunkIndex: 1, byteLength: 17 }]],
+  ])("restore a document with %s declared", (_, declared) => {
     const { store } = layoutStore();
-    expect(() => createCheckpoint(store.getEagerSnapshot())).toThrow(
-      expect.objectContaining({ code: "LAYOUT_UNDECLARED" }),
-    );
+    store.dispatch(DocumentActions.declareChunkMetadata(declared));
+    const saved = JSON.parse(encodeCheckpoint(store.getEagerSnapshot()));
+    expect(saved.pieceTable.chunkMetadata).toEqual(declared.map(() => [1, 17]));
+    const restored = createDocumentStoreFromCheckpoint(saved, { reconcileMode: "none" });
+    expect(restored.getSnapshot().pieceTable).toMatchObject({ chunked: true, chunkOffsets: null });
+    restored.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)));
+    for (const chunkIndex of [0, 1, 2]) restored.dispatch(load(chunkIndex));
+    expect(getValue(restored.getSnapshot().pieceTable)).toBe(CHUNKS.join(""));
   });
 
-  it("do not restore when the lengths no longer add up", () => {
+  it("do not restore when the lengths add up to more than the file", () => {
     const { store } = layoutStore();
     store.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)));
     store.dispatch(load(0));
     const saved = createCheckpoint(store.getEagerSnapshot());
-    const altered = { ...saved, pieceTable: { ...saved.pieceTable, totalFileSize: 30 } };
-    expect(() => restoreCheckpoint(altered)).toThrow("incompatible with chunkSize 0");
+    const altered = { ...saved, pieceTable: { ...saved.pieceTable, totalFileSize: 28 } };
+    expect(() => restoreCheckpoint(altered)).toThrow("declares 29 bytes, above totalFileSize 28");
   });
 
   it("bound a selection position by the declared offsets", () => {
@@ -221,16 +268,15 @@ describe("managers over a declared layout", () => {
     const { store } = layoutStore();
     const short = metadataOf(CHUNKS.slice(0, 2));
     expect(() => createStreamingDocumentLoader(store, loaderFor(CHUNKS), short)).toThrow(
-      "adds up to totalFileSize=29",
+      "adds up to 25 bytes but totalFileSize is 29",
     );
   });
 
-  it("makes ChunkManager wait for the declaration and then know the chunk count", async () => {
+  it("tells ChunkManager the chunk count", async () => {
     const { store } = layoutStore();
     const loader = loaderFor(CHUNKS);
     const manager = createChunkManager(store, loader);
-    await expect(manager.ensureLoaded(0)).rejects.toThrow("requires every chunk to be declared");
-    expect(loader.loadChunk).not.toHaveBeenCalled();
+    await manager.ensureLoaded(0);
     store.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)));
     await manager.ensureLoaded(1);
     await expect(manager.ensureLoaded(3)).rejects.toThrow("out of range for 3 chunks");
@@ -328,25 +374,9 @@ describe("the byte limit", () => {
   });
 });
 
-describe("deprecated chunkSize", () => {
-  it("warns once through the logger of a store created with it", () => {
-    const warn = vi.fn();
-    createDocumentStore({ chunkSize: 4, logger: { warn } });
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0]![0]).toContain("chunkSize is deprecated");
-    createDocumentStore({ chunked: true, totalFileSize: 4, logger: { warn } });
-    createDocumentStore({ content: "a", logger: { warn } });
-    expect(warn).toHaveBeenCalledTimes(1);
-  });
-
-  it("is still accepted by getValueStream, under bufferSize", () => {
-    const { pieceTable } = createDocumentStore({ content: "abcdef" }).getSnapshot();
-    const sizes = (options: object) =>
-      [...getValueStream(pieceTable, options)].map((chunk) => chunk.byteLength);
-    expect(sizes({ bufferSize: 4 })).toEqual([4, 2]);
-    expect(sizes({ chunkSize: 4 })).toEqual([4, 2]);
-    expect(sizes({ bufferSize: 3, chunkSize: 4 })).toEqual([3, 3]);
-    expect(() => getValueStream(pieceTable, { bufferSize: 0 })).toThrow("bufferSize must be");
-    expect(() => getValueStream(pieceTable, { chunkSize: 0 })).toThrow("chunkSize must be");
-  });
+it("cuts the output of getValueStream by bufferSize", () => {
+  const { pieceTable } = createDocumentStore({ content: "abcdef" }).getSnapshot();
+  const chunks = [...getValueStream(pieceTable, { bufferSize: 4 })];
+  expect(chunks.map((chunk) => chunk.byteLength)).toEqual([4, 2]);
+  expect(() => getValueStream(pieceTable, { bufferSize: 0 })).toThrow("bufferSize must be");
 });
