@@ -568,15 +568,18 @@ export function createLineIndexState(content: string, maxDirtyRanges: number = 3
   return createLineIndexFromBytes(content, textEncoder.encode(content), maxDirtyRanges);
 }
 
-function createLineIndexFromBytes(
-  content: string,
-  bytes: Uint8Array,
-  maxDirtyRanges: number,
-): LineIndexState {
-  if (content.length === 0) {
-    return createEmptyLineIndexState(maxDirtyRanges);
-  }
+interface ScannedLine {
+  offset: number;
+  length: number;
+  charLength: number;
+}
 
+/**
+ * Find the lines of `content`, whose UTF-8 encoding is `bytes`.
+ * Keep this loop in its own function. V8 can otherwise keep replacing the optimized
+ * code of the caller while the loop runs, which makes loading slower.
+ */
+function scanLines(content: string, bytes: Uint8Array): ScannedLine[] {
   // Scan the UTF-8 bytes for line breaks.
   // Line lengths and offsets must be in bytes, not UTF-16 code units.
   //
@@ -584,7 +587,7 @@ function createLineIndexFromBytes(
   // char-position cursor, avoiding O(L) textDecoder.decode calls.
   // The cursor advances by one UTF-16 code unit for BMP characters and two
   // for code points above U+FFFF.
-  const lineStarts: { offset: number; length: number; charLength: number }[] = [];
+  const lineStarts: ScannedLine[] = [];
   let lineStart = 0;
   let lineCharStart = 0; // UTF-16 code unit index of the current line's start in `content`
   let charI = 0; // UTF-16 code unit index, stays in sync with byte index i
@@ -640,6 +643,20 @@ function createLineIndexFromBytes(
       charLength: content.length - lineCharStart,
     });
   }
+
+  return lineStarts;
+}
+
+function createLineIndexFromBytes(
+  content: string,
+  bytes: Uint8Array,
+  maxDirtyRanges: number,
+): LineIndexState {
+  if (content.length === 0) {
+    return createEmptyLineIndexState(maxDirtyRanges);
+  }
+
+  const lineStarts = scanLines(content, bytes);
 
   // Build balanced tree from line starts
   const root = buildLineIndexTree(lineStarts, 0, lineStarts.length - 1);
