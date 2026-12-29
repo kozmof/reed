@@ -143,8 +143,10 @@ Canonical form and conversion
 
 Cell index and reads
 
-- [ ] Add the `WeakMap` cell index and lazy validation (§A.3)
-- [ ] Add the `query` and `rendering` read functions (§A.4)
+- [x] Add the `WeakMap` cell index (§A.3)
+- [ ] Check loaded rows when their cell index is built (§A.3.2), in stores with `table`
+- [x] Add the `query` and `rendering` read functions for rows and cells (§A.4)
+- [ ] Add the read functions for row and column references, and take the column count from the table record (§A.4)
 
 Cell mode
 

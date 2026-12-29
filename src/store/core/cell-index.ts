@@ -1,0 +1,241 @@
+/**
+ * Finds the cells of a row, for text in the canonical form (see `cell-format.ts`).
+ *
+ * Where a line's delimiters lie is derived from its text and kept beside its line
+ * node. A line whose text changes gets a new node, so nothing has to invalidate
+ * an entry, and a document whose cells are never read pays nothing.
+ */
+
+import type { DocumentState, LineIndexNode } from "../../types/state.js";
+import { byteOffset, type ByteOffset } from "../../types/branded.js";
+import { lowerBound } from "./binary-search.js";
+import { CELL_DELIMITER, decodeCell, LF, US } from "./cell-format.js";
+import { contentDecoder } from "./encoding.js";
+import { isWholeFileLine } from "./file-lines.js";
+import { findLineAtPosition, findLineByNumber, iterateLineRange } from "./line-index-query.js";
+import { getBytes } from "./piece-table.js";
+
+/** How many cells a row has. */
+export interface CellCount {
+  readonly count: number;
+  /** Whether the row is known to be a whole line of the file. */
+  readonly complete: boolean;
+}
+
+/** How many rows a table has. The empty line after the last LF is not a row. */
+export interface RowCount {
+  /** Rows in memory. */
+  readonly resident: number;
+  /** Rows of the whole file. Leaves out unloaded chunks with no declared line count. */
+  readonly total: number;
+}
+
+/** The text of a cell, without its delimiters. */
+export interface CellRange {
+  readonly start: ByteOffset;
+  readonly end: ByteOffset;
+  /** Whether the row is known to be a whole line of the file. */
+  readonly complete: boolean;
+}
+
+/** The cell that holds a position. */
+export interface CellLocation {
+  readonly row: number;
+  readonly col: number;
+  /** Bytes from the start of the cell. */
+  readonly offsetInCell: number;
+}
+
+export interface CellTextOptions {
+  /** Return the value instead of the text that stands for it (see `decodeCell`). */
+  readonly decode?: boolean;
+}
+
+/** The rows and columns to read. Only cells that exist are returned. */
+export interface CellViewportConfig extends CellTextOptions {
+  readonly startLine: number;
+  readonly visibleLineCount: number;
+  readonly startCol: number;
+  readonly colCount: number;
+}
+
+export interface VisibleCell {
+  readonly col: number;
+  readonly text: string;
+  readonly start: ByteOffset;
+  readonly end: ByteOffset;
+}
+
+export interface VisibleRow {
+  readonly row: number;
+  readonly cells: readonly VisibleCell[];
+  /** Whether the row is known to be a whole line of the file. */
+  readonly complete: boolean;
+}
+
+/** A row and where its text lies, without the LF. */
+interface Row {
+  readonly row: number;
+  readonly start: number;
+  readonly end: number;
+  /** Where the line ends, past the LF. */
+  readonly lineEnd: number;
+  /** Offsets of the delimiters from `start`, ascending. One fewer than the cells. */
+  readonly delimiters: Uint32Array;
+}
+
+/** What is kept for a line: its delimiters, and the length of its text without the LF. */
+interface CellBoundaries {
+  readonly delimiters: Uint32Array;
+  readonly contentLength: number;
+}
+
+const boundariesByLine = new WeakMap<LineIndexNode, CellBoundaries>();
+
+function cellBoundaries(state: DocumentState, node: LineIndexNode, start: number): CellBoundaries {
+  const cached = boundariesByLine.get(node);
+  if (cached !== undefined) return cached;
+  const bytes = getBytes(state.pieceTable, byteOffset(start), byteOffset(start + node.lineLength));
+  const delimiters: number[] = [];
+  for (let i = bytes.indexOf(US); i >= 0; i = bytes.indexOf(US, i + 1)) delimiters.push(i);
+  const boundaries = {
+    delimiters: Uint32Array.from(delimiters),
+    contentLength: bytes.at(-1) === LF ? bytes.length - 1 : bytes.length,
+  };
+  boundariesByLine.set(node, boundaries);
+  return boundaries;
+}
+
+function* rowsBetween(state: DocumentState, first: number, last: number): Generator<Row> {
+  const lines = iterateLineRange(state.lineIndex.root, first, last);
+  for (const { node, lineNumber, startOffset } of lines) {
+    // Only the line after the last LF is empty. It is not a row.
+    if (node.lineLength === 0) return;
+    const { delimiters, contentLength } = cellBoundaries(state, node, startOffset);
+    yield {
+      row: lineNumber,
+      start: startOffset,
+      end: startOffset + contentLength,
+      lineEnd: startOffset + node.lineLength,
+      delimiters,
+    };
+  }
+}
+
+function rowAt(state: DocumentState, row: number): Row | null {
+  if (!Number.isInteger(row) || row < 0) return null;
+  for (const found of rowsBetween(state, row, row)) return found;
+  return null;
+}
+
+const cellCount = ({ delimiters }: Row): number => delimiters.length + 1;
+const cellStart = ({ start, delimiters }: Row, col: number): number =>
+  col === 0 ? start : start + delimiters[col - 1]! + 1;
+const cellEnd = (row: Row, col: number): number =>
+  col === row.delimiters.length ? row.end : row.start + row.delimiters[col]!;
+
+/** Whether the row is a whole line of the file, as far as the loaded chunks tell. */
+const isComplete = (state: DocumentState, row: Row): boolean =>
+  isWholeFileLine(state, row.start, row.lineEnd);
+
+export function getRowCount(state: DocumentState): RowCount {
+  const { lineCount, unloadedLineCount, root } = state.lineIndex;
+  const last = findLineByNumber(root, lineCount - 1);
+  const resident = last === null || last.lineLength === 0 ? lineCount - 1 : lineCount;
+  return Object.freeze({ resident, total: resident + unloadedLineCount });
+}
+
+/** The cells of the first row, or 0 without rows. */
+export function getColumnCount(state: DocumentState): number {
+  const first = rowAt(state, 0);
+  return first === null ? 0 : cellCount(first);
+}
+
+export function getCellCount(state: DocumentState, row: number): CellCount | null {
+  const found = rowAt(state, row);
+  return found && Object.freeze({ count: cellCount(found), complete: isComplete(state, found) });
+}
+
+export function getCellRange(state: DocumentState, row: number, col: number): CellRange | null {
+  const found = rowAt(state, row);
+  if (found === null || !(Number.isInteger(col) && col >= 0 && col < cellCount(found))) return null;
+  return Object.freeze({
+    start: byteOffset(cellStart(found, col)),
+    end: byteOffset(cellEnd(found, col)),
+    complete: isComplete(state, found),
+  });
+}
+
+/**
+ * The cell that holds `position`, which may be right after its last byte. Null on
+ * the empty line after the last LF, and outside the document.
+ */
+export function findCellAtPosition(
+  state: DocumentState,
+  position: ByteOffset,
+): CellLocation | null {
+  if (!(position >= 0 && position <= state.pieceTable.totalLength)) return null;
+  const line = findLineAtPosition(state.lineIndex.root, position);
+  const row = line && rowAt(state, line.lineNumber);
+  if (row === null) return null;
+  const col = lowerBound(row.delimiters, position - row.start);
+  return Object.freeze({ row: row.row, col, offsetInCell: position - cellStart(row, col) });
+}
+
+const textBetween = (state: DocumentState, start: number, end: number): string =>
+  contentDecoder.decode(getBytes(state.pieceTable, byteOffset(start), byteOffset(end)));
+
+/**
+ * The text of a cell. Null when there is no such row, and an empty string when the
+ * row has no such column.
+ *
+ * @throws TableFormatError with `decode` when the cell holds an unknown escape
+ */
+export function getCellText(
+  state: DocumentState,
+  row: number,
+  col: number,
+  { decode = false }: CellTextOptions = {},
+): string | null {
+  const found = rowAt(state, row);
+  if (found === null) return null;
+  if (!(Number.isInteger(col) && col >= 0 && col < cellCount(found))) return "";
+  const text = textBetween(state, cellStart(found, col), cellEnd(found, col));
+  return decode ? decodeCell(text) : text;
+}
+
+/** The cells of a viewport, row by row. */
+export function getVisibleCells(
+  state: DocumentState,
+  { startLine, visibleLineCount, startCol, colCount, decode = false }: CellViewportConfig,
+): readonly VisibleRow[] {
+  const rows: VisibleRow[] = [];
+  const firstCol = Math.max(0, startCol);
+  for (const row of rowsBetween(state, Math.max(0, startLine), startLine + visibleLineCount - 1)) {
+    const endCol = Math.min(startCol + colCount, cellCount(row));
+    const cells: VisibleCell[] = [];
+    if (firstCol < endCol) {
+      // Read the whole span once. A delimiter never occurs inside a cell.
+      const span = textBetween(state, cellStart(row, firstCol), cellEnd(row, endCol - 1));
+      for (const [i, text] of span.split(CELL_DELIMITER).entries()) {
+        const col = firstCol + i;
+        cells.push(
+          Object.freeze({
+            col,
+            text: decode ? decodeCell(text) : text,
+            start: byteOffset(cellStart(row, col)),
+            end: byteOffset(cellEnd(row, col)),
+          }),
+        );
+      }
+    }
+    rows.push(
+      Object.freeze({
+        row: row.row,
+        cells: Object.freeze(cells),
+        complete: isComplete(state, row),
+      }),
+    );
+  }
+  return Object.freeze(rows);
+}

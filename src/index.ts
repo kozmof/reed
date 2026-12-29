@@ -153,6 +153,16 @@ export { createStreamingDocumentLoader, planFixedChunks } from "./store/index.js
 
 // Tables
 export type {
+  CellCount,
+  CellLocation,
+  CellRange,
+  CellTextOptions,
+  CellViewportConfig,
+  RowCount,
+  VisibleCell,
+  VisibleRow,
+} from "./store/index.js";
+export type {
   PlanRowAlignedChunksOptions,
   RowAlignedPlan,
   TableSource,

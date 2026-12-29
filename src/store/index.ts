@@ -197,6 +197,18 @@ export type {
 } from "./features/row-plan.js";
 export type { TableSourceFormat } from "./features/row-converter.js";
 
+// Cells of a table
+export type {
+  CellCount,
+  CellLocation,
+  CellRange,
+  CellTextOptions,
+  CellViewportConfig,
+  RowCount,
+  VisibleCell,
+  VisibleRow,
+} from "./core/cell-index.js";
+
 // Canonical form of a table
 export {
   CELL_DELIMITER,

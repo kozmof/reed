@@ -27,6 +27,14 @@ import {
   findLineAtCharPosition as findLineAtCharPositionFromRoot,
 } from "../store/core/line-index.js";
 import { toFileLine, toResidentLine } from "../store/core/file-lines.js";
+import {
+  findCellAtPosition,
+  getCellCount,
+  getCellRange,
+  getCellText,
+  getColumnCount,
+  getRowCount,
+} from "../store/core/cell-index.js";
 import { asEagerLineIndex } from "../store/core/state.js";
 import type { QueryApi } from "./interfaces.js";
 
@@ -218,6 +226,28 @@ export const query: QueryApi = {
    * @complexity O(log k * log n) for k unloaded chunks
    */
   toResidentLine,
+  // The functions below read text in the canonical form of a table, where each line
+  // is a row. The first read of a row also scans it, in O(row length).
+  /** @complexity O(log n) — rows without the empty line after the last LF */
+  getRowCount,
+  /** @complexity O(log n) — cells of the first row, or 0 without rows */
+  getColumnCount,
+  /** Null when there is no such row. @complexity O(log n) */
+  getCellCount,
+  /** Null when there is no such cell. @complexity O(log n) */
+  getCellRange,
+  /**
+   * The cell that holds a byte position, which may be right after its last byte.
+   * Null on the empty line after the last LF, and outside the document.
+   * @complexity O(log n + log c) for c cells in the row
+   */
+  findCellAtPosition,
+  /**
+   * The text of a cell, or its value with `decode: true`. Null when there is no
+   * such row, and an empty string when the row has no such column.
+   * @complexity O(log n + m) for m bytes in the cell
+   */
+  getCellText,
   /** @complexity O(h) — prefix sum via subtreeCharLength */
   getCharStartOffset: $uncostedFn(getCharStartOffset),
   /** @complexity O(h) — tree descent via subtreeCharLength */

@@ -11,6 +11,15 @@
  */
 
 import type {
+  CellCount,
+  CellLocation,
+  CellRange,
+  CellTextOptions,
+  CellViewportConfig,
+  RowCount,
+  VisibleRow,
+} from "../store/core/cell-index.js";
+import type {
   DocumentState,
   HistoryState,
   SelectionRange,
@@ -136,6 +145,17 @@ export interface QueryApi {
   getLineCount(state: DocumentState): number;
   toFileLine(state: DocumentState, residentLine: number): FileLineRange | null;
   toResidentLine(state: DocumentState, fileLine: number): ResidentLine | null;
+  getRowCount(state: DocumentState): RowCount;
+  getColumnCount(state: DocumentState): number;
+  getCellCount(state: DocumentState, row: number): CellCount | null;
+  getCellRange(state: DocumentState, row: number, col: number): CellRange | null;
+  findCellAtPosition(state: DocumentState, position: ByteOffset): CellLocation | null;
+  getCellText(
+    state: DocumentState,
+    row: number,
+    col: number,
+    options?: CellTextOptions,
+  ): string | null;
   getCharStartOffset(state: DocumentState, lineNumber: number): CharOffset;
   findLineAtCharPosition(
     state: DocumentState,
@@ -180,6 +200,7 @@ export interface RenderingApi {
   ): { startLine: number; endLine: number };
   getVisibleLines(state: DocumentState, config: ViewportConfig): VisibleLinesResult;
   getVisibleLine(state: DocumentState, lineNumber: number): VisibleLine | null;
+  getVisibleCells(state: DocumentState, config: CellViewportConfig): readonly VisibleRow[];
   getLineContent(state: DocumentState, lineNumber: number): string | null;
   estimateLineHeight(line: VisibleLine, config: LineHeightConfig): number;
   estimateTotalHeight(state: DocumentState, config: LineHeightConfig): number;
