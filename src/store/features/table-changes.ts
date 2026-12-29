@@ -67,6 +67,7 @@ import {
   fileRowsOfBlock,
   findRowPlace,
   firstLineOfBlock,
+  isOperationId,
   isResident,
   isVisible,
   keyOfBlock,
@@ -84,14 +85,20 @@ import {
 import { evictableRange, replaceChunkBytes } from "./chunk-actions.js";
 import {
   applyChange,
-  applyInverseChange,
   applyUntrackedEdit,
   historyPush,
+  invertChange,
   selectionReader,
   StaleHistoryChangeError,
 } from "./edit.js";
-import { collectOperations, countOperations, keepSameSelection } from "./history-anchor.js";
-import { isTextChange, someHistoryChange } from "./history-entry.js";
+import {
+  collectOperations,
+  countOperations,
+  keepSameSelection,
+  residentOffset,
+} from "./history-anchor.js";
+import { isTextChange, removedLength, someHistoryChange } from "./history-entry.js";
+import { assertCellEdit } from "./table-rules.js";
 import { recordSelection, restoreSelection } from "./table-selection.js";
 
 /** A document with its table record. */
@@ -426,6 +433,10 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
   const after = Object.freeze(
     record.columns.filter(({ ref, deletedBy }) => isVisible(record, ref, deletedBy)),
   );
+  // Undo in order never leaves rows without cells. Only an edited checkpoint asks for it.
+  if (after.length === 0 && state.pieceTable.totalLength > 0) {
+    throw new StaleHistoryChangeError("a table with rows keeps at least one column");
+  }
   const next: TableState = { ...record, visibleColumns: after };
   if (sameColumns(before, after)) {
     return { state: withTable(state, next), keyDeltas: [], keptBytes: 0 };
@@ -566,8 +577,6 @@ function rebuildChunks(
 // Recording operations
 // =============================================================================
 
-const CONTROL_CHARACTERS = /\p{Cc}/u;
-
 /** Add an operation that is not applied yet, for `toggleOperation` to apply. */
 function addOperation(
   state: DocumentState,
@@ -576,7 +585,7 @@ function addOperation(
 ): TableDocument {
   const { operations } = tableOf(state);
   const { id } = operation;
-  if (typeof id !== "string" || id.length === 0 || CONTROL_CHARACTERS.test(id)) {
+  if (!isOperationId(id)) {
     throw new RangeError(`an operation needs an id without control characters: ${String(id)}`);
   }
   if (operations.has(id)) throw new RangeError(`operation ${id} exists already`);
@@ -963,6 +972,31 @@ export interface ReplayedEntry {
   readonly entry: HistoryEntry | null;
 }
 
+/**
+ * Undo or redo a text change of a table, which only changes text inside a cell.
+ *
+ * @throws StaleHistoryChangeError when it does not, as for history from before the
+ * document was opened as a table
+ */
+export function replayCellText(
+  state: DocumentState,
+  change: HistoryTextChange,
+  direction: 1 | -1,
+): DocumentState {
+  const applied = direction > 0 ? change : invertChange(change);
+  const start = residentOffset(state.pieceTable, applied);
+  const end = start + removedLength(applied, 1);
+  if (start >= 0 && end <= state.pieceTable.totalLength) {
+    try {
+      assertCellEdit(state, start, end, applied.type === "delete" ? "" : applied.text, true);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      throw new StaleHistoryChangeError(error.message);
+    }
+  }
+  return applyChange(state, applied);
+}
+
 export const isTableEntry = (entry: HistoryEntry): boolean =>
   someHistoryChange(entry, (change) => !isTextChange(change));
 
@@ -1019,7 +1053,7 @@ export function replayTableEntry(
       next = step.state;
       replayed.push(operationChange(change.id, step, direction));
     } else {
-      next = (direction > 0 ? applyChange : applyInverseChange)(next, change as HistoryTextChange);
+      next = replayCellText(next, change, direction);
       replayed.push(change);
     }
   }

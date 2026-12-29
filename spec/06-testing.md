@@ -48,6 +48,7 @@ Functional suites (`pnpm test`):
 - `src/store/core/cell-index.test.ts`: reading rows and cells, checked against splitting the text
 - `src/store/features/table-changes.test.ts`: row, column and cell operations with undo, compared at random with a table that is always loaded. Set `TABLE_FUZZ_RUNS` to run more seeds
 - `src/store/features/table-events.test.ts`: the events of a table store, and that a layer of values that refer to cells stays right when it follows them
+- `src/store/features/table-checkpoint.test.ts`: checkpoints of tables, opening them with and without `table`, and payloads changed by hand or at random
 - `src/store/features/table-export.test.ts`: CSV and TSV output, compared at random with what `planRowAlignedChunks` reads back
 - `src/store/features/table-rules.test.ts`: which edits and chunks a table store accepts, and typing next to missing chunks
 - `src/store/features/table-model.test.ts`: the undo rules for tables, on a model with random edits, loads and evictions. Set `TABLE_FUZZ_RUNS` to run more

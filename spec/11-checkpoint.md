@@ -31,7 +31,8 @@ unresolved line offsets or pending reconciliation work.
 ### 2.1 What is captured
 
 Everything in `DocumentState`, which is `revision`, `selectionRevision`, `pieceTable`,
-`lineIndex`, `selection`, `history`, `metadata`, and `attention`.
+`lineIndex`, `selection`, `history`, `metadata`, and `attention`. The state of a [table
+store](12-tables.md) also has `table`.
 
 ### 2.2 What is not captured
 
@@ -123,7 +124,32 @@ Byte buffers are base64. Both trees are stored as flat in-order lists. The follo
 }
 ```
 
-### 3.1 Trees are flat, and rebuilt
+### 3.1 Tables
+
+A checkpoint of a table store has a `table` section with every row and column that operations touched, hidden ones included.
+
+- `fileColumns` — columns of the file, or `null` before its chunks are declared
+- `operations` — `[id, reverted]` for each row or column operation
+- `columns` — `[ref, value, deletedBy]` for each column, in order
+- `blocks` — the rows of the blocks that operations changed, as `[first, count, deletedBy]`
+- `hidden` — edited values of rows and columns that are hidden
+- `chunkColumns` — the columns in the text of each loaded chunk that was rewritten
+
+A chunk is saved with the bytes of the file, and restore rewrites it for the columns in `chunkColumns`. What an operation inserted or deleted follows from the rows and columns that name it, so it is not stored twice.
+
+History has two more kinds of change. `["o", id, keyDeltas, keptBytes]` is a row or column operation, and `["c", row, column, before, after, keyDeltas]` is a replaced cell. A history selection of a table is `{ cells, primaryIndex }`, where each end is `[row, column, offset]` or `null` for the end of the text.
+
+Restore checks that
+
+- every operation changes something, and only rows or only columns
+- the rows of the file are all there and in order
+- the text has a line for each row that is loaded and not hidden
+- hidden values belong to hidden rows and columns
+- each stack replays, with every operation applied on the undo stack and reverted on the redo stack
+
+Undo and redo of a table also check that a text change stays inside one cell. A change that does not is dropped as stale history. `maxLines` limits the rows in `blocks` as well, and `maxBufferBytes` counts the bytes of rewritten chunks.
+
+### 3.2 Trees are flat, and rebuilt
 
 `pieces` is the piece list in document order and `lines` is the line list in document order.
 Restore rebuilds both into balanced Red-Black trees with `buildPieceTree` and
@@ -138,7 +164,7 @@ Rebuilding through the node factories means `subtreeLength`, `subtreeAddLength`,
 children rather than read from the payload. A bulk-loaded tree satisfies invariants 1.1 and 2.1
 by construction, so a payload cannot smuggle in a wrong aggregate.
 
-### 3.2 Derived fields are not stored
+### 3.3 Derived fields are not stored
 
 Two kinds of value are recomputed rather than trusted.
 
@@ -149,7 +175,7 @@ satisfies invariant 2.3 even when the captured tree held a cached offset that ha
 `HistoryChange.byteLength` and `oldByteLength` are recomputed from their strings, so a
 hand-edited payload cannot desynchronize a length from the text it measures. See invariant 4.
 
-### 3.3 Identity allocators
+### 3.4 Identity allocators
 
 `pieceTable.nextPieceID` and `attention.nextID` are captured and validated. Both must exceed
 every numeric identity already in use, otherwise the first edit after restore would reissue a
@@ -172,6 +198,9 @@ than a piece.
 
 `normalized` throws `CHUNKED_NORMALIZE` for a chunked document. Flattening a partially-loaded
 file to text would silently drop its unloaded ranges.
+
+`normalized` throws `TABLE_NORMALIZE` for a table with row or column operations, even undone ones. They
+name rows by their place in the file, which flattening the text would change.
 
 `compact` defaults to true and drops unreferenced add-buffer bytes before capture, trading an
 O(n) compaction pass for a smaller payload. `normalized` discards the add buffer outright and
@@ -207,6 +236,8 @@ string code units. Omitted limits remain unrestricted for backward compatibility
 | `HISTORY_INVALID`        | Bad limit, bad coalesce timeout, a stack deeper than its limit, a history placement key naming a chunk that has not been loaded, or a history change that cannot replay in its document layout |
 | `ATTENTION_DANGLING`     | An attention names an unknown piece or an out-of-range boundary                                                                                                                                |
 | `CHUNKED_NORMALIZE`      | `normalized` capture requested for a chunked document                                                                                                                                          |
+| `TABLE_NORMALIZE`        | `normalized` capture requested for a table with row or column operations                                                                                                                       |
+| `TABLE_REQUIRED`         | The checkpoint holds changes of a table, and the store was created without `table`                                                                                                             |
 | `RESOURCE_LIMIT`         | A configured restore resource limit was exceeded                                                                                                                                               |
 
 Error messages name the failing field by path, for example

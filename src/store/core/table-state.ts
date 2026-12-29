@@ -32,7 +32,8 @@ const EMPTY_MAP: ReadonlyMap<never, never> = asReadonlyMap(new Map<never, never>
 
 export const NO_HIDDEN_VALUES: HiddenValues = Object.freeze({ rows: EMPTY_MAP, cells: EMPTY_MAP });
 
-function fileColumnList(count: number): readonly TableColumn[] {
+/** The columns of a file with `count` columns. */
+export function fileColumnList(count: number): readonly TableColumn[] {
   return Object.freeze(
     Array.from({ length: count }, (_, ref) =>
       Object.freeze({ ref, value: "", deletedBy: Object.freeze([]) }),
@@ -65,6 +66,9 @@ export function countFirstRowCells(bytes: Uint8Array): number {
   return count;
 }
 
+/** The parts of a state that name rows. */
+export type TableDocumentParts = Pick<DocumentState, "pieceTable" | "lineIndex" | "table">;
+
 /** The table record of `state`. Only call this for a store with `table`. */
 export function tableOf(state: DocumentState): TableState {
   if (state.table === undefined) throw new TypeError("the document is not a table");
@@ -82,6 +86,12 @@ const refKey = (ref: ColumnRef | RowRef): string =>
     : typeof ref[0] === "number"
       ? `${ref[0]}:${ref[1]}`
       : `\n${ref[0]}\n${ref[1]}`;
+
+const CONTROL_CHARACTERS = /\p{Cc}/u;
+
+/** Whether `id` can name an operation (see `refKey`). */
+export const isOperationId = (id: unknown): boolean =>
+  typeof id === "string" && id.length > 0 && !CONTROL_CHARACTERS.test(id);
 
 /** A map key for a row, or for a cell of it. */
 export const rowKey = (row: RowRef): string => refKey(row);
@@ -116,7 +126,7 @@ export function columnNumber(columns: readonly TableColumn[], ref: ColumnRef): n
 // =============================================================================
 
 /** The block that holds the row named `row`, or null when no such row can exist. */
-export function blockOfRow({ table, pieceTable }: DocumentState, row: RowRef): number | null {
+export function blockOfRow({ table, pieceTable }: TableDocumentParts, row: RowRef): number | null {
   const [source, index] = row;
   if (!Number.isInteger(index) || index < 0) return null;
   if (typeof source === "string") {
@@ -139,7 +149,7 @@ export const keyOfBlock = ({ chunked }: PieceTableState, block: number): number 
   chunked ? block - 1 : NO_CHUNK;
 
 /** The rows of `block`, in order. */
-export function rowsOfBlock({ table, pieceTable }: DocumentState, block: number) {
+export function rowsOfBlock({ table, pieceTable }: TableDocumentParts, block: number) {
   const changed = table!.blocks.get(block);
   if (changed !== undefined) return changed;
   const count = pieceTable.chunked
@@ -151,17 +161,20 @@ export function rowsOfBlock({ table, pieceTable }: DocumentState, block: number)
 }
 
 /** Whether the rows of `segment` are in memory when nothing hides them. */
-export function isResident({ pieceTable }: DocumentState, { first }: RowSegment): boolean {
+export function isResident({ pieceTable }: TableDocumentParts, { first }: RowSegment): boolean {
   return typeof first[0] === "string" || !pieceTable.chunked || pieceTable.chunkMap.has(first[0]);
 }
 
 /** The last block of the document, or null while its chunks are not declared. */
-export function lastBlock({ pieceTable }: DocumentState): number | null {
+export function lastBlock({ pieceTable }: TableDocumentParts): number | null {
   return pieceTable.chunked ? (knownChunkCount(pieceTable) ?? null) : 0;
 }
 
 /** The line where the text of `block` starts, or would. O(log n). */
-export function firstLineOfBlock({ pieceTable, lineIndex }: DocumentState, block: number): number {
+export function firstLineOfBlock(
+  { pieceTable, lineIndex }: TableDocumentParts,
+  block: number,
+): number {
   if (!pieceTable.chunked) return 0;
   const { start } = keySpan(pieceTable.root, block - 1);
   return findLineAtPosition(lineIndex.root, byteOffset(start))?.lineNumber ?? 0;
@@ -181,7 +194,7 @@ export interface RowPlace {
 }
 
 /** Find the row named `row`, or null when there is none. O(s) in the segments of its block. */
-export function findRowPlace(state: DocumentState, row: RowRef): RowPlace | null {
+export function findRowPlace(state: TableDocumentParts, row: RowRef): RowPlace | null {
   const block = blockOfRow(state, row);
   if (block === null) return null;
   let visibleBefore = 0;
@@ -264,7 +277,7 @@ export function* rowsFromLine(
 }
 
 /** Where line `line` starts. O(log n). */
-export function lineStart({ lineIndex }: DocumentState, line: number): number {
+export function lineStart({ lineIndex }: TableDocumentParts, line: number): number {
   let node = lineIndex.root;
   let rank = line;
   let offset = 0;

@@ -16,25 +16,30 @@ import { pstackFromArray, pstackToArray } from "../../types/state.js";
 import type {
   DocumentState,
   DocumentStoreConfig,
+  HistoryEntry,
   HistoryTextChange,
   LineIndexNode,
 } from "../../types/state.js";
 import type { ReconcilableDocumentStore, TableStore } from "../../types/store.js";
 import type { LogicalHistoryChange, TableEdit } from "../../types/table.js";
-import { CheckpointError } from "../../types/checkpoint.js";
 import { resolveAllAttentions } from "../core/attention.js";
 import { TableFormatError } from "../core/cell-format.js";
 import { keySpan, loadedLengthAtOrBelow } from "../core/chunk-anchor.js";
 import { collectLines } from "../core/line-index-query.js";
 import { getText } from "../core/piece-table.js";
+import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { withState } from "../core/state.js";
 import { validateAction } from "../../types/actions.js";
 import { deserializeAction, DocumentActions, serializeAction } from "./actions.js";
-import { createCheckpoint } from "./checkpoint.js";
+import { encodeCheckpoint } from "./checkpoint.js";
 import { chunkHoldReason, loadedChunkBytes } from "./chunk-actions.js";
 import { getRedoCount, getUndoCount } from "./history.js";
 import { documentReducer, reduceDocument } from "./reducer.js";
-import { createDocumentStore, withTransaction } from "./store.js";
+import {
+  createDocumentStore,
+  createDocumentStoreFromCheckpoint,
+  withTransaction,
+} from "./store.js";
 
 const RUNS = Number(process.env.TABLE_FUZZ_RUNS ?? 25);
 const US = "\u001f";
@@ -146,7 +151,77 @@ function checkDeltas(before: DocumentState, after: DocumentState, sign: 1 | -1):
   }
 }
 
-function subjectFor(store: Store, data: readonly Uint8Array[]): TableSubject {
+/** The parts of a state that have to survive a checkpoint, in an order that is fixed. */
+function comparable({
+  pieceTable,
+  lineIndex,
+  table,
+  history,
+  attention,
+  selection,
+}: DocumentState) {
+  const byKey = <V>(map: ReadonlyMap<number | string, V>, show: (value: V) => unknown) =>
+    [...map]
+      .map(([key, value]) => [key, show(value)] as const)
+      .sort(([a], [b]) => (a < b ? -1 : 1));
+  const asIs = (value: unknown) => value;
+  const entry = ({ changes, selectionBefore, selectionAfter }: HistoryEntry) => [
+    changes,
+    selectionBefore,
+    selectionAfter,
+  ];
+  const { operations, blocks, hidden, chunkColumns, ...rest } = table!;
+  return {
+    rest,
+    operations: byKey(operations, ({ id, reverted, columns, rows, block }) => ({
+      id,
+      reverted,
+      columns,
+      block: rows.some(({ first }) => first[0] === id) ? block : null,
+      rows: rows
+        .flatMap(({ first, count }) =>
+          Array.from({ length: count }, (_, i) => `${first[0]} ${first[1] + i}`),
+        )
+        .sort(),
+    })),
+    blocks: byKey(blocks, asIs),
+    hidden: byKey(hidden, ({ rows, cells }) => [
+      byKey(rows, ({ row, columns, text }) => [row, columns.map(({ ref }) => ref), text]),
+      byKey(cells, asIs),
+    ]),
+    chunkColumns: byKey(chunkColumns, ({ columns, hidden: cells }) => [
+      columns.map(({ ref }) => ref),
+      byKey(cells, (bytes) => [...unwrapReadonlyUint8Array(bytes)]),
+    ]),
+    lines: collectLines(lineIndex.root).map((n) => [n.lineLength, n.charLength]),
+    base: [...pieceTable.chunkMetadata.keys()].map((chunk) =>
+      loadedLengthAtOrBelow(pieceTable, chunk),
+    ),
+    undo: pstackToArray(history.undoStack).map(entry),
+    redo: pstackToArray(history.redoStack).map(entry),
+    attention: [...attention.attentions],
+    selection,
+  };
+}
+
+/** A store with the state of `store` after a checkpoint. Fails when they differ. */
+function reopened(store: Store): Store {
+  const before = store.getEagerSnapshot();
+  const restored = createDocumentStoreFromCheckpoint(JSON.parse(encodeCheckpoint(before)), {
+    reconcileMode: "none",
+    table: { validateOnLoad: "eager" },
+  });
+  const [actual, expected] = [comparable(restored.getSnapshot()), comparable(before)];
+  for (const part of Object.keys(expected) as (keyof typeof expected)[]) {
+    same([part, actual[part]], [part, expected[part]]);
+  }
+  return restored;
+}
+
+/** With `reopen`, every third check of the contents goes on with a restored store. */
+function subjectFor(opened: Store, data: readonly Uint8Array[], reopen = false): TableSubject {
+  let store = opened;
+  let checks = 0;
   const state = () => store.getSnapshot();
   /** The byte at character `offset` of a cell. */
   const cellStart = (row: number, col: number, offset: number) =>
@@ -207,6 +282,7 @@ function subjectFor(store: Store, data: readonly Uint8Array[]): TableSubject {
     redoCount: () => getRedoCount(state()),
     contents: () => {
       checkState(state(), seen);
+      if (reopen && checks++ % 3 === 0) store = reopened(store);
       return cellsOf(
         data.reduce(
           (loaded, bytes, chunk) =>
@@ -222,7 +298,11 @@ const rowsText = (rows: Cells) => rows.map((row) => row.join(US) + "\n").join(""
 const BASE_CONFIG = { undoGroupTimeout: 0, reconcileMode: "none" } as const;
 
 /** A store that loads `file` in chunks. Any warning fails the test. */
-function chunkedTable(file: readonly Cells[], config: Partial<DocumentStoreConfig> = {}) {
+function chunkedTable(
+  file: readonly Cells[],
+  config: Partial<DocumentStoreConfig> = {},
+  reopen = false,
+) {
   const data = file.map((rows) => encode(rowsText(rows)));
   const store = createDocumentStore({
     ...BASE_CONFIG,
@@ -244,19 +324,19 @@ function chunkedTable(file: readonly Cells[], config: Partial<DocumentStoreConfi
     lineCount: file[chunkIndex]!.length,
   }));
   store.dispatch(DocumentActions.declareChunkMetadata(metadata, file[0]![0]!.length));
-  const subject = subjectFor(store, data);
+  const subject = subjectFor(store, data, reopen);
   return { store, subject, table: store.table, text: () => show(textOf(store.getSnapshot())) };
 }
 
 /** A store that holds `rows` from the start. */
-function wholeTable(rows: Cells, config: Partial<DocumentStoreConfig> = {}) {
+function wholeTable(rows: Cells, config: Partial<DocumentStoreConfig> = {}, reopen = false) {
   const store = createDocumentStore({
     ...BASE_CONFIG,
     content: rowsText(rows),
     table: {},
     ...config,
   } as DocumentStoreConfig & { readonly table: object });
-  const subject = subjectFor(store, []);
+  const subject = subjectFor(store, [], reopen);
   return { store, subject, table: store.table, text: () => show(textOf(store.getSnapshot())) };
 }
 
@@ -266,16 +346,17 @@ describe("random operations", () => {
   interface RunOptions {
     readonly historyLimit?: number;
     readonly remote?: boolean;
+    readonly reopen?: boolean;
     readonly texts?: readonly string[];
     readonly prepare?: (store: Store, seed: number) => void;
   }
   const run = (open: typeof chunkedTable | null, options: RunOptions, first: number) => {
-    const { historyLimit, prepare, ...rest } = options;
+    const { historyLimit, prepare, reopen, ...rest } = options;
     const config = historyLimit === undefined ? {} : { historyLimit };
     for (let seed = first; seed < first + RUNS; seed++) {
       const file = randomTableFile(seed);
       const { store, subject } =
-        open === null ? wholeTable(file.flat(), config) : open(file, config);
+        open === null ? wholeTable(file.flat(), config, reopen) : open(file, config, reopen);
       prepare?.(store, seed);
       const twin = options.remote ? chunkedTable(file).subject : undefined;
       const limit = historyLimit === undefined ? {} : { historyLimit };
@@ -290,6 +371,14 @@ describe("random operations", () => {
   it("match it with multibyte text", () =>
     run(chunkedTable, { texts: ["é", "日本", "~"] }, 30_001));
   it("match it without chunks", () => run(null, {}, 40_001));
+  it.each([
+    ["in chunks", chunkedTable, {}, 60_001],
+    ["with edits by another user", chunkedTable, { remote: true }, 70_001],
+    ["with a short history", chunkedTable, { historyLimit: 4 }, 80_001],
+    ["without chunks", null, {}, 90_001],
+  ] as const)("match it %s when saved and restored in between", (_, open, options, seed) =>
+    run(open, { ...options, reopen: true }, seed),
+  );
   it("match it with an attention in the text", () => {
     const prepare = (store: Store, seed: number) => {
       const rng = makeDeterministicRng(seed);
@@ -862,16 +951,6 @@ describe("undo", () => {
     table.setCell(0, 0, "y".repeat(1500));
     expect(getUndoCount(store.getSnapshot())).toBe(2);
   });
-});
-
-it("fails to save a table with changes in a checkpoint", () => {
-  const { store, table } = wholeTable(parse("a|b"));
-  expect(() => createCheckpoint(store.getEagerSnapshot())).not.toThrow();
-  table.setCell(0, 0, "x");
-  expect(() => createCheckpoint(store.getEagerSnapshot())).toThrow(CheckpointError);
-  store.dispatch(DocumentActions.historyClear());
-  table.insertColumn(0);
-  expect(() => createCheckpoint(store.getEagerSnapshot())).toThrow(CheckpointError);
 });
 
 describe("the selection", () => {

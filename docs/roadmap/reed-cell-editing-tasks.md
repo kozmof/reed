@@ -155,7 +155,7 @@ Cell mode
 - [x] Enforce the canonical form at every entry point (§A.5.4). Changes of `APPLY_REMOTE` are checked one by one, not as a whole
 - [x] Enforce chunk rules R2, R3, and R4 (§A.8.1)
 - [x] Keep text inserted at an unloaded gap with the following row (§A.8.10)
-- [ ] Check the text of a restored checkpoint with `validateOnLoad: "eager"`
+- [x] Check the text of a restored checkpoint with `validateOnLoad: "eager"`
 
 Table operations and history
 
@@ -168,8 +168,8 @@ Table operations and history
 
 Checkpoints
 
-- [ ] Save the new state, and convert old checkpoints (§A.8.9, §A.11.6)
-- [ ] Reject restoring recorded operations or logical entries into a store without `table`
+- [x] Save the new state, and convert old checkpoints (§A.8.9, §A.11.6)
+- [x] Reject restoring recorded operations or logical entries into a store without `table`
 
 Collaboration (in a minor release after 7.0.0, by D2)
 
@@ -188,6 +188,7 @@ Release
   - 7.0.0: `chunkSize` is gone from the store config, `PieceTableState` and `getValueStream`. Chunks load without a declaration and are only checked against one, so a `chunkSize` with a `totalFileSize` becomes `planFixedChunks`
   - 7.0.0: `ChunkMetadata.lineCount` is optional, and `isComplete` is false for a declared layout with missing chunks
   - 7.0.0: checkpoints use version 3, which older versions of Reed cannot restore. They also store `historyMaxBytes`
+  - 7.0.0: `CheckpointHistoryEntry` can hold table changes and cell selections, and `CheckpointErrorCode` gained `TABLE_NORMALIZE` and `TABLE_REQUIRED`
   - 6.2.0: a store wrapper must pass on the `beginTransaction` argument, and Reed 6.0 cannot restore a checkpoint with `historyLimit: 0`
   - 6.3.0: Reed 6.0 cannot restore a checkpoint with varying chunk lengths or without `chunkSize`, and `PieceTableState` gained `chunked` and `chunkOffsets`
 

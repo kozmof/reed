@@ -910,7 +910,7 @@ export type DocumentStoreRuntimeConfig = { logger?: ReedLogger } & ReconcileOpti
 
 /**
  * Settings `createDocumentStoreFromCheckpoint` accepts: the runtime settings,
- * plus `historyEvictionPolicy` and `historyMaxBytes`.
+ * plus `historyEvictionPolicy`, `historyMaxBytes` and `table`.
  *
  * `historyEvictionPolicy` replaces the policy stored in the checkpoint. The
  * policy only decides what a later EVICT_CHUNK does, so it can change on
@@ -920,9 +920,12 @@ export type DocumentStoreRuntimeConfig = { logger?: ReedLogger } & ReconcileOpti
  * `historyMaxBytes` replaces the limit stored in the checkpoint. Restored history
  * past it stays until the next edit, which reports what it discards as
  * `history-drop`. Checkpoints of version 1 and 2 store no limit.
+ *
+ * `table` makes the store edit a table, whether or not the store that was saved did.
+ * A checkpoint that holds changes of a table needs it.
  */
 export type DocumentStoreRestoreConfig = DocumentStoreRuntimeConfig &
-  Pick<DocumentStoreConfigBase, "historyEvictionPolicy" | "historyMaxBytes">;
+  Pick<DocumentStoreConfigBase, "historyEvictionPolicy" | "historyMaxBytes" | "table">;
 
 export interface ReedLogger {
   warn?(message: string, ...args: readonly unknown[]): void;

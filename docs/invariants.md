@@ -413,6 +413,18 @@ document order. A current-version checkpoint whose stack does not replay is reje
 failing entry and everything older, since older versions could save offsets that had already
 gone stale.
 
+Column operations change how long the chunks of a table are, so `findTableReplayFailure` checks
+the stacks of a table instead. It follows the columns and the bytes under each placement key
+through the stack, and every text change has to lie in the text of its key. A table has no lower
+bound in `readAnchor` for the same reason.
+
+### 6.6 Table Records Match the Text
+
+`TableReader` rebuilds the rewritten chunks from the bytes of the file. The restored text then has
+exactly one line for each row that is loaded and not hidden, and each block starts at the line its
+placement key gives. An operation is applied when it is on the undo stack, and reverted when it is
+on the redo stack.
+
 ---
 
 ## 7. Add-Buffer Writable-Tail Ownership

@@ -4,21 +4,22 @@
 
 Reed can convert CSV and TSV files into a form where each line is a row, load them as chunks that hold whole rows, read and edit their cells, rows and columns, and write the table as a file again.
 
-| Concern                       | Location                                                                                                                                                                            |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                                                                                                                     |
-| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                                                                                                                               |
-| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                                                                                                                    |
-| Cell reads                    | `src/store/core/cell-index.ts`                                                                                                                                                      |
-| Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                                                                               |
-| Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                                                                 |
-| Operations and their undo     | `src/store/features/table-changes.ts`, `src/store/features/table-api.ts`                                                                                                            |
-| Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                                                                     |
-| Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                                                                     |
-| Events                        | `src/store/features/table-events.ts`                                                                                                                                                |
-| Writing a file                | `src/store/features/table-export.ts`                                                                                                                                                |
-| Selections in history         | `src/store/features/table-selection.ts`                                                                                                                                             |
-| Tests                         | `cell-format.test.ts`, `row-plan.test.ts`, `cell-index.test.ts`, `table-rules.test.ts`, `table-changes.test.ts`, `table-events.test.ts` and `table-export.test.ts` beside the files |
+| Concern                       | Location                                                                                                                                                                                                        |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                                                                                                                                                 |
+| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                                                                                                                                                           |
+| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                                                                                                                                                |
+| Cell reads                    | `src/store/core/cell-index.ts`                                                                                                                                                                                  |
+| Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                                                                                                           |
+| Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                                                                                             |
+| Operations and their undo     | `src/store/features/table-changes.ts`, `src/store/features/table-api.ts`                                                                                                                                        |
+| Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                                                                                                 |
+| Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                                                                                                 |
+| Events                        | `src/store/features/table-events.ts`                                                                                                                                                                            |
+| Writing a file                | `src/store/features/table-export.ts`                                                                                                                                                                            |
+| Checkpoints                   | `src/store/features/checkpoint-table.ts`, `src/store/features/table-restore.ts`                                                                                                                                 |
+| Selections in history         | `src/store/features/table-selection.ts`                                                                                                                                                                         |
+| Tests                         | `cell-format.test.ts`, `row-plan.test.ts`, `cell-index.test.ts`, `table-rules.test.ts`, `table-changes.test.ts`, `table-events.test.ts`, `table-export.test.ts` and `table-checkpoint.test.ts` beside the files |
 
 ## 2. Canonical form
 
@@ -98,7 +99,19 @@ Pass `table: {}` to a function that creates a store to edit the document as a ta
 
 `query.getColumnCount` reads the number of columns from the state, so it is known before any row loads.
 
-### 5.1 Text edits
+### 5.1 Checkpoints
+
+The option is not saved. Pass `table` again to `createDocumentStoreFromCheckpoint` to go on editing a table. With `validateOnLoad: "eager"`, the restore checks the text, the loaded chunks and the values in hidden columns.
+
+Leave the option out to open the document as plain text. That works while the document has no row or column operations and history has no table changes. Otherwise the restore throws a `CheckpointError` with the code `TABLE_REQUIRED`. Write the table with `exportTable` and open the file to get rid of them.
+
+A checkpoint of a store without `table` opens as a table when its text allows it.
+
+- The text as it is becomes the file, so rows and columns are named by their place in it
+- Undo works for text typed inside cells. A change that added or joined rows is dropped as stale history
+- With chunks, every chunk has to be declared with its line count, one chunk has to be loaded, and nobody may have edited them
+
+### 5.2 Text edits
 
 `INSERT`, `DELETE`, `REPLACE` and `APPLY_EDITS` have to stay inside one cell. The store throws a `RangeError` and changes nothing when an edit
 
@@ -111,7 +124,7 @@ Pass `table: {}` to a function that creates a store to edit the document as a ta
 
 The reducer applies these checks whenever the state holds a table record (`state.table`).
 
-### 5.2 Chunks
+### 5.3 Chunks
 
 Every chunk holds whole rows. A load is rejected, with a warning through the `logger`, when the bytes do not end with LF or do not hold the declared number of rows.
 

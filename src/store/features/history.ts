@@ -14,7 +14,12 @@ import { pstackSize, pstackPush, pstackPop } from "../../types/state.js";
 import { withState } from "../core/state.js";
 import { applyChange, applyInverseChange, StaleHistoryChangeError } from "./edit.js";
 import { keepSameSelection } from "./history-anchor.js";
-import { isTableEntry, replayTableEntry, type ReplayedEntry } from "./table-changes.js";
+import {
+  isTableEntry,
+  replayCellText,
+  replayTableEntry,
+  type ReplayedEntry,
+} from "./table-changes.js";
 import { restoreSelection } from "./table-selection.js";
 
 /**
@@ -71,6 +76,9 @@ export function isHistoryEmpty(state: DocumentState | HistoryState): boolean {
 // Undo / Redo Operations
 // =============================================================================
 
+const replayTextChange = (state: DocumentState, change: HistoryTextChange, direction: 1 | -1) =>
+  (direction < 0 ? applyInverseChange : applyChange)(state, change);
+
 /**
  * Undo (`direction` -1) or redo (1) an entry's changes, or return null when one of
  * them no longer resolves inside the document. Valid history always replays. A
@@ -86,11 +94,12 @@ function replayEntry(
       return replayTableEntry(state, entry, direction);
     }
     const changes = entry.changes as readonly HistoryTextChange[];
+    const replay = state.table === undefined ? replayTextChange : replayCellText;
     let next = state;
     if (direction < 0) {
-      for (let i = changes.length - 1; i >= 0; i--) next = applyInverseChange(next, changes[i]!);
+      for (let i = changes.length - 1; i >= 0; i--) next = replay(next, changes[i]!, direction);
     } else {
-      for (const change of changes) next = applyChange(next, change);
+      for (const change of changes) next = replay(next, change, direction);
     }
     return { state: next, entry };
   } catch (error) {

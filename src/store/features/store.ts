@@ -34,6 +34,7 @@ import {
   assertValidDocumentStoreRuntimeConfig,
   assertValidHistoryEvictionPolicy,
   assertValidHistoryMaxBytes,
+  assertValidTableConfig,
   createInitialState,
   withState,
 } from "../core/state.js";
@@ -52,6 +53,7 @@ import {
 } from "./diagnostics.js";
 import { withEvents } from "./event-store.js";
 import { createTableApi } from "./table-api.js";
+import { openRestoredState } from "./table-restore.js";
 import { chunkFormatProblem } from "./table-rules.js";
 import {
   createReconciliationScheduler,
@@ -832,7 +834,7 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
   );
   if (offending.length > 0) {
     throw new Error(
-      `createDocumentStoreFromCheckpoint: ${offending.join(", ")} describe${offending.length === 1 ? "s" : ""} state and come${offending.length === 1 ? "s" : ""} from the checkpoint; only logger, reconcileMode/scheduler, historyEvictionPolicy, and historyMaxBytes may be configured`,
+      `createDocumentStoreFromCheckpoint: ${offending.join(", ")} describe${offending.length === 1 ? "s" : ""} state and come${offending.length === 1 ? "s" : ""} from the checkpoint; only logger, reconcileMode/scheduler, historyEvictionPolicy, historyMaxBytes, and table may be configured`,
     );
   }
 }
@@ -847,6 +849,8 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
  * chunk layout, and the rest of the state-bearing options come from the
  * checkpoint. `historyEvictionPolicy` and `historyMaxBytes` are the exceptions: when
  * given, they replace the checkpoint's values (see `DocumentStoreRestoreConfig`).
+ * Pass `table` to edit the document as a table. The store that was saved need not have
+ * edited one, but a checkpoint that holds changes of a table restores only with it.
  * The new store starts with empty listener and transaction state and a fresh reconciliation scheduler. A caller restoring a
  * chunked document rebuilds its `ChunkManager` as well.
  *
@@ -865,10 +869,20 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
  */
 export function createDocumentStoreFromCheckpoint(
   checkpoint: unknown,
+  config: DocumentStoreRestoreConfig & { readonly table: TableConfig },
+  restoreOptions?: CheckpointRestoreOptions,
+): ReconcilableDocumentStore & TableStore;
+export function createDocumentStoreFromCheckpoint(
+  checkpoint: unknown,
+  config?: DocumentStoreRestoreConfig,
+  restoreOptions?: CheckpointRestoreOptions,
+): ReconcilableDocumentStore;
+export function createDocumentStoreFromCheckpoint(
+  checkpoint: unknown,
   config: DocumentStoreRestoreConfig = {},
   restoreOptions: CheckpointRestoreOptions = {},
 ): ReconcilableDocumentStore {
-  return restoreStoreCore(checkpoint, config, restoreOptions).store;
+  return withTableApi(restoreStoreCore(checkpoint, config, restoreOptions).store);
 }
 
 function restoreStoreCore(
@@ -879,8 +893,9 @@ function restoreStoreCore(
   assertValidDocumentStoreRuntimeConfig(config);
   assertValidHistoryEvictionPolicy(config.historyEvictionPolicy);
   assertValidHistoryMaxBytes(config.historyMaxBytes);
+  assertValidTableConfig(config.table);
   assertRuntimeOnlyConfig(config);
-  const restored = restoreCheckpoint(checkpoint, restoreOptions);
+  const restored = openRestoredState(restoreCheckpoint(checkpoint, restoreOptions), config.table);
   const { historyEvictionPolicy: evictionPolicy, historyMaxBytes: maxBytes } = config;
   const state =
     evictionPolicy === undefined && maxBytes === undefined
@@ -909,11 +924,21 @@ function restoreStoreCore(
  */
 export function createDocumentStoreWithEventsFromCheckpoint(
   checkpoint: unknown,
+  config: DocumentStoreRestoreConfig & { readonly table: TableConfig },
+  restoreOptions?: CheckpointRestoreOptions,
+): DocumentStoreWithEvents & TableStore;
+export function createDocumentStoreWithEventsFromCheckpoint(
+  checkpoint: unknown,
+  config?: DocumentStoreRestoreConfig,
+  restoreOptions?: CheckpointRestoreOptions,
+): DocumentStoreWithEvents;
+export function createDocumentStoreWithEventsFromCheckpoint(
+  checkpoint: unknown,
   config: DocumentStoreRestoreConfig = {},
   restoreOptions: CheckpointRestoreOptions = {},
 ): DocumentStoreWithEvents {
   const { store, commit } = restoreStoreCore(checkpoint, config, restoreOptions);
-  return withEvents(store, commit, config.logger);
+  return withTableApi(withEvents(store, commit, config.logger));
 }
 
 /**

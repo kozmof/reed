@@ -93,7 +93,7 @@ Returns a `ReconcilableDocumentStore` whose state comes from a checkpoint. Throw
 counterpart. Restoring emits no events.
 
 Config is `DocumentStoreRestoreConfig`, which accepts `logger`, either `reconcileMode` or
-`scheduler`, and `historyEvictionPolicy`. Set `historyEvictionPolicy` to override the checkpoint's policy. Version 1 checkpoints
+`scheduler`, `historyEvictionPolicy`, `historyMaxBytes` and `table`. The two history settings override those of the checkpoint. Pass `table` to edit the document [as a table](12-tables.md#51-checkpoints). Version 1 checkpoints
 default to `'pin-bounded'`. Restore reads other state settings from the checkpoint
 and throws if you pass them in the config.
 

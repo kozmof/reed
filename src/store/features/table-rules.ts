@@ -96,11 +96,19 @@ export function tableChunkProblem(
 ): string | null {
   if (table === undefined) return null;
   if (table.fileColumns === null) return "a table needs all of its chunks declared first";
+  return rowCountProblem(chunkIndex, data, pieceTable.chunkMetadata.get(chunkIndex)?.lineCount);
+}
+
+/** Why `data` is not the `declared` whole rows of chunk `chunkIndex`, or null. */
+export function rowCountProblem(
+  chunkIndex: number,
+  data: Uint8Array,
+  declared: number | undefined,
+): string | null {
   if (data[data.length - 1] !== LF) return `chunk ${chunkIndex} does not end with LF`;
   if (data.includes(CR)) return `chunk ${chunkIndex} holds a CR`;
   let rows = 0;
   for (let i = data.indexOf(LF); i >= 0; i = data.indexOf(LF, i + 1)) rows++;
-  const declared = pieceTable.chunkMetadata.get(chunkIndex)?.lineCount;
   return rows === declared
     ? null
     : `chunk ${chunkIndex} has ${rows} rows, but ${declared} are declared`;

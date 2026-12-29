@@ -22,8 +22,10 @@ import type {
   HistoryState,
   HistoryEntry,
   HistoryChange,
+  HistoryTextChange,
   HistorySelectionRange,
   HistorySelectionState,
+  HistoryCellSelectionState,
   DocumentMetadata,
   ChunkMetadata,
 } from "../../types/state.js";
@@ -36,11 +38,9 @@ import type {
   CheckpointEnvelope,
   RestorableCheckpointEnvelope,
   CheckpointRestoreOptions,
-  CheckpointErrorCode,
 } from "../../types/checkpoint.js";
 import { CHECKPOINT_FORMAT, CHECKPOINT_VERSION, CheckpointError } from "../../types/checkpoint.js";
 import {
-  isInt,
   migrateCheckpointData,
   migrationPath,
   minimumSupportedVersion,
@@ -52,7 +52,6 @@ import {
   freezePieceTableState,
   freezeLineIndexState,
 } from "../core/state.js";
-import { base64DecodedLength, decodeBase64 } from "../core/base64.js";
 import { inOrderPieces } from "../core/piece-table-stream.js";
 import { decodedCharLength, joinDecoded, type DecodedSummary } from "../core/decoded-metrics.js";
 import { utf8ByteLength } from "../core/encoding.js";
@@ -64,10 +63,11 @@ import {
   pieceTableDelete,
   pieceTableInsertPlaceholder,
 } from "../core/piece-table.js";
+import type { TableDocumentParts } from "../core/table-state.js";
 import { DocumentActions } from "./actions.js";
 import { declareChunkMetadata } from "./chunk-actions.js";
 import { changeReplayFailure, nextBoundary, selectionRange } from "./history-anchor.js";
-import { insertedLength, isTextChange, removedLength } from "./history-entry.js";
+import { insertedLength, removedLength } from "./history-entry.js";
 import { GrowableBuffer } from "../core/growable-buffer.js";
 import { errorMessage } from "./diagnostics.js";
 import {
@@ -76,62 +76,35 @@ import {
   unwrapReadonlyUint8Array,
 } from "../core/runtime-readonly.js";
 
+import {
+  assertResourceLimit,
+  createRestoreBudget,
+  decodedLengthBound,
+  fail,
+  normalizeRestoreOptions,
+  readArray,
+  readBoolean,
+  readBytes,
+  readCount,
+  readEnum,
+  readFiniteNumber,
+  readInteger,
+  readObject,
+  readOptionalString,
+  readPlacementKey,
+  readRestoreLimit,
+  readString,
+  type RestoreBudget,
+  type RestoreLimits,
+} from "./checkpoint-read.js";
+import {
+  findTableReplayFailure,
+  restoreCellSelection,
+  restoreLogicalChange,
+  TableReader,
+} from "./checkpoint-table.js";
+
 export { createCheckpoint, encodeCheckpoint } from "./checkpoint-capture.js";
-
-// =============================================================================
-// Errors
-// =============================================================================
-
-function fail(code: CheckpointErrorCode, message: string): never {
-  throw new CheckpointError(code, message);
-}
-
-interface RestoreLimits {
-  readonly maxJsonLength: number;
-  readonly maxBufferBytes: number;
-  readonly maxPieces: number;
-  readonly maxLines: number;
-  readonly maxHistoryEntries: number;
-  readonly maxAttentions: number;
-  readonly maxCollectionItems: number;
-  readonly maxStringCodeUnits: number;
-}
-
-interface RestoreBudget {
-  readonly limits: RestoreLimits;
-  remainingBufferBytes: number;
-  remainingCollectionItems: number;
-  remainingStringCodeUnits: number;
-}
-
-const UNLIMITED_RESTORE_RESOURCE = Number.MAX_SAFE_INTEGER;
-
-function readRestoreLimit(value: number | undefined, what: string): number {
-  if (value === undefined) return UNLIMITED_RESTORE_RESOURCE;
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new RangeError(`${what} must be a non-negative safe integer`);
-  }
-  return value;
-}
-
-function normalizeRestoreOptions(options: CheckpointRestoreOptions): RestoreLimits {
-  return {
-    maxJsonLength: readRestoreLimit(options.maxJsonLength, "maxJsonLength"),
-    maxBufferBytes: readRestoreLimit(options.maxBufferBytes, "maxBufferBytes"),
-    maxPieces: readRestoreLimit(options.maxPieces, "maxPieces"),
-    maxLines: readRestoreLimit(options.maxLines, "maxLines"),
-    maxHistoryEntries: readRestoreLimit(options.maxHistoryEntries, "maxHistoryEntries"),
-    maxAttentions: readRestoreLimit(options.maxAttentions, "maxAttentions"),
-    maxCollectionItems: readRestoreLimit(options.maxCollectionItems, "maxCollectionItems"),
-    maxStringCodeUnits: readRestoreLimit(options.maxStringCodeUnits, "maxStringCodeUnits"),
-  };
-}
-
-function assertResourceLimit(actual: number, limit: number, what: string): void {
-  if (actual > limit) {
-    fail("RESOURCE_LIMIT", `${what} ${actual} exceeds the configured limit of ${limit}`);
-  }
-}
 
 /**
  * Check the collections a migration walks before it runs.
@@ -192,142 +165,6 @@ function assertMigrationLimits(source: Record<string, unknown>, limits: RestoreL
   assertResourceLimit(items, limits.maxCollectionItems, "checkpoint collection items");
   assertResourceLimit(codeUnits, limits.maxStringCodeUnits, "checkpoint string code units");
   assertResourceLimit(decodedBytes, limits.maxBufferBytes, "pieceTable.chunks decoded bytes");
-}
-
-function createRestoreBudget(limits: RestoreLimits): RestoreBudget {
-  return {
-    limits,
-    remainingBufferBytes: limits.maxBufferBytes,
-    remainingCollectionItems: limits.maxCollectionItems,
-    remainingStringCodeUnits: limits.maxStringCodeUnits,
-  };
-}
-
-function consumeRestoreBudget(
-  budget: RestoreBudget,
-  remaining: "remainingCollectionItems" | "remainingStringCodeUnits",
-  amount: number,
-  what: string,
-): void {
-  assertResourceLimit(amount, budget[remaining], what);
-  budget[remaining] -= amount;
-}
-
-// =============================================================================
-// Read and validate untrusted JSON one field at a time.
-// =============================================================================
-
-function readObject(value: unknown, what: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    fail("MALFORMED", `${what} must be an object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function readArray(value: unknown, what: string, budget: RestoreBudget): readonly unknown[] {
-  if (!Array.isArray(value)) {
-    fail("MALFORMED", `${what} must be an array`);
-  }
-  consumeRestoreBudget(budget, "remainingCollectionItems", value.length, `${what} array elements`);
-  return value;
-}
-
-function readString(value: unknown, what: string, budget: RestoreBudget): string {
-  if (typeof value !== "string") {
-    fail("MALFORMED", `${what} must be a string`);
-  }
-  consumeRestoreBudget(
-    budget,
-    "remainingStringCodeUnits",
-    value.length,
-    `${what} string code units`,
-  );
-  return value;
-}
-
-function readBoolean(value: unknown, what: string): boolean {
-  if (typeof value !== "boolean") {
-    fail("MALFORMED", `${what} must be a boolean`);
-  }
-  return value;
-}
-
-/** Validate a safe integer no smaller than `min`. `expected` words the error. */
-function readInteger(
-  value: unknown,
-  what: string,
-  min: number = Number.MIN_SAFE_INTEGER,
-  expected = `a safe integer of at least ${min}`,
-): number {
-  if (!isInt(value) || value < min) {
-    fail("MALFORMED", `${what} must be ${expected}`);
-  }
-  return value;
-}
-
-/**
- * Validate a non-negative safe integer for an offset, length, or count,
- * worded as the spec's error messages are.
- */
-function readCount(value: unknown, what: string): number {
-  return readInteger(value, what, 0, "a non-negative safe integer");
-}
-
-/** Read an optional chunk placement key (>= -1), defaulting to -1. */
-function readPlacementKey(value: unknown, what: string): number {
-  return value === undefined ? -1 : readInteger(value, what, -1);
-}
-
-function readFiniteNumber(value: unknown, what: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    fail("MALFORMED", `${what} must be a finite number`);
-  }
-  return value;
-}
-
-function readEnum<T extends string>(
-  value: unknown,
-  allowed: readonly T[],
-  what: string,
-  budget: RestoreBudget,
-): T {
-  const stringValue = readString(value, what, budget);
-  if (!allowed.includes(stringValue as T)) {
-    fail("MALFORMED", `${what} must be one of ${allowed.join(", ")}`);
-  }
-  return stringValue as T;
-}
-
-function readOptionalString(
-  value: unknown,
-  what: string,
-  budget: RestoreBudget,
-): string | undefined {
-  return value === undefined ? undefined : readString(value, what, budget);
-}
-
-/**
- * The decoded length of `base64`, checked against limits before decoding.
- * decodeBase64 rejects a length that is not a multiple of four, but the limit
- * is checked first, so that case rounds up.
- */
-function decodedLengthBound(base64: string): number {
-  return base64.length % 4 === 0 ? base64DecodedLength(base64) : Math.ceil(base64.length / 4) * 3;
-}
-
-function readBytes(value: unknown, what: string, budget: RestoreBudget): Uint8Array {
-  const base64 = readString(value, what, budget);
-  const decodedLength = decodedLengthBound(base64);
-  assertResourceLimit(decodedLength, budget.remainingBufferBytes, `${what} decoded bytes`);
-  try {
-    const bytes = decodeBase64(base64);
-    assertResourceLimit(bytes.length, budget.remainingBufferBytes, `${what} decoded bytes`);
-    budget.remainingBufferBytes -= bytes.length;
-    return bytes;
-  } catch (error) {
-    if (error instanceof CheckpointError) throw error;
-    fail("MALFORMED", `${what} is not valid base64: ${errorMessage(error)}`);
-  }
 }
 
 /**
@@ -463,10 +300,12 @@ function restorePieces(
 
 function restorePieceTable(
   raw: unknown,
+  table: TableReader | null,
   budget: RestoreBudget,
 ): {
   pieceTable: PieceTableState;
   lengthByID: Map<PieceID, number>;
+  table?: undefined;
 } {
   const source = readObject(raw, "pieceTable");
   const originalBuffer = readBytes(source.originalBuffer, "pieceTable.originalBuffer", budget);
@@ -533,7 +372,8 @@ function restorePieceTable(
           `geometry (${describeChunkGeometry(geometry, chunkIndex)})`,
       );
     }
-    chunkMap.set(chunkIndex, bytes);
+    const metadata = chunkMetadata.get(chunkIndex);
+    chunkMap.set(chunkIndex, table?.chunkBytes(metadata, chunkIndex, bytes) ?? bytes);
     lastChunkIndex = chunkIndex;
   }
 
@@ -912,14 +752,15 @@ function restoreSelection(
  *   file offset where the chunk after its key starts. Without a declared layout
  *   that offset is at most `totalFileSize`, or unknown when that is not declared.
  *
- * Both are `0` for key `-1`.
+ * Both are `0` for key `-1`. A table has no bound here, since its columns change how
+ * long the chunks are (see `findTableReplayFailure`).
  */
 function readAnchor(
   rawPosition: unknown,
   rawKey: unknown,
   positionWhat: string,
   keyWhat: string,
-  pieceTable: PieceTableState,
+  { pieceTable, table }: TableDocumentParts,
   kind: "change" | "selection",
 ): { position: number; afterChunk: number } {
   const afterChunk = readPlacementKey(rawKey, keyWhat);
@@ -932,22 +773,29 @@ function readAnchor(
   }
   const { chunkOffsets, totalFileSize } = pieceTable;
   const maxLengthBefore =
-    kind === "change"
-      ? loadedLengthAtOrBelow(pieceTable, afterChunk)
-      : afterChunk < 0
-        ? 0
-        : (chunkOffsets?.[afterChunk + 1] ?? (totalFileSize || Number.MAX_SAFE_INTEGER));
+    table !== undefined
+      ? Number.MAX_SAFE_INTEGER
+      : kind === "change"
+        ? loadedLengthAtOrBelow(pieceTable, afterChunk)
+        : afterChunk < 0
+          ? 0
+          : (chunkOffsets?.[afterChunk + 1] ?? (totalFileSize || Number.MAX_SAFE_INTEGER));
   return { position: readInteger(rawPosition, positionWhat, -maxLengthBefore), afterChunk };
 }
+
+const TEXT_CHANGES = ["i", "d", "r"] as const;
+const TABLE_CHANGES = [...TEXT_CHANGES, "o", "c"] as const;
 
 function restoreHistoryChange(
   raw: unknown,
   what: string,
-  pieceTable: PieceTableState,
+  state: TableDocumentParts,
   budget: RestoreBudget,
 ): HistoryChange {
   const tuple = readArray(raw, what, budget);
-  const kind = readEnum(tuple[0], ["i", "d", "r"] as const, `${what}[0]`, budget);
+  const kinds = state.table === undefined ? TEXT_CHANGES : TABLE_CHANGES;
+  const kind = readEnum(tuple[0], kinds, `${what}[0]`, budget);
+  if (kind === "o" || kind === "c") return restoreLogicalChange(tuple, what, state, budget);
   const text = readString(tuple[2], `${what}[2]`, budget);
   // Anchored positions may be negative (see HistoryAnchor). The placement key
   // follows the text fields, so its index depends on the change kind.
@@ -957,7 +805,7 @@ function restoreHistoryChange(
     tuple[keyIndex],
     `${what}[1]`,
     `${what}[${keyIndex}]`,
-    pieceTable,
+    state,
     "change",
   );
   // After the key, read `bytes` and then `oldBytes` for a replacement.
@@ -1010,9 +858,13 @@ function restoreHistoryChange(
 function restoreHistorySelection(
   raw: unknown,
   what: string,
-  pieceTable: PieceTableState,
+  state: TableDocumentParts,
   budget: RestoreBudget,
-): HistorySelectionState {
+): HistorySelectionState | HistoryCellSelectionState {
+  if (state.table !== undefined) {
+    const source = readObject(raw, what);
+    if (source.cells !== undefined) return restoreCellSelection(source, what, state, budget);
+  }
   return Object.freeze(
     restoreSelectionShape(raw, what, budget, (tuple, rangeWhat): HistorySelectionRange => {
       const read = (index: 0 | 1) =>
@@ -1021,7 +873,7 @@ function restoreHistorySelection(
           tuple[index + 2],
           `${rangeWhat}[${index}]`,
           `${rangeWhat}[${index + 2}]`,
-          pieceTable,
+          state,
           "selection",
         );
       const anchor = read(0);
@@ -1039,13 +891,13 @@ function restoreHistorySelection(
 function restoreHistoryEntry(
   raw: unknown,
   what: string,
-  pieceTable: PieceTableState,
+  state: TableDocumentParts,
   budget: RestoreBudget,
 ): HistoryEntry {
   const source = readObject(raw, what);
   const rawChanges = readArray(source.changes, `${what}.changes`, budget);
   const changes = rawChanges.map((change, i) =>
-    restoreHistoryChange(change, `${what}.changes[${i}]`, pieceTable, budget),
+    restoreHistoryChange(change, `${what}.changes[${i}]`, state, budget),
   );
 
   return Object.freeze({
@@ -1053,13 +905,13 @@ function restoreHistoryEntry(
     selectionBefore: restoreHistorySelection(
       source.selectionBefore,
       `${what}.selectionBefore`,
-      pieceTable,
+      state,
       budget,
     ),
     selectionAfter: restoreHistorySelection(
       source.selectionAfter,
       `${what}.selectionAfter`,
-      pieceTable,
+      state,
       budget,
     ),
     timestamp: readFiniteNumber(source.timestamp, `${what}.timestamp`),
@@ -1090,7 +942,8 @@ function restoreHistoryEntry(
  * restored layout. `readAnchor` has already checked each against zero.
  *
  * Returns the index of the newest entry that does not replay, with the
- * reason, or null when the whole stack replays.
+ * reason, or null when the whole stack replays. This is for documents that are not
+ * tables (see `findTableReplayFailure`).
  */
 function findStackReplayFailure(
   entries: readonly HistoryEntry[],
@@ -1105,8 +958,7 @@ function findStackReplayFailure(
     const { changes } = entries[e]!;
     for (let n = 0; n < changes.length; n++) {
       const i = direction < 0 ? changes.length - 1 - n : n;
-      const change = changes[i]!;
-      if (!isTextChange(change)) continue;
+      const change = changes[i]! as HistoryTextChange;
       const remove = removedLength(change, direction);
       const insert = insertedLength(change, direction);
       const start = change.position + loadedLengthAtOrBelow(pieceTable, change.afterChunk);
@@ -1163,7 +1015,7 @@ function findStackReplayFailure(
  */
 function restoreHistory(
   raw: unknown,
-  pieceTable: PieceTableState,
+  state: TableDocumentParts,
   budget: RestoreBudget,
   dropStale: boolean,
 ): HistoryState {
@@ -1200,12 +1052,13 @@ function restoreHistory(
         `${what} holds ${rawEntries.length} entries, past the declared limit of ${limit}`,
       );
     }
-    return rawEntries.map((entry, i) =>
-      restoreHistoryEntry(entry, `${what}[${i}]`, pieceTable, budget),
-    );
+    return rawEntries.map((entry, i) => restoreHistoryEntry(entry, `${what}[${i}]`, state, budget));
   };
   const replayable = (entries: HistoryEntry[], direction: 1 | -1, what: string) => {
-    const failure = findStackReplayFailure(entries, pieceTable, direction, what);
+    const failure =
+      state.table === undefined
+        ? findStackReplayFailure(entries, state.pieceTable, direction, what)
+        : findTableReplayFailure(entries, state, direction, what);
     if (failure === null) return entries;
     if (!dropStale) fail("HISTORY_INVALID", failure.message);
     return entries.slice(failure.index + 1);
@@ -1470,20 +1323,29 @@ export function restoreCheckpoint(
   readEnum(migrated.mode, ["exact", "normalized"] as const, "checkpoint.mode", budget);
 
   const revision = readCount(migrated.revision, "checkpoint.revision");
-  const { pieceTable, lengthByID } = restorePieceTable(migrated.pieceTable, budget);
-  const lineIndex = restoreLineIndex(migrated.lineIndex, pieceTable, revision, budget);
-  validateChunkLineIndex(pieceTable, lineIndex);
+  const reader =
+    migrated.table === undefined || version < CHECKPOINT_VERSION
+      ? null
+      : new TableReader(migrated.table, budget);
+  const pieces = restorePieceTable(migrated.pieceTable, reader, budget);
+  const lineIndex = restoreLineIndex(migrated.lineIndex, pieces.pieceTable, revision, budget);
+  validateChunkLineIndex(pieces.pieceTable, lineIndex);
+  const { pieceTable, table } = reader?.finish(pieces.pieceTable, lineIndex) ?? pieces;
 
-  const state: DocumentState<"eager"> = Object.freeze({
+  const document = {
     revision,
     selectionRevision: readCount(migrated.selectionRevision, "checkpoint.selectionRevision"),
     pieceTable,
     lineIndex,
     selection: restoreSelection(migrated.selection, "selection", pieceTable, budget),
-    // Only version 1 can hold history that does not replay (see migrateV1ToV2).
-    history: restoreHistory(migrated.history, pieceTable, budget, version === 1),
     metadata: restoreMetadata(migrated.metadata, budget),
-    attention: restoreAttention(migrated.attention, lengthByID, budget),
+    attention: restoreAttention(migrated.attention, pieces.lengthByID, budget),
+    ...(table !== undefined && { table }),
+  };
+  const state: DocumentState<"eager"> = Object.freeze({
+    ...document,
+    // Only version 1 can hold history that does not replay (see migrateV1ToV2).
+    history: restoreHistory(migrated.history, document, budget, version === 1),
   });
   if (version > 2) return state;
   return declareFixedChunks(
