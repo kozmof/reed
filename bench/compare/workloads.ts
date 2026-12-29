@@ -51,6 +51,33 @@ function prose(lines: number, seed = 1): string {
   return content;
 }
 
+const TABLE_COLUMNS = 20;
+
+/** A tab-separated table of `rows` rows by TABLE_COLUMNS columns, about 190 bytes a row. */
+function table(rows: number, seed = 1): string {
+  const key = `table:${rows}:${seed}`;
+  let content = contentCache.get(key);
+  if (content === undefined) {
+    const rng = makeDeterministicRng(seed);
+    const lines: string[] = [];
+    for (let row = 0; row < rows; row++) {
+      const cells: string[] = [];
+      for (let col = 0; col < TABLE_COLUMNS; col++) {
+        // 5 to 12 characters, so rows and columns vary in width.
+        cells.push(
+          Math.floor(rng() * 36 ** 4)
+            .toString(36)
+            .padStart(5 + Math.floor(rng() * 8), "v"),
+        );
+      }
+      lines.push(cells.join("\t"));
+    }
+    content = lines.join("\n") + "\n";
+    contentCache.set(key, content);
+  }
+  return content;
+}
+
 /** FNV-1a over a string, enough to detect divergent output across versions. */
 function hash(text: string): string {
   let h = 0x811c9dc5;
@@ -104,6 +131,34 @@ export const workloads: readonly Workload[] = [
       const s = R.store.createDocumentStore({ content });
       return String(R.query.getLineCount(s.getSnapshot()));
     },
+  },
+  {
+    name: "load-table",
+    covers: "wide tab-separated rows",
+    sizes: [10_000, 100_000],
+    unit: `rows of ${TABLE_COLUMNS} columns`,
+    prepare: (_R, n) => table(n),
+    run(R, content) {
+      const s = R.store.createDocumentStore({ content });
+      // The closure keeps the document alive, so "retained" is its heap size.
+      return () => docChecksum(R, s.getSnapshot());
+    },
+  },
+  {
+    name: "typing-sequential",
+    covers: "typing at one cursor, one piece per keystroke in 6.0.0",
+    sizes: [10_000, 200_000],
+    unit: "lines (20,000 keystrokes at one place)",
+    prepare: (R, n) => store(R, prose(n)),
+    run(R, s) {
+      const at = Math.floor(R.query.getLength(s.getSnapshot().pieceTable) / 2);
+      for (let i = 0; i < 20_000; i++) {
+        // Timestamps far apart keep one history entry per keystroke.
+        s.dispatch(R.store.DocumentActions.insert(off(at + i), "x", undefined, (i + 1) * 1e7));
+      }
+      return () => docChecksum(R, s.getSnapshot());
+    },
+    cleanup: disposeStore,
   },
   {
     name: "insert-random",
@@ -371,7 +426,7 @@ export const workloads: readonly Workload[] = [
   {
     name: "attention-edit",
     covers: "4348e97 shared annotation indexes, 6a344c5, 40d9b60",
-    sizes: [100, 1_000, 5_000],
+    sizes: [100, 1_000, 5_000, 10_000, 40_000],
     unit: "annotations (500 edits on a 10k-line doc)",
     prepare(R, a) {
       const s = store(R, prose(10_000));
