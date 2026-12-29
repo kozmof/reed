@@ -65,6 +65,8 @@ The line index numbers only resident lines. `query.toFileLine` and `query.toResi
 
 `maxLoadedBytes` counts each loaded chunk at the length it was loaded with. Text typed or pasted does not count. Eviction cannot free that text, so counting it would evict chunks and discard history without getting under the limit.
 
+A column operation of a table changes the length of the loaded chunks. When that takes them over `maxLoadedBytes`, `ChunkManager` evicts in a later task.
+
 ## 2. History Model
 
 History is immutable and stored in `DocumentState.history`.

@@ -11,6 +11,7 @@ import type {
   HistoryTextChange,
 } from "../../types/state.js";
 import { pstackSize, pstackPush, pstackPop } from "../../types/state.js";
+import { TableFormatError } from "../core/cell-format.js";
 import { withState } from "../core/state.js";
 import { applyChange, applyInverseChange, StaleHistoryChangeError } from "./edit.js";
 import { keepSameSelection } from "./history-anchor.js";
@@ -83,6 +84,10 @@ const replayTextChange = (state: DocumentState, change: HistoryTextChange, direc
  * Undo (`direction` -1) or redo (1) an entry's changes, or return null when one of
  * them no longer resolves inside the document. Valid history always replays. A
  * stale entry can only come from a gap in the eviction guards or a hand-built state.
+ *
+ * In a table that checks rows lazily, a chunk can also load with a row that is not
+ * valid after the entry was recorded. An entry that has to read or change that row is
+ * stale too. Otherwise each undo would throw, and the entry would never go.
  */
 function replayEntry(
   state: DocumentState,
@@ -103,7 +108,7 @@ function replayEntry(
     }
     return { state: next, entry };
   } catch (error) {
-    if (error instanceof StaleHistoryChangeError) return null;
+    if (error instanceof StaleHistoryChangeError || error instanceof TableFormatError) return null;
     throw error;
   }
 }

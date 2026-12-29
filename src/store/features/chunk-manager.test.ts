@@ -3034,6 +3034,71 @@ describe("ChunkManager with a table", () => {
     second.dispose();
   });
 
+  describe("over maxLoadedBytes after a column operation", () => {
+    const wide = { value: "0123456789" };
+    const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const opened = async (maxLoadedBytes: number) => {
+      const { store, loader } = tableStore(3);
+      const manager = createChunkManager(store, loader, { maxLoadedBytes });
+      await manager.ensureLoadedMany([0, 1, 2]);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      return { store, manager };
+    };
+
+    it("evicts down to the limit, least recently used first", async () => {
+      const { store, manager } = await opened(30);
+      await manager.ensureLoaded(0);
+      store.table.insertColumn(0, wide);
+      // Each chunk has 15 bytes now.
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 2]);
+      manager.dispose();
+    });
+
+    it("evicts after undo and redo too", async () => {
+      const { store, manager } = await opened(30);
+      store.table.insertColumn(0, wide);
+      store.dispatch(DocumentActions.undo());
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      store.dispatch(DocumentActions.redo());
+      await nextTask();
+      expect(loadedIn(store)).toEqual([1, 2]);
+      manager.dispose();
+    });
+
+    it("waits for a transaction, and does nothing when it is rolled back", async () => {
+      const { store, manager } = await opened(30);
+      store.beginTransaction();
+      store.table.insertColumn(0, wide);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      store.rollbackTransaction();
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      store.beginTransaction();
+      store.table.insertColumn(0, wide);
+      store.commitTransaction();
+      await nextTask();
+      expect(loadedIn(store)).toEqual([1, 2]);
+      manager.dispose();
+    });
+
+    it("evicts nothing within the limit, for typing, or once disposed", async () => {
+      const { store, manager } = await opened(45);
+      store.table.insertColumn(0, wide);
+      store.dispatch(DocumentActions.insert(byteOffset(0), "typed text"));
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      manager.dispose();
+      store.table.insertColumn(0, wide);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+    });
+  });
+
   it("keeps the owner of a chunk when a column operation is rolled back", async () => {
     const { store, loader } = tableStore(3);
     const manager = createChunkManager(store, loader, { maxLoadedChunks: 1 });

@@ -865,6 +865,47 @@ describe("chunks that are not loaded", () => {
 });
 
 describe("undo", () => {
+  describe("when a row that is not valid loaded since", () => {
+    const file = [parse("a|b"), parse("c|d e|f")];
+
+    it("drops the entries that need it instead of throwing", () => {
+      const { store, subject, table, text } = chunkedTable(file, { table: {} });
+      subject.load(0);
+      table.setCell(0, 0, "x");
+      table.insertColumn(0);
+      // An unknown escape. Loading only counts the cells.
+      store.dispatch(DocumentActions.loadChunk(1, encode(`c${US}d\n\u0010${US}f\n`)));
+      table.setCell(1, 1, "y");
+      store.dispatch(DocumentActions.undo());
+      expect(text()).toBe("|x|b\n|c|d\n|~|f\n");
+      expect(getUndoCount(store.getSnapshot())).toBe(2);
+
+      const { historyDropped } = reduceDocument(store.getSnapshot(), DocumentActions.undo());
+      expect(historyDropped).toMatchObject({ undo: 2, redo: 0, reason: "stale" });
+      store.dispatch(DocumentActions.undo());
+      expect(text()).toBe("|x|b\n|c|d\n|~|f\n");
+      expect(getUndoCount(store.getSnapshot())).toBe(0);
+      // Edits of the valid rows go on, and can be undone.
+      table.setCell(0, 1, "z");
+      store.dispatch(DocumentActions.undo());
+      expect(text()).toBe("|x|b\n|c|d\n|~|f\n");
+    });
+
+    it("drops redo that needs it, and keeps undo", () => {
+      const { store, subject, table, text } = chunkedTable(file, { table: {} });
+      subject.load(0);
+      table.setCell(0, 0, "x");
+      table.insertColumn(0);
+      store.dispatch(DocumentActions.undo());
+      store.dispatch(DocumentActions.loadChunk(1, encode(`c${US}d\ne-f\n`)));
+      store.dispatch(DocumentActions.redo());
+      expect(getRedoCount(store.getSnapshot())).toBe(0);
+      expect(text()).toBe("x|b\nc|d\ne-f\n");
+      store.dispatch(DocumentActions.undo());
+      expect(text()).toBe("a|b\nc|d\ne-f\n");
+    });
+  });
+
   it("finds typed text after a column came and went (rule 4 of the plan)", () => {
     const opened = chunkedTable([parse("a0|b0 a1|b1"), parse("a2|b2")]);
     const { store, subject, table, text } = opened;
@@ -1350,6 +1391,121 @@ describe("attention", () => {
       undo(opened);
       expect(marksOf(opened.store)).toEqual([""]);
     }
+  });
+
+  describe("that became empty", () => {
+    const rangesOf = (state: DocumentState) =>
+      [...resolveAllAttentions(state.pieceTable.root, state.attention).values()].map(
+        ({ startOffset, endOffset }): [number, number] => [startOffset, endOffset],
+      );
+
+    it.each<[string, string, (table: Store["table"]) => void, number]>([
+      ["its last row goes", "a|[ b]|", (t) => t.deleteRow(1), 2],
+      ["its last column goes", "a|[|b]", (t) => t.deleteColumn(2), 2],
+      ["its cell is cleared", "a|[b]|c", (t) => t.setCell(0, 1, ""), 2],
+      ["its first cell is cleared", "[a]|b", (t) => t.setCell(0, 0, ""), 0],
+    ])("keeps its ends in order when %s and text is typed there", (_, text, step, at) => {
+      for (const { store, table } of marked(text)) {
+        step(table);
+        expect(rangesOf(store.getSnapshot())).toEqual([[at, at]]);
+        store.dispatch(DocumentActions.insert(byteOffset(at), "X"));
+        const [[start, end]] = rangesOf(store.getSnapshot()) as [[number, number]];
+        expect(end).toBe(start);
+      }
+    });
+
+    it.each<[string, number, [number, number], (table: Store["table"]) => void, number]>([
+      ["its last row goes", 1, [2, 4], (t) => t.deleteRow(1), 2],
+      ["its cell is cleared", 0, [1, 2], (t) => t.setCell(0, 1, ""), 1],
+    ])(
+      "keeps its ends in order next to a new column when %s",
+      (_, column, [from, to], step, at) => {
+        const { store, table } = wholeTable(parse("a b"));
+        table.insertColumn(column);
+        store.dispatch(DocumentActions.createAttention(byteOffset(from), byteOffset(to)));
+        step(table);
+        expect(rangesOf(store.getSnapshot())).toEqual([[at, at]]);
+        store.dispatch(DocumentActions.insert(byteOffset(at), "X"));
+        const [[start, end]] = rangesOf(store.getSnapshot()) as [[number, number]];
+        expect(end).toBe(start);
+      },
+    );
+
+    it("keeps its ends in order when a chunk loads there", () => {
+      const { store, subject, table } = chunkedTable([
+        parse("a|b|c"),
+        parse("d|e|f"),
+        parse("|g|h"),
+      ]);
+      subject.load(0);
+      subject.load(2);
+      // From the empty first cell of chunk 2 into the cell after it, which goes.
+      store.dispatch(DocumentActions.createAttention(byteOffset(6), byteOffset(8)));
+      table.deleteColumn(1);
+      expect(rangesOf(store.getSnapshot())).toEqual([[4, 4]]);
+      subject.load(1);
+      expect(rangesOf(store.getSnapshot())).toEqual([[8, 8]]);
+    });
+
+    it("keeps its ends in order through random edits", { timeout: 30_000 }, () => {
+      let typed = 0;
+      for (let seed = 1; seed <= RUNS * 20; seed++) {
+        const rng = makeDeterministicRng(seed);
+        const pick = (low: number, high: number) => randomInt(rng, low, high);
+        const value = () => ["", "", "x", "yz"][pick(0, 3)]!;
+        const width = pick(1, 3);
+        const file = Array.from({ length: pick(1, 3) }, () =>
+          Array.from({ length: pick(1, 2) }, () => Array.from({ length: width }, value)),
+        );
+        const { store, subject, table } =
+          seed % 2 === 0 ? wholeTable(file.flat()) : chunkedTable(file);
+        const missing = seed % 2 === 1 && file.length > 1 ? pick(0, file.length - 1) : -1;
+        if (seed % 2 === 1) file.forEach((_, chunk) => chunk !== missing && subject.load(chunk));
+        const state = () => store.getSnapshot();
+        const log: string[] = [];
+        for (let i = 0; i < 4; i++) {
+          const start = pick(0, state().pieceTable.totalLength);
+          const end = pick(start, state().pieceTable.totalLength);
+          store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(end)));
+          log.push(`${start}-${end}`);
+        }
+        const inOrder = (at: DocumentState, what: string) => {
+          for (const [start, end] of rangesOf(at)) {
+            const message = `seed ${seed}: ${JSON.stringify(file)} ${log.join(" ")} ${what}`;
+            expect(end, message).toBeGreaterThanOrEqual(start);
+          }
+        };
+        for (let step = 0; step < 8; step++) {
+          const rows = query.getRowCount(state()).resident;
+          const columns = query.getColumnCount(state());
+          if (rows === 0) break;
+          const row = pick(0, rows - 1);
+          const column = pick(0, columns - 1);
+          const kind = pick(0, 7);
+          log.push(`${kind}@${row},${column}`);
+          if (kind === 0)
+            table.insertRow(row, [value()], { side: rng() < 0.5 ? "before" : "after" });
+          else if (kind === 1 && rows > 1) table.deleteRow(row);
+          else if (kind === 2) table.insertColumn(column, { value: value() });
+          else if (kind === 3 && columns > 1) table.deleteColumn(column);
+          else if (kind <= 5) table.setCell(row, column, value());
+          else if (kind === 6) store.dispatch(DocumentActions.undo());
+          else store.dispatch(DocumentActions.redo());
+          inOrder(state(), "");
+          // Type where each empty attention is, and load the missing chunk.
+          for (const [start, end] of rangesOf(state())) {
+            if (start !== end || start >= state().pieceTable.totalLength) continue;
+            inOrder(documentReducer(state(), DocumentActions.insert(byteOffset(start), "T")), "T");
+            typed++;
+          }
+          if (missing >= 0) {
+            const load = DocumentActions.loadChunk(missing, encode(rowsText(file[missing]!)));
+            inOrder(documentReducer(state(), load), "load");
+          }
+        }
+      }
+      expect(typed).toBeGreaterThan(RUNS * 20);
+    });
   });
 
   it("starts in the next row when an empty cell is between two columns that go", () => {

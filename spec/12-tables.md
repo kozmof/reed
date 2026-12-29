@@ -152,7 +152,7 @@ The functions dispatch `APPLY_TABLE_CHANGES`, which names rows and columns by re
 
 ### 6.1 Chunks that are not loaded
 
-Column operations apply to the whole file. A chunk gets the current columns when it loads, and a chunk that nobody edited can still be evicted afterwards. The cells of its deleted columns stay in memory beside it, so `maxLoadedBytes` counts them.
+Column operations apply to the whole file. A chunk gets the current columns when it loads, and a chunk that nobody edited can still be evicted afterwards. The cells of its deleted columns stay in memory beside it, so `maxLoadedBytes` counts them. A `ChunkManager` evicts chunks in a later task when a column operation takes them over that limit.
 
 A chunk stays in memory while a row that was inserted between its rows is recorded, or an edited value of one of its cells is hidden. This holds for a row whose insert was undone too, and with every `historyEvictionPolicy`. A chunk also stays while history holds a `setCell` in it, unless the policy lets eviction discard that history.
 
@@ -161,6 +161,7 @@ A chunk stays in memory while a row that was inserted between its rows is record
 History names the operation or the cell instead of the text it changed.
 
 - Undo leaves a cell alone when it no longer holds what the entry put there. An entry with nothing left to undo is dropped, and the next one is undone. `history-drop` reports it before `history-change`
+- With `validateOnLoad: "lazy"`, a chunk can load with a row that is not valid. An undo or redo that has to read or change that row drops its entry and those that depend on it, and `history-drop` reports them with the reason `"stale"`. The text stays as it is
 - `APPLY_REMOTE` discards the text changes in history and keeps the operations and replaced cells
 - Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them
 - The selection in history names cells. When its cell is gone, the selection goes to the next column or row that is there. A selection where a chunk is missing is recorded as the start of that chunk, so it is still there when the chunk loads
@@ -200,6 +201,7 @@ Each end of an [attention](10-attention.md) stays with the cell it is in when a 
 - An attention on a whole cell covers the new text after `setCell`. One on a part of the cell becomes empty
 - An end in a deleted row or column moves to the nearest cell inside the attention that stays. This can be the first cell of a later row or the last cell of an earlier one. Undo brings the cells back but does not move the end back. An attention on `b` and `c` is only on `b` after `c` was deleted and restored
 - An attention whose rows or columns are all deleted becomes empty and stays empty after undo
+- Text typed where an attention became empty does not become part of it
 
 Typing follows the [rules for text](10-attention.md#5-migration-across-edits).
 

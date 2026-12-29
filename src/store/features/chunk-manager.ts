@@ -73,6 +73,9 @@ export interface ChunkManagerConfig {
    *
    * Counts each chunk at the length it was loaded with. Text typed or pasted
    * does not count, because eviction cannot free it.
+   *
+   * In a table, a column operation changes how much a chunk counts. When that
+   * takes the chunks over the limit, an eviction pass runs in a later task.
    */
   maxLoadedBytes?: number;
   /** Maximum simultaneous fetches within ensureLoadedMany. Default: 8. */
@@ -618,6 +621,11 @@ export function createChunkManager(
   let passTimer: ReturnType<typeof setTimeout> | null = null;
   let passAwaitingCommit: Unsubscribe | null = null;
   let commitListener: (() => void) | null = null;
+  // For a table with a byte limit, the subscription that watches for column
+  // operations, and its listener (see `watchColumns`). The store holds the
+  // listener only weakly, as it does `commitListener`.
+  let unwatchColumns: Unsubscribe | null = null;
+  let columnListener: (() => void) | null = null;
   // Chunks whose loads put off their eviction pass because a transaction was
   // open. The deferred pass protects them, as each load's own pass would
   // have, and then releases them. Other passes do not, just as they would
@@ -1483,6 +1491,26 @@ export function createChunkManager(
     commitListener = null;
   }
 
+  /**
+   * Schedule an eviction pass whenever the columns of a table change and leave
+   * more bytes loaded than the limit allows. A column operation, its undo and
+   * its redo rewrite the loaded chunks, and no load follows that would run a
+   * pass. Other edits do not change what the limit counts.
+   */
+  function watchColumns(): void {
+    const { table } = store.getSnapshot();
+    if (maxLoadedBytes === undefined || table === undefined) return;
+    let columns = table.visibleColumns;
+    columnListener = () => {
+      const state = store.getSnapshot();
+      const current = state.table?.visibleColumns;
+      if (current === undefined || current === columns) return;
+      columns = current;
+      if (overLimit(state)) scheduleEvictionPass();
+    };
+    unwatchColumns = subscribeWeakly(store, columnListener);
+  }
+
   function prefetch(chunkIndex: number): void {
     if (disposed) return;
     if (getChunkedModeError() !== null) return;
@@ -1563,6 +1591,9 @@ export function createChunkManager(
     if (passTimer !== null) clearTimeout(passTimer);
     passTimer = null;
     stopAwaitingCommit();
+    unwatchColumns?.();
+    unwatchColumns = null;
+    columnListener = null;
     activeChunks.clear();
     requested.clear();
     deferredProtected.clear();
@@ -1570,6 +1601,8 @@ export function createChunkManager(
     pressureCauses = null;
     pressureMemo = null;
   }
+
+  watchColumns();
 
   return {
     ensureLoaded,

@@ -829,6 +829,10 @@ export interface PlacedEnds extends AttentionEnds {
  * Put ends of attentions at the offsets in `placed`. An end that is there already
  * keeps its point. Another one stays with the text before the offset unless `placed`
  * says that it follows, so that text which comes in there later goes after it.
+ *
+ * Ends that meet get one point, also when only one of them is in `placed`. Text or a
+ * chunk that comes in between two points at one offset could put the end before the
+ * start.
  */
 export function placeAttentionEnds(
   state: AttentionLayerState,
@@ -846,8 +850,17 @@ export function placeAttentionEnds(
   const moved: AttentionID[] = [];
   for (const ends of placed) {
     const attention = state.attentions.get(ends.id)!;
-    const start = place(attention.start, ends.start, ends.startFollows);
-    const end = place(attention.end, ends.end, ends.endFollows);
+    let start = place(attention.start, ends.start, ends.startFollows);
+    let end = place(attention.end, ends.end, ends.endFollows);
+    const at = ends.start ?? ends.end;
+    if (
+      at !== null &&
+      start.pieceID !== end.pieceID &&
+      isPointAt(root, start, at) &&
+      isPointAt(root, end, at)
+    ) {
+      start = end = createPoint(root, byteOffset(at))!;
+    }
     if (start === attention.start && end === attention.end) continue;
     next = next.with(ends.id, Object.freeze({ ...attention, start, end }));
     moved.push(ends.id);
