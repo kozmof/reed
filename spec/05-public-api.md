@@ -134,7 +134,7 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 ### 2.7 Additional store namespace exports
 
 - `store.withTransaction(store, fn, options?)` — takes the options of `beginTransaction`
-- `store.applyEdits(store, edits)` — apply `{ start, end, text }` edits as one undo entry and return the new state. Offsets refer to the document before any edit. Throws `RangeError` and changes nothing when edits overlap, are out of order, or reach outside the document
+- `store.applyEdits(store, edits)` — apply `{ start, end, text }` edits with one `APPLY_EDITS` action, as one undo entry, and return the new state. Offsets refer to the document before any edit. Throws `RangeError` and changes nothing when edits overlap, are out of order, or reach outside the document
 - `store.isDocumentStore(value)`
 - `store.dispatchValidated(store, value)`
 - `store.setValue(store, newContent, options?)`
@@ -162,7 +162,9 @@ Supported event types:
 
 Auto-emitted by `store.createDocumentStoreWithEvents`:
 
-- `content-change` (`INSERT/DELETE/REPLACE/APPLY_REMOTE`)
+- `content-change` (`INSERT/DELETE/REPLACE/APPLY_EDITS/APPLY_REMOTE`).
+  `APPLY_EDITS` fires one event, whose `affectedRanges` holds the range of each
+  edit's text after the change. An edit that only deletes has an empty range.
 - `selection-change` fires when an action replaces the selection. This includes
   explicit selection changes and changes caused by edits, undo or redo, chunk
   loads, and chunk evictions. The event's `origin` names the action (see
@@ -256,6 +258,7 @@ doc.addEventListener("selection-change", (e) => {
     case "INSERT":
     case "DELETE":
     case "REPLACE":
+    case "APPLY_EDITS":
     case "APPLY_REMOTE":
       return followEdit(e);
     default:
@@ -266,7 +269,7 @@ doc.addEventListener("selection-change", (e) => {
 ```
 
 Check `origin.types` for what else the action did. Only `INSERT`, `DELETE`,
-`REPLACE`, and `APPLY_REMOTE` list `content-change`. An `UNDO` or `REDO` that
+`REPLACE`, `APPLY_EDITS`, and `APPLY_REMOTE` list `content-change`. An `UNDO` or `REDO` that
 applies an entry changes the text but lists `history-change` instead. One whose
 entry no longer replays lists `history-drop`.
 

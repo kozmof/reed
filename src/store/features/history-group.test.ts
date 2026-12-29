@@ -10,7 +10,8 @@ import {
   createDocumentStoreWithEvents,
   withTransaction,
 } from "./store.js";
-import { applyEdits, type TextEdit } from "./apply-edits.js";
+import { applyEdits } from "./apply-edits.js";
+import type { TextEdit } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
 import { createCheckpoint } from "./checkpoint.js";
 import { getRedoCount, getUndoCount } from "./history.js";
@@ -19,7 +20,7 @@ import { getValue } from "../core/piece-table.js";
 import { byteOffset } from "../../types/branded.js";
 import type { DocumentStoreConfigBase } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore } from "../../types/store.js";
-import type { HistoryDropEvent } from "./events.js";
+import type { ContentChangeEvent, HistoryDropEvent } from "./events.js";
 
 const text = (store: DocumentStore) => getValue(store.getSnapshot().pieceTable);
 const undoCount = (store: DocumentStore) => getUndoCount(store.getSnapshot());
@@ -345,14 +346,23 @@ describe("applyEdits", () => {
     expect(undoCount(store)).toBe(3);
   });
 
-  it("notifies once and emits one content-change for each edit", () => {
-    const store = make("abcd");
+  it("notifies once and emits one content-change with a range for each edit", () => {
+    const store = make("abcdef");
     let notified = 0;
-    let changes = 0;
+    const events: ContentChangeEvent[] = [];
     store.subscribe(() => notified++);
-    store.addEventListener("content-change", () => changes++);
-    applyEdits(store, [edit(0, 0, "x"), edit(2, 2, "y")]);
-    expect([notified, changes]).toEqual([1, 2]);
+    store.addEventListener("content-change", (event) => events.push(event));
+    applyEdits(store, [edit(0, 0, "é"), edit(1, 3, ""), edit(3, 3, ""), edit(4, 5, "yz")]);
+    expect(text(store)).toBe("éadyzf");
+    expect(notified).toBe(1);
+    expect(events.map((event) => event.affectedRanges)).toEqual([
+      [
+        [0, 2],
+        [3, 3],
+        [4, 6],
+      ],
+    ]);
+    expect(events[0]!.action.type).toBe("APPLY_EDITS");
   });
 
   it.each([

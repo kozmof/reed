@@ -69,6 +69,17 @@ Notes:
 5. Push history entry (with coalescing).
 6. Increment revision and mark dirty.
 
+`APPLY_EDITS` applies several edits as one change. Offsets refer to the document
+before any of them, and an offset outside it is an error instead of being clamped.
+The result is the same as applying the edits from the last to the first.
+
+- One revision and one history entry, which no other edit coalesces with.
+- With 8 or more edits, the piece tree and the line index are each updated in one
+  pass, in O(k log(m/k + 1)) for k edits and m pieces. Otherwise the edits are
+  applied one by one. That also happens when the document has attention, when two
+  edits touch, and when an edit adds, removes, or follows a line break character
+  that it could affect.
+
 ### 3.2 Undo/redo
 
 `UNDO` and `REDO` replay inverse or forward changes through the lazy edit pipeline. Aggregate-based queries remain accurate. Reconcile explicitly when cached node offsets are needed.

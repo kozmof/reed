@@ -72,6 +72,30 @@ export interface ReplaceAction {
   readonly selection?: NonEmptyReadonlyArray<SelectionRange>;
 }
 
+/** Replace the bytes `[start, end)` with `text`. Equal offsets insert. */
+export interface TextEdit {
+  readonly start: ByteOffset;
+  readonly end: ByteOffset;
+  readonly text: string;
+}
+
+/**
+ * Apply several text edits as one change: one revision, one history entry, and
+ * one `content-change`.
+ */
+export interface ApplyEditsAction {
+  readonly type: "APPLY_EDITS";
+  /**
+   * The edits in ascending order. Every offset refers to the document before
+   * any of them. They may touch but not overlap, and edits that insert at the
+   * same offset keep their order. Offsets outside the document are an error,
+   * where INSERT, DELETE, and REPLACE clamp them.
+   */
+  readonly edits: readonly TextEdit[];
+  /** Optional timestamp of the history entry (defaults to Date.now()) */
+  readonly timestamp?: number;
+}
+
 // =============================================================================
 // Selection Actions
 // =============================================================================
@@ -316,6 +340,7 @@ export type DocumentAction =
   | InsertAction
   | DeleteAction
   | ReplaceAction
+  | ApplyEditsAction
   | SetSelectionAction
   | UndoAction
   | RedoAction
@@ -341,6 +366,7 @@ export const DocumentActionTypes = strEnum([
   "INSERT",
   "DELETE",
   "REPLACE",
+  "APPLY_EDITS",
   "SET_SELECTION",
   "UNDO",
   "REDO",
@@ -364,7 +390,12 @@ export type DocumentActionType = keyof typeof DocumentActionTypes;
  * ContentChangeEvent.action is narrowed to this type so listeners
  * never receive a non-content action in that payload.
  */
-export type ContentChangeAction = InsertAction | DeleteAction | ReplaceAction | ApplyRemoteAction;
+export type ContentChangeAction =
+  | InsertAction
+  | DeleteAction
+  | ReplaceAction
+  | ApplyEditsAction
+  | ApplyRemoteAction;
 
 function isInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value);
@@ -412,6 +443,43 @@ function isOptionalSelection(value: unknown): value is readonly SelectionRange[]
   return value === undefined || isSelectionRangeArray(value);
 }
 
+/**
+ * The first reason `edits` cannot be applied together, as the error to throw,
+ * or null. Offsets are checked against `documentLength` when it is given.
+ */
+export function textEditsError(
+  edits: unknown,
+  documentLength: number = Number.MAX_SAFE_INTEGER,
+): TypeError | RangeError | null {
+  if (!Array.isArray(edits)) return new TypeError("edits must be an array");
+  let previousEnd = 0;
+  for (let i = 0; i < edits.length; i++) {
+    const edit = edits[i] as Partial<TextEdit> | null | undefined;
+    if (typeof edit !== "object" || edit === null) {
+      return new TypeError(`edits[${i}] must be an object`);
+    }
+    const { start, end, text } = edit;
+    if (typeof text !== "string") return new TypeError(`edits[${i}].text must be a string`);
+    if (!isNonNegativeInteger(start) || !isNonNegativeInteger(end) || end > documentLength) {
+      return new RangeError(
+        `edits[${i}] [${start}, ${end}) must be integer offsets inside the document` +
+          (documentLength === Number.MAX_SAFE_INTEGER ? "" : ` of ${documentLength} bytes`),
+      );
+    }
+    if (start > end) {
+      return new RangeError(`edits[${i}] ends at ${end}, before its start ${start}`);
+    }
+    if (start < previousEnd) {
+      return new RangeError(
+        `edits[${i}] starts at ${start}, before edits[${i - 1}] ends at ${previousEnd}: ` +
+          `edits must be in ascending order and must not overlap`,
+      );
+    }
+    previousEnd = end;
+  }
+  return null;
+}
+
 export function isValidChunkMetadata(value: unknown): value is ChunkMetadata {
   if (typeof value !== "object" || value === null) return false;
   const metadata = value as Partial<ChunkMetadata>;
@@ -431,8 +499,13 @@ export function isValidChunkMetadata(value: unknown): value is ChunkMetadata {
  */
 export function isTextEditAction(
   action: DocumentAction,
-): action is InsertAction | DeleteAction | ReplaceAction {
-  return action.type === "INSERT" || action.type === "DELETE" || action.type === "REPLACE";
+): action is InsertAction | DeleteAction | ReplaceAction | ApplyEditsAction {
+  return (
+    action.type === "INSERT" ||
+    action.type === "DELETE" ||
+    action.type === "REPLACE" ||
+    action.type === "APPLY_EDITS"
+  );
 }
 
 /**
@@ -579,6 +652,16 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
       }
       if (!isOptionalSelection(replaceAction.selection)) {
         errors.push('REPLACE action "selection" must be a non-empty array of selection ranges');
+      }
+      break;
+    }
+
+    case "APPLY_EDITS": {
+      const editsAction = action as Partial<ApplyEditsAction>;
+      const error = textEditsError(editsAction.edits);
+      if (error !== null) errors.push(`APPLY_EDITS ${error.message}`);
+      if (!isValidTimestamp(editsAction.timestamp)) {
+        errors.push('APPLY_EDITS action "timestamp" must be a finite number when provided');
       }
       break;
     }

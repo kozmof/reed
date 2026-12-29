@@ -36,13 +36,15 @@ import {
   pieceTableInsertFitted as ptInsertFitted,
   pieceTableDelete as ptDelete,
   getText,
+  pieceTableApplyEdits,
   getRawByte,
   getBytes,
   isUtf8Boundary,
 } from "../core/piece-table.js";
-import type { SplitRecord } from "../core/piece-table.js";
+import type { PieceTableEdit, SplitRecord } from "../core/piece-table.js";
 import { migrateSplits, migrateDelete } from "../core/attention.js";
 import {
+  changeLineLengthsLazy,
   lineIndexInsert as liInsert,
   lineIndexDelete as liDelete,
   lineIndexInsertLazy as liInsertLazy,
@@ -51,8 +53,15 @@ import {
   repairLineIndexWindow,
 } from "../core/line-index.js";
 import { asReadonlyUint8Array, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
-import { contentDecoder, decodeRun, isContinuationByte, utf8ByteLength } from "../core/encoding.js";
+import {
+  contentDecoder,
+  decodeRun,
+  isContinuationByte,
+  textEncoder,
+  utf8ByteLength,
+} from "../core/encoding.js";
 import { NO_CHUNK, placementRuns } from "../core/chunk-anchor.js";
+import type { LineLengthChange } from "../core/line-index.js";
 import { codePointWindow, isSafeSplice, isSafeSplit } from "../core/utf8-seam.js";
 import type { FittedKey, KeyRun } from "../core/chunk-anchor.js";
 import {
@@ -63,6 +72,7 @@ import {
   insertionKey,
   keepSameSelection,
   moveSelectionPastEdit,
+  moveSelectionPastEdits,
   residentOffset,
   selectionFromRanges,
   selectionRangesWithKeys,
@@ -513,6 +523,9 @@ export function makeReplaceChange(
  * That function can hold the piece tree of the edited document. The entry
  * drops it once read, and a new entry reads the one below it, which the next
  * keystroke can no longer replace, so only the newest entry holds one.
+ *
+ * With `grouped`, the changes always get an entry of their own, which no other
+ * edit coalesces with. Inside an open history group they join its entry.
  */
 export function historyPush(
   state: DocumentState,
@@ -520,6 +533,7 @@ export function historyPush(
   now: number,
   selectionBefore: () => HistorySelectionState,
   selectionAfter: () => HistorySelectionState,
+  grouped = false,
 ): DocumentState {
   const history = state.history;
   if (history.limit === 0) return state;
@@ -533,6 +547,7 @@ export function historyPush(
       selectionBefore: selectionBefore(),
       selectionAfter: selectionAfter(),
       timestamp: now,
+      ...(grouped && { grouped }),
     });
     return pushEntry(state, entry);
   }
@@ -543,6 +558,7 @@ export function historyPush(
   const change = changes[0];
   const lastEntry = pstackPeek(history.undoStack);
   if (
+    !grouped &&
     changes.length === 1 &&
     lastEntry &&
     canCoalesce(lastEntry, change, history.coalesceTimeout, now)
@@ -583,6 +599,7 @@ export function historyPush(
       return readSelectionAfter();
     },
     timestamp: now,
+    ...(grouped && { grouped }),
   });
   // Nothing coalesces into the entry below any more, so derive its selection
   // now and let it drop the document it was derived from.
@@ -977,9 +994,11 @@ export function applyUntrackedEdit(
  * Apply a text edit through the unified pipeline:
  * 1. Delete phase (if deleteEnd specified)
  * 2. Insert phase (if insertText non-empty)
- * 3. Build history change
+ * 3. Build history changes
  * 4. Push to history
  * 5. Mark dirty + increment revision
+ *
+ * `applyUnrecordedEdit` does the first three.
  */
 export function applyEdit(state: DocumentState, op: EditOperation): DocumentState {
   // Keep the state invariant intact for JavaScript callers or forged actions that
@@ -1013,6 +1032,53 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
         ),
       )
     : state.selection;
+  const { state: edited, changes } = applyUnrecordedEdit(state, op, selectionBefore, nextRevision);
+  // Timestamp-less hand-written actions remain deterministic. Normal callers use
+  // DocumentActions, which captures wall-clock time before reduction.
+  const newState = historyPush(
+    edited,
+    changes,
+    op.timestamp ?? state.revision,
+    // The first entry of a group restores the selection from when the group
+    // opened, unless the edit says which selection it comes from.
+    () =>
+      (op.selection === undefined ? state.history.group?.selectionBefore : null) ??
+      anchorSelection(pieceTable, selectionBefore),
+    // Redo restores the selection the edit left in the state, anchored in the
+    // edited document like any other history selection.
+    deferAnchorSelection(edited.pieceTable, edited.selection),
+  );
+
+  // Mark as dirty and increment revision
+  return withState(newState, {
+    revision: nextRevision,
+    metadata: Object.freeze({
+      ...state.metadata,
+      isDirty: true,
+    }),
+  });
+}
+
+/** What an edit changed, before history records it. */
+interface UnrecordedEdit {
+  /** The edited document, with its selection moved past the edit. */
+  readonly state: DocumentState;
+  /** The changes in the order they apply, for one history entry. */
+  readonly changes: NonEmptyReadonlyArray<HistoryChange>;
+}
+
+/**
+ * Apply `op` and move `selectionBefore`, a selection of `state`, past it.
+ * History, metadata, and the state's revision are left to the caller, which
+ * commits the result as `revision`.
+ */
+function applyUnrecordedEdit(
+  state: DocumentState,
+  op: EditOperation,
+  selectionBefore: SelectionState,
+  revision: number,
+): UnrecordedEdit {
+  const pieceTable = state.pieceTable;
   // Split deleted text into runs that share a placement key, so undo gives
   // every byte back its key. Usually there is a single run.
   const runs = op.kind === "insert" ? [] : placementRuns(pieceTable, op.position, op.deleteEnd);
@@ -1046,7 +1112,7 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
             insertText: op.insertText,
             placement,
           },
-    nextRevision,
+    revision,
   );
 
   // Reuse the insert length measured by the structural edit.
@@ -1071,6 +1137,25 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
   if (selectionAfter !== newState.selection) {
     newState = withState(newState, { selection: selectionAfter });
   }
+  return {
+    state: newState,
+    changes: historyChanges(pieceTable, op, insertKey, runs, deleted.runs, insertedLength),
+  };
+}
+
+/**
+ * The history changes of `op`, in the order they apply. `runs` and `deletedRuns`
+ * are the runs of bytes it removed from `pieceTable`, and `insertedLength` bytes
+ * went in under `insertKey`.
+ */
+function historyChanges(
+  pieceTable: PieceTableState,
+  op: EditOperation,
+  insertKey: FittedKey,
+  runs: readonly KeyRun[],
+  deletedRuns: readonly DeletedRun[],
+  insertedLength: number,
+): NonEmptyReadonlyArray<HistoryChange> {
   // History positions are anchored against the pre-edit document. Edits never
   // load or evict chunks, so the post-edit chunk layout resolves them the same way.
   const anchor = anchorAt(pieceTable, insertKey, op.position);
@@ -1080,7 +1165,7 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
   const changes: HistoryChange[] = [];
   for (let i = runs.length - 1; i >= 1; i--) {
     const run = runs[i]!;
-    const { text, length, bytes } = deleted.runs[i]!;
+    const { text, length, bytes } = deletedRuns[i]!;
     changes.push(
       Object.freeze({
         type: "delete" as const,
@@ -1091,7 +1176,7 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
       }),
     );
   }
-  const first = deleted.runs[0] ?? { text: "", length: 0 };
+  const first = deletedRuns[0] ?? { text: "", length: 0 };
   const firstBytes = first.bytes;
   // Built without object spread, as this runs on every edit. The exact bytes
   // are set only when the text does not encode them.
@@ -1129,28 +1214,137 @@ export function applyEdit(state: DocumentState, op: EditOperation): DocumentStat
     change = deletion;
   }
   changes.push(Object.freeze(change));
-  // Timestamp-less hand-written actions remain deterministic. Normal callers use
-  // DocumentActions, which captures wall-clock time before reduction.
-  newState = historyPush(
-    newState,
-    changes as unknown as NonEmptyReadonlyArray<HistoryChange>,
-    op.timestamp ?? state.revision,
-    // The first entry of a group restores the selection from when the group
-    // opened, unless the edit says which selection it comes from.
-    () =>
-      (op.selection === undefined ? state.history.group?.selectionBefore : null) ??
-      anchorSelection(pieceTable, selectionBefore),
-    // Redo restores the selection the edit left in the state, anchored in the
-    // edited document like any other history selection.
-    deferAnchorSelection(newState.pieceTable, selectionAfter),
-  );
+  return changes as unknown as NonEmptyReadonlyArray<HistoryChange>;
+}
 
-  // Mark as dirty and increment revision
-  return withState(newState, {
+/** One edit of a batch, with its text as it goes into the document. */
+export interface BatchEdit {
+  readonly start: ByteOffset;
+  readonly end: ByteOffset;
+  readonly text: string;
+}
+
+/**
+ * Apply `edits` as one step: one revision, and one history entry that no other
+ * edit joins. Every offset refers to `state`. The edits must be in ascending
+ * order, must not overlap, and must each change something.
+ *
+ * Large batches go through `applyEditsInOnePass` when it can take them. Others
+ * are applied from the last to the first, so an edit leaves the offsets of those
+ * still to come where they were. Both give the same document and history.
+ */
+export function applyEditBatch(
+  state: DocumentState,
+  edits: readonly BatchEdit[],
+  timestamp: number | undefined,
+): DocumentState {
+  if (edits.length === 0) return state;
+  const nextRevision = state.revision + 1;
+  const { state: edited, changes } =
+    (edits.length >= MIN_ONE_PASS_EDITS ? applyEditsInOnePass(state, edits) : null) ??
+    applyEditsOneByOne(state, edits, nextRevision);
+  const recorded = historyPush(
+    edited,
+    changes,
+    timestamp ?? state.revision,
+    () =>
+      state.history.group?.selectionBefore ?? anchorSelection(state.pieceTable, state.selection),
+    deferAnchorSelection(edited.pieceTable, edited.selection),
+    true,
+  );
+  return withState(recorded, {
     revision: nextRevision,
-    metadata: Object.freeze({
-      ...state.metadata,
-      isDirty: true,
-    }),
+    metadata: Object.freeze({ ...state.metadata, isDirty: true }),
   });
+}
+
+/** The edit operation of a batch edit. */
+function editOperation({ start, end, text }: BatchEdit): EditOperation {
+  if (start === end) return { kind: "insert", position: start, insertText: text };
+  if (text.length === 0) return { kind: "delete", position: start, deleteEnd: end };
+  return { kind: "replace", position: start, deleteEnd: end, insertText: text };
+}
+
+function applyEditsOneByOne(
+  state: DocumentState,
+  edits: readonly BatchEdit[],
+  revision: number,
+): UnrecordedEdit {
+  let edited = state;
+  const changes: HistoryChange[] = [];
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const step = applyUnrecordedEdit(edited, editOperation(edits[i]!), edited.selection, revision);
+    edited = step.state;
+    for (const change of step.changes) changes.push(change);
+  }
+  return { state: edited, changes: changes as unknown as NonEmptyReadonlyArray<HistoryChange> };
+}
+
+/** Smaller batches gain nothing from `applyEditsInOnePass`. */
+const MIN_ONE_PASS_EDITS = 8;
+
+const LINE_BREAK = /[\r\n]/;
+
+/**
+ * Apply `edits` with one pass over the piece tree and one over the line index.
+ * Returns null, for the caller to apply them one by one, unless all of these
+ * hold:
+ *
+ * - There is no attention, whose points each edit would have to move.
+ * - No edit starts where the one before it ends. The bytes on either side of an
+ *   edit are then those of `state`, so its placement keys are too.
+ * - No edit adds, removes, or splits a line break. A CR before an edit counts,
+ *   as the edit can part it from an LF or bring one next to it.
+ */
+function applyEditsInOnePass(
+  state: DocumentState,
+  edits: readonly BatchEdit[],
+): UnrecordedEdit | null {
+  const { pieceTable, lineIndex, selection } = state;
+  if (state.attention.attentions.size > 0) return null;
+  if (pieceTable.root === null || lineIndex.root === null) return null;
+  for (let i = 0; i < edits.length; i++) {
+    const { start, text } = edits[i]!;
+    if (i > 0 && start === edits[i - 1]!.end) return null;
+    if (LINE_BREAK.test(text)) return null;
+    if (start > 0 && getRawByte(pieceTable, byteOffset(start - 1)) === 0x0d) return null;
+  }
+
+  const tableEdits: PieceTableEdit[] = [];
+  const lineChanges: LineLengthChange[] = [];
+  const changes: NonEmptyReadonlyArray<HistoryChange>[] = [];
+  let insertedTotal = 0;
+  for (const edit of edits) {
+    const { start, end, text } = edit;
+    const runs = placementRuns(pieceTable, start, end);
+    const deleted = deletedRuns(pieceTable, runs);
+    if (LINE_BREAK.test(deleted.text)) return null;
+    const key = runs.length > 0 ? runs[0]!.key : insertionKey(pieceTable, selection, start);
+    const length = utf8ByteLength(text);
+    insertedTotal += length;
+    tableEdits.push({ start, end, length, key });
+    lineChanges.push({
+      position: start,
+      byteDelta: length - (end - start),
+      charDelta: text.length - deleted.text.length,
+    });
+    changes.push(historyChanges(pieceTable, editOperation(edit), key, runs, deleted.runs, length));
+  }
+  const inserted = new Uint8Array(insertedTotal);
+  let written = 0;
+  for (const { text } of edits)
+    written += textEncoder.encodeInto(text, inserted.subarray(written)).written;
+
+  const nextTable = pieceTableApplyEdits(pieceTable, tableEdits, inserted);
+  return {
+    state: withState(state, {
+      pieceTable: nextTable,
+      lineIndex: changeLineLengthsLazy(lineIndex, lineChanges),
+      selection: keepSameSelection(
+        selection,
+        moveSelectionPastEdits(nextTable, selection, tableEdits),
+      ),
+    }),
+    changes: changes.reverse().flat() as unknown as NonEmptyReadonlyArray<HistoryChange>,
+  };
 }

@@ -111,7 +111,7 @@ export {
   setValueWithDiff,
   setValueAuto,
 } from "./features/diff.js";
-export type { TextEdit } from "./features/apply-edits.js";
+export type { TextEdit } from "../types/actions.js";
 export type { HistoryDropReason } from "./features/history-group.js";
 export type { DiffEdit, DiffResult, SetValueOptions } from "./features/diff.js";
 

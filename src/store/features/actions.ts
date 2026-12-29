@@ -11,6 +11,8 @@ import type {
   InsertAction,
   DeleteAction,
   ReplaceAction,
+  TextEdit,
+  ApplyEditsAction,
   SetSelectionAction,
   UndoAction,
   RedoAction,
@@ -49,14 +51,17 @@ function freezeRemoteChanges(changes: readonly RemoteChange[]): readonly RemoteC
   return Object.freeze(changes.map((change) => Object.freeze({ ...change })));
 }
 
+function freezeTextEdits(edits: readonly TextEdit[]): readonly TextEdit[] {
+  return Object.freeze(edits.map(({ start, end, text }) => Object.freeze({ start, end, text })));
+}
+
 function freezeChunkMetadata(metadata: readonly ChunkMetadata[]): readonly ChunkMetadata[] {
   return Object.freeze(metadata.map((entry) => Object.freeze({ ...entry })));
 }
 
-function withOptionalTimestamp<T extends InsertAction | DeleteAction | ReplaceAction>(
-  action: T,
-  timestamp: number | undefined,
-): T {
+function withOptionalTimestamp<
+  T extends InsertAction | DeleteAction | ReplaceAction | ApplyEditsAction,
+>(action: T, timestamp: number | undefined): T {
   return timestamp === undefined
     ? action
     : (Object.freeze({ ...action, timestamp }) as unknown as T);
@@ -79,6 +84,8 @@ function normalizeDeserializedAction(action: DocumentAction): DocumentAction {
         DocumentActions.replace(action.start, action.end, action.text, action.selection),
         action.timestamp,
       );
+    case "APPLY_EDITS":
+      return withOptionalTimestamp(DocumentActions.applyEdits(action.edits), action.timestamp);
     case "SET_SELECTION":
       return DocumentActions.setSelection(action.ranges);
     case "UNDO":
@@ -181,6 +188,14 @@ export const DocumentActions = {
       timestamp,
       ...(frozenSelection && { selection: frozenSelection }),
     });
+  },
+
+  /**
+   * Create an action that applies several edits as one change.
+   * @param edits - Edits in ascending order, with offsets into the current document
+   */
+  applyEdits(edits: readonly TextEdit[], timestamp: number = Date.now()): ApplyEditsAction {
+    return Object.freeze({ type: "APPLY_EDITS", edits: freezeTextEdits(edits), timestamp });
   },
 
   /**

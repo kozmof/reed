@@ -216,6 +216,25 @@ export const workloads: readonly Workload[] = [
     cleanup: disposeStore,
   },
   {
+    name: "apply-edits",
+    covers: "APPLY_EDITS, one edit in each line",
+    sizes: [10_000, 100_000],
+    unit: "lines (one edit in each)",
+    prepare(R, n) {
+      const text = prose(n);
+      const edits = [];
+      for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) {
+        edits.push({ start: off(at), end: off(at), text: "," });
+      }
+      return { s: store(R, text), edits };
+    },
+    run(R, { s, edits }) {
+      R.store.applyEdits(s, edits);
+      return () => docChecksum(R, s.getSnapshot());
+    },
+    cleanup: ({ s }) => disposeStore(s),
+  },
+  {
     name: "batch-insert",
     covers: "40d9b60 snapshot edits",
     sizes: [10_000, 100_000],

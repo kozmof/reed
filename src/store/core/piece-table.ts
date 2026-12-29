@@ -41,6 +41,7 @@ import {
 } from "./state.js";
 import { unwrapReadonlyUint8Array } from "./runtime-readonly.js";
 import {
+  buildBalanced,
   ensureBlackRoot,
   fixInsertWithPath,
   joinBalanced,
@@ -1114,6 +1115,145 @@ export function pieceTableDelete(
       nextPieceID,
     }),
   );
+}
+
+/** One edit of `pieceTableApplyEdits`: replace [start, end) with `length` bytes. */
+export interface PieceTableEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly length: number;
+  /** Placement key of the inserted bytes. */
+  readonly key: FittedKey;
+}
+
+/**
+ * Apply `edits` to the document in one pass. Their offsets refer to `state`,
+ * in ascending order, and they must not overlap. `inserted` holds the bytes they
+ * insert, one edit after the other.
+ *
+ * Attention points are not migrated, so only use this when there are none.
+ *
+ * Each subtree takes the edits that fall in it and is returned as it is without
+ * any, so k edits in m pieces cost O(k log(m/k + 1)) instead of copying a whole
+ * path for each edit.
+ */
+export function pieceTableApplyEdits(
+  state: PieceTableState,
+  edits: readonly PieceTableEdit[],
+  inserted: Uint8Array,
+): PieceTableState {
+  let nextPieceID = state.nextPieceID;
+  const allocatePieceID = (): PieceID => pieceID(`p${nextPieceID++}`);
+  const { totalLength } = state;
+
+  const insertedPieces: (PieceNode | null)[] = [];
+  let addStart = state.addBuffer.length;
+  let nextLength = totalLength;
+  for (const { start, end, length, key } of edits) {
+    insertedPieces.push(
+      length === 0
+        ? null
+        : createPieceNode(
+            "add",
+            byteOffset(addStart),
+            byteLength(length),
+            "black",
+            null,
+            null,
+            allocatePieceID(),
+            key,
+          ),
+    );
+    addStart += length;
+    nextLength += length - (end - start);
+  }
+
+  /** First edit of [from, to) that starts at or after `offset`. */
+  const firstStartingAt = (offset: number, from: number, to: number): number => {
+    let low = from;
+    let high = to;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (edits[middle]!.start < offset) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+
+  // Rebuild the subtree at document offset `base` with edits [from, to), which
+  // are those that start inside it or remove bytes from it. Text goes in where
+  // its edit starts, before the byte there.
+  const rebuild = (
+    node: PieceNode | null,
+    base: number,
+    from: number,
+    to: number,
+  ): PieceNode | null => {
+    if (node === null || from >= to) return node;
+    const nodeStart = base + (node.left?.subtreeLength ?? 0);
+    const nodeEnd = nodeStart + node.length;
+    const ownFrom = firstStartingAt(nodeStart, from, to);
+    const ownTo = firstStartingAt(nodeEnd, ownFrom, to);
+    // The edit before each bound can also remove bytes past it.
+    const reaches = (edit: number, offset: number): boolean =>
+      edit >= from && edits[edit]!.end > offset;
+    const left = rebuild(node.left, base, from, ownFrom);
+    const right = rebuild(node.right, nodeEnd, reaches(ownTo - 1, nodeEnd) ? ownTo - 1 : ownTo, to);
+
+    const pieces: PieceNode[] = [];
+    let kept = nodeStart;
+    let id: PieceID | null = node.id;
+    const keepUntil = (offset: number): void => {
+      if (offset > kept) {
+        pieces.push(
+          offset - kept === node.length
+            ? node
+            : makePiece(
+                node,
+                byteOffset(node.start + kept - nodeStart),
+                byteLength(offset - kept),
+                id ?? allocatePieceID(),
+              ),
+        );
+        id = null;
+      }
+    };
+    for (let i = reaches(ownFrom - 1, nodeStart) ? ownFrom - 1 : ownFrom; i < ownTo; i++) {
+      const { start, end } = edits[i]!;
+      if (start >= nodeStart) {
+        keepUntil(start);
+        const piece = insertedPieces[i];
+        if (piece) pieces.push(piece);
+      }
+      kept = Math.max(kept, Math.min(end, nodeEnd), start);
+    }
+    keepUntil(nodeEnd);
+
+    if (pieces.length === 0) return joinTrees(left, right, withPiece);
+    if (pieces.length === 1) return joinBalanced(left, pieces[0]!, right, withPiece);
+    const middle = buildBalanced(pieces.slice(1, -1), withPiece);
+    return joinBalanced(
+      joinBalanced(left, pieces[0]!, middle, withPiece),
+      pieces[pieces.length - 1]!,
+      right,
+      withPiece,
+    );
+  };
+
+  // Text at the end of the document starts inside no piece.
+  const atEnd = firstStartingAt(totalLength, 0, edits.length);
+  let root = rebuild(state.root, 0, 0, atEnd);
+  for (let i = atEnd; i < edits.length; i++) {
+    const piece = insertedPieces[i];
+    if (piece) root = joinBalanced(root, piece, null, withPiece);
+  }
+  return freezePieceTableState({
+    ...state,
+    root: carryPieceIdentityIndex(state.root, root && ensureBlackRoot(root, withPiece)),
+    addBuffer: state.addBuffer.append(inserted),
+    totalLength: nextLength,
+    nextPieceID,
+  });
 }
 
 // =============================================================================

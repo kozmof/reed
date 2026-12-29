@@ -98,6 +98,7 @@ export type {
   InsertAction,
   DeleteAction,
   ReplaceAction,
+  ApplyEditsAction,
   SetSelectionAction,
   UndoAction,
   RedoAction,

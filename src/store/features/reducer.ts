@@ -5,11 +5,18 @@
  */
 
 import type { DocumentState, HistoryState, SelectionRange } from "../../types/state.js";
-import type { DocumentAction } from "../../types/actions.js";
+import { textEditsError, type DocumentAction } from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { withState } from "../core/state.js";
 import { getText, isUtf8Boundary } from "../core/piece-table.js";
-import { validatePosition, validateRange, applyEdit, applyUntrackedEdit } from "./edit.js";
+import {
+  validatePosition,
+  validateRange,
+  applyEdit,
+  applyEditBatch,
+  applyUntrackedEdit,
+  type BatchEdit,
+} from "./edit.js";
 import { getRedoCount, getUndoCount, historyUndo, historyRedo } from "./history.js";
 import {
   clearHistory,
@@ -274,6 +281,24 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
         timestamp: action.timestamp,
         selection: action.selection,
       });
+    }
+
+    case "APPLY_EDITS": {
+      const error = textEditsError(action.edits, state.pieceTable.totalLength);
+      if (error !== null) throw error;
+      const { normalizeInsertedLineEndings, lineEnding } = state.metadata;
+      const edits: BatchEdit[] = [];
+      action.edits.forEach(({ start, end, text }, i) => {
+        if (start === end && text.length === 0) return;
+        validateBoundaryPosition(state, start, `edits[${i}].start`);
+        validateBoundaryPosition(state, end, `edits[${i}].end`);
+        edits.push({
+          start,
+          end,
+          text: normalizeInsertedLineEndings ? normalizeLineEndings(text, lineEnding) : text,
+        });
+      });
+      return applyEditBatch(state, edits, action.timestamp);
     }
 
     case "SET_SELECTION":

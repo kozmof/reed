@@ -297,7 +297,7 @@ This section is the single source of truth for the three monotonic counters on
 `state.revision` is a global state revision, not a content version. It
 increments by exactly 1 for the following actions when they change state.
 
-- content edits — `INSERT`, `DELETE`, `REPLACE`, `APPLY_REMOTE`
+- content edits — `INSERT`, `DELETE`, `REPLACE`, `APPLY_EDITS`, `APPLY_REMOTE`
 - `SET_SELECTION`
 - `HISTORY_CLEAR`, `UNDO`, `REDO` (including the drop described below)
 - `MARK_SAVED`

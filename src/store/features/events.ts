@@ -108,6 +108,8 @@ export interface ContentChangeEvent extends DocumentEvent {
   /**
    * Disjoint byte ranges affected by this change, each as [start, end).
    * For INSERT / DELETE / REPLACE, this is always a single-element array.
+   * For APPLY_EDITS, each edit's text after the change is listed in ascending
+   * order, as an empty range where an edit only deleted.
    * For APPLY_REMOTE with non-contiguous changes, each changed sub-range is
    * listed separately so consumers can skip unaffected regions.
    */
@@ -806,8 +808,10 @@ function insertedTextForState(actionText: string, state: DocumentState): string 
  *
  * Returns one range per independently changed region so consumers can avoid
  * re-rendering unaffected regions. For INSERT / DELETE / REPLACE the result is
- * always a single-element array. For APPLY_REMOTE with non-contiguous changes,
- * each change contributes its own [start, end) range.
+ * always a single-element array. For APPLY_EDITS each edit contributes the
+ * range its text has after every edit, in ascending order, so an edit that only
+ * deletes contributes an empty range. For APPLY_REMOTE with non-contiguous
+ * changes, each change contributes its own [start, end) range.
  */
 export function getAffectedRanges(
   action: DocumentAction,
@@ -839,6 +843,21 @@ export function getAffectedRanges(
         prevState === undefined ? action.text : insertedTextForState(action.text, prevState);
       const insertLength = utf8ByteLength(text);
       return [[start, addOffset(start, insertLength)]];
+    }
+    case "APPLY_EDITS": {
+      // Each range covers its edit's text after every edit, so it moves by
+      // what the edits before it added or removed.
+      const ranges: (readonly [ByteOffset, ByteOffset])[] = [];
+      let shift = 0;
+      for (const { start, end, text } of action.edits) {
+        if (start === end && text.length === 0) continue;
+        const inserted = utf8ByteLength(
+          prevState === undefined ? text : insertedTextForState(text, prevState),
+        );
+        ranges.push([addOffset(start, shift), addOffset(start, shift + inserted)]);
+        shift += inserted - (end - start);
+      }
+      return ranges.length === 0 ? [[byteOffset(0), byteOffset(0)]] : ranges;
     }
     case "APPLY_REMOTE": {
       type Entry = { type: "insert" | "delete"; start: number; end: number };

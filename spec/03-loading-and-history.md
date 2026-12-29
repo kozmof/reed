@@ -182,7 +182,7 @@ History boundaries:
 
 A transaction begun with `{ groupHistory: true }` records its edits as one undo entry.
 
-- `beginTransaction` and `withTransaction` take the option. `store.applyEdits` uses it.
+- `beginTransaction` and `withTransaction` take the option. An `APPLY_EDITS` action is always recorded as a group of its own, and joins an open one.
 - The group opens with the outermost transaction that asks for it and closes when that transaction ends. Nested transactions join it. Rolling one back removes only its edits from the group.
 - A grouped transaction inside a plain one opens its own group.
 - Undo restores the selection from when the group opened. If the first edit carries a selection, undo restores that one.
