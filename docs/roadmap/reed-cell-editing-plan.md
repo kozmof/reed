@@ -105,7 +105,12 @@ Set up measurement first, so later changes can show in numbers that nothing got 
 
 ### 6.1.0 (minor) Piece-tree optimization
 
-Finish and merge the prototype patch in Appendix B.
+Status: implemented. It differs from the prototype patch in Appendix B in two ways, which settle items 1 and 2 under "Required before merging".
+
+- A piece grows only within one add-buffer segment. Compaction then reuses copied spans as before and needs no change
+- The check for an extension runs only when an insert lands between two pieces. Random inserts measure within 2% of 6.0.0, and sequential typing is about 2.1 times as fast
+
+Item 3 is described in `spec/10-attention.md` §5.1.1.
 
 - **What it does**: when the piece just before the insert position is an add piece, ends at the end of the add buffer, and has the same placement key (`afterChunk`), extend that piece instead of creating a new one. The piece lookup is done once, at the position one byte before the insert
 - **Prototype measurements** (200k lines; conditions in Appendix C):

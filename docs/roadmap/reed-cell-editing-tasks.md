@@ -39,11 +39,11 @@ Rejected chunk loads (interim F5)
 
 Uses the behavior D1 accepted.
 
-- [ ] Apply the Appendix B patch
-- [ ] Fix add-buffer compaction so that `incremental-maintenance.test.ts` "reuses partially copied spans…" passes
-- [ ] Bring non-adjacent inserts within +5% of 6.0.0
-- [ ] Add the randomized comparison with attention ranges, using the result D1 defines
-- [ ] Describe the endpoint behavior in `spec/10-attention.md`
+- [x] Apply the Appendix B patch
+- [x] Fix add-buffer compaction so that `incremental-maintenance.test.ts` "reuses partially copied spans…" passes
+- [x] Bring non-adjacent inserts within +5% of 6.0.0
+- [x] Add the randomized comparison with attention ranges, using the result D1 defines
+- [x] Describe the endpoint behavior in `spec/10-attention.md`
 - [ ] Note the changes to `scan.collectPieces` results and attention ranges in the release notes
 
 Done when all tests pass, typing 20,000 characters leaves only a few pieces, and no workload reports `SLOWER`.

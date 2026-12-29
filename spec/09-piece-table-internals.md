@@ -141,8 +141,9 @@ Relevant code: `pieceTableInsert`, `insertWithSplit`, `splitPiece` in
    - `path` — root-to-node ancestry, used for efficient tree rewriting
 
 3. Boundary check — If `offsetInPiece` is 0 or equals `node.length` the insertion
-   falls on a piece boundary. A new `AddPieceNode` is inserted before or after the
-   existing piece without splitting (O(log n)).
+   falls on a piece boundary. If the piece that ends there can be extended (see
+   [3.3](#33-typing-extends-a-piece)), its length grows. Otherwise a new `AddPieceNode`
+   is inserted before or after the existing piece without splitting. Both are O(log n).
 
 4. Split (`insertWithSplit`) — For a true mid-piece insertion, `splitPiece` divides
    the piece at `offsetInPiece`:
@@ -174,6 +175,19 @@ One piece becomes three:
 
 `originalBuffer` is never modified. `addBuffer` only grows. Only O(log n) tree nodes
 are allocated, and all untouched subtrees are structurally shared with the previous snapshot.
+
+### 3.3 Typing extends a piece
+
+Typing at one place grows one piece instead of adding a piece for each keystroke
+(`extendPieceBefore`). An insert extends the piece that ends at its position when all of
+these hold.
+
+- It is an add piece that ends where the new bytes start in `addBuffer`.
+- It has the placement key (`afterChunk`) of the inserted text.
+- It lies in the same `addBuffer` segment as the new bytes. A segment holds up to 64 KB, or one larger insert. This keeps the bytes of a piece contiguous in memory.
+
+The piece keeps its ID. `collectPieces` therefore returns fewer pieces than there were
+inserts, and one piece can hold several of them.
 
 ---
 

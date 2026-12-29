@@ -101,6 +101,15 @@ When `pieceTableInsert` splits a piece, the left half keeps the original ID and 
 
 After indexing, migration costs `O((S + C) log A)` for `S` splits and `C` candidate annotations. The cost depends on annotations attached to the split pieces, including points whose boundaries do not move.
 
+### 5.1.1 Text inserted at a point
+
+Whether a point moves with text inserted at its own offset depends on where pieces meet.
+
+- A point at the start of a piece moves with the text. A range that ends there grows to include it, and a range that starts there does not include it.
+- A point inside a piece, or at the end of the document, stays before the text. A range that ends there does not include it, and a range that starts there does.
+
+Text typed in one go is one piece (see [Typing extends a piece](09-piece-table-internals.md#33-typing-extends-a-piece)), so a point between two of its characters lies inside a piece. Before 6.1.0 each insert made its own piece, and such a point was at the start of one. A range that ended there grew when text was typed at its end. From 6.1.0 it does not.
+
 ### 5.2 Delete (re-anchoring)
 
 The split–join delete strategy hands surviving fragments fresh piece IDs that no `SplitRecord` describes, so ID rewriting cannot heal points on a cut piece. `deleteWithAttention` migrates affected points according to their position in the deleted range.
