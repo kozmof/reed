@@ -90,35 +90,35 @@ Done when the 6.2.0 tests in §A.9 pass, and no workload reports `SLOWER` with t
 
 Declared layout (F5)
 
-- [ ] Accept a declaration for every chunk before the first load, and check its total against `totalFileSize`
-- [ ] Check the declared lengths at the five validation sites (§A.8.5)
-- [ ] Add `chunked: true` and a chunked-mode flag in `PieceTableState`
-- [ ] Replace every check that detects chunked mode by whether `chunkSize` is 0 (§A.8.5)
-- [ ] Define and test what a load does when `chunkSize` is omitted and nothing has been declared yet
-- [ ] Compute the lower bound for selection positions from prefix sums
+- [x] Accept a declaration for every chunk before the first load, and check its total against `totalFileSize`
+- [x] Check the declared lengths at the five validation sites (§A.8.5)
+- [x] Add `chunked: true` and a chunked-mode flag in `PieceTableState`
+- [x] Replace every check that detects chunked mode by whether `chunkSize` is 0 (§A.8.5)
+- [x] Define and test what a load does when `chunkSize` is omitted and nothing has been declared yet
+- [x] Compute the lower bound for selection positions from prefix sums
 
 Checkpoints
 
-- [ ] Make loading and checkpoint restore agree on short chunks with no declared metadata, and update the test in `chunk-load-rejection.test.ts`
-- [ ] Infer a declared layout on restore, and accept `chunkSize: 0` for it
-- [ ] Refuse capture when `chunkSize` is omitted and nothing has been declared
-- [ ] Note that 6.2.0 and earlier cannot restore these checkpoints
+- [x] Make loading and checkpoint restore agree on short chunks with no declared metadata, and update the test in `chunk-load-rejection.test.ts`
+- [x] Infer a declared layout on restore, and accept `chunkSize: 0` for it
+- [x] Refuse capture when `chunkSize` is omitted and nothing has been declared
+- [x] Note in the specs that 6.2.0 and earlier cannot restore these checkpoints
 
 File-wide lines (F6)
 
-- [ ] Add subtree sums to the ordered map of unloaded line counts
-- [ ] Add `query.toFileLine` and `query.toResidentLine` with the return shapes in 6.3.0
-- [ ] Test lines joined across an unloaded gap, and unknown line counts
+- [x] Add subtree sums to the ordered map of unloaded line counts
+- [x] Add `query.toFileLine` and `query.toResidentLine` with the return shapes in 6.3.0
+- [x] Test lines joined across an unloaded gap, and unknown line counts
 
 Byte budget (R5)
 
-- [ ] Add `maxLoadedBytes` to `ChunkManager` and as an optional field of `EVICT_CHUNKS`
-- [ ] Update `validateAction` and the eviction warning text, which names only the chunk limit
+- [x] Add `maxLoadedBytes` to `ChunkManager` and as an optional field of `EVICT_CHUNKS`
+- [x] Update `validateAction` and the eviction warning text, which names only the chunk limit
 
 Deprecation
 
-- [ ] Mark `chunkSize` as `@deprecated`, warn through the `logger` when it is passed, and announce the removal in the README and release notes
-- [ ] Add `bufferSize` to `getValueStream`, and mark its `chunkSize` as `@deprecated`
+- [x] Mark `chunkSize` as `@deprecated`, warn through the `logger` when it is passed, and announce the removal in the README
+- [x] Add `bufferSize` to `getValueStream`, and mark its `chunkSize` as `@deprecated`
 
 Done when the 6.3.0 tests in §A.9 pass, and stores with fixed-size chunks report no `SLOWER` workload for loading or eviction.
 
@@ -175,7 +175,10 @@ Release
 
 - [ ] Run the §A.9 tests, including the committed models, against the implementation
 - [ ] Measure the five configurations listed under the 7.0.0 acceptance criteria
-- [ ] Write `docs/breaking-changes/7.0.0.md`
+- [ ] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
+  - 6.1.0: `scan.collectPieces` returns fewer pieces, and attention ranges follow D1
+  - 6.2.0: a store wrapper must pass on the `beginTransaction` argument, and Reed 6.0 cannot restore a checkpoint with `historyLimit: 0`
+  - 6.3.0: Reed 6.0 cannot restore a checkpoint with varying chunk lengths or without `chunkSize`, and `PieceTableState` gained `chunked` and `chunkOffsets`
 
 Done when the §A.9 tests pass, and stores without `table` stay within +5% of 6.3.0.
 

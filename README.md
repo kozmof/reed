@@ -182,6 +182,7 @@ const state = doc.getSnapshot();
 
 query.getLineCount(state); // total lines
 query.getLineCountInfo(state); // resident, unloaded, and expected line counts
+query.toFileLine(state, 10); // lines of the whole file that resident line 10 covers
 query.findLineAtPosition(state, position.byteOffset(7)); // line node at a byte offset
 query.findLineByNumber(state, 2); // third line node (line numbers are 0-based)
 query.getLineStartOffset(state, 1); // byte offset where a line starts
@@ -295,12 +296,17 @@ Reed supports chunked, streaming loads for files that don't fit comfortably in m
 ```ts
 import { store, createChunkManager, createStreamingDocumentLoader } from "@kozmof/reed";
 
-const chunkSize = 64 * 1024;
 const streamedDoc = store.createDocumentStore({
-  content: "",
-  chunkSize,
-  totalFileSize,
+  chunked: true,
+  totalFileSize, // in bytes
 });
+
+// One entry for every chunk, in any order. Lengths can vary and must add up to totalFileSize.
+const metadata = [
+  { chunkIndex: 0, byteLength: 65_120, lineCount: 812 },
+  { chunkIndex: 1, byteLength: 64_998, lineCount: 790 },
+  // ...
+];
 
 const loader = {
   loadChunk: (chunkIndex: number): Promise<Uint8Array> => fetchChunkBytes(chunkIndex),
@@ -315,7 +321,22 @@ const manager = createChunkManager(streamedDoc, loader);
 await manager.ensureLoaded(0);
 ```
 
+The store rejects loads until every chunk is declared. `createStreamingDocumentLoader` declares them for you. Without it, dispatch `DocumentActions.declareChunkMetadata(metadata)` before the first load.
+
+`chunkSize` is deprecated, and Reed 7.0.0 removes it. Use it only to load a file without declaring its chunks. In 7.0.0, `chunked: true` alone is enough for that.
+
+`createChunkManager` keeps at most 8 chunks loaded by default. Set `maxLoadedChunks` to change that, and `maxLoadedBytes` to also limit their total size.
+
 Chunk metadata makes `query.getLineCount(state)` report the expected total before every chunk is loaded. Use `query.getLineCountInfo(state)` to keep expected counts separate from the resident line tree used by rendering selectors.
+
+Line numbers elsewhere in the API count only resident lines. Convert them when some chunks are not loaded.
+
+```ts
+query.toFileLine(state, residentLine); // { startLine, endLine, complete } or null
+query.toResidentLine(state, fileLine); // { line, complete } or null
+```
+
+`complete` is false when part of the file line may lie in a chunk that is not loaded.
 
 The reconciliation scheduler repairs cached line offsets after edits. Call `reconcileNow()` when an operation requires an eager state immediately.
 

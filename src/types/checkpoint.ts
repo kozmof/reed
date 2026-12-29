@@ -337,6 +337,8 @@ export type CheckpointErrorCode =
   | "ATTENTION_DANGLING"
   /** `'normalized'` capture was requested for a chunked document. */
   | "CHUNKED_NORMALIZE"
+  /** A document chunked without `chunkSize` was captured before its layout was declared. */
+  | "LAYOUT_UNDECLARED"
   /** A configured restore resource limit was exceeded. */
   | "RESOURCE_LIMIT";
 

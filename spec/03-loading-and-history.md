@@ -6,7 +6,7 @@
 
 - Streaming full text via generator:
   - `scan.getValueStream(state.pieceTable, options)`
-  - supports `chunkSize`, `start`, `end`
+  - supports `bufferSize`, `start`, `end`, and `chunkSize` as a deprecated name for `bufferSize`
 - Add-buffer usage introspection:
   - `query.getBufferStats`
 - Core piece-table compaction:
@@ -22,17 +22,43 @@ Fully implemented:
 - `createChunkManager(store, loader, config)` runtime sits above the store and coordinates:
   - Async chunk loading via user-supplied `ChunkLoader`
   - In-flight deduplication (concurrent `ensureLoaded` calls for the same chunk share one fetch)
-  - LRU eviction (`maxLoadedChunks` cap)
+  - LRU eviction (`maxLoadedChunks` cap, and an optional `maxLoadedBytes` cap)
   - Chunk pinning via `setActiveChunks` to prevent hot-chunk eviction
   - Cooperative cancellation via `cancelPendingOutside` and the loader abort signal
 - `DECLARE_CHUNK_METADATA` pre-declares per-chunk byte lengths and line counts so `query.getLineCount` reports the expected count across unloaded ranges
 - A direct `LOAD_CHUNK` or `LOAD_CHUNKS` is refused as a whole when a chunk is empty, contradicts the declared file geometry, or the store is not in chunked mode. The state stays the same and the store's `logger` receives a warning. Check `pieceTable.chunkMap` to detect a refused load without a logger. `ChunkManager` checks bytes before dispatch and rejects the load instead
+- A refused `DECLARE_CHUNK_METADATA` also leaves the state the same and warns through the store's `logger`
 - `query.getResidentLineCount` reports the lines represented by the current line tree
 - `query.getLineCountInfo` returns resident, unloaded, expected, and completion fields together
 - `createStreamingDocumentLoader(store, loader, metadata, config)` wraps the common lifecycle:
   - declares all chunk metadata on construction
   - loads visible viewport chunks
   - pins and prefetches a surrounding chunk window
+
+### 1.3 Chunk lengths
+
+A chunked store gets the length of each chunk in one of two ways.
+
+- Declared layout — one `DECLARE_CHUNK_METADATA` covers every chunk from 0 before the first load, and the lengths add up to `totalFileSize`. Lengths can vary. Only the declared length of each chunk loads, and the layout does not change. `pieceTable.chunkOffsets` holds the start of each chunk followed by the file size
+- Fixed size — every chunk holds `chunkSize` bytes except the last. Declaring is optional. This way is deprecated and goes away in 7.0.0
+
+Create the store with `chunked: true` and `totalFileSize` to use a declared layout without `chunkSize`. The store refuses loads and partial declarations until the layout is declared. A store with `chunkSize` also accepts a declared layout, and then ignores `chunkSize` when it checks lengths.
+
+### 1.4 Lines of the whole file
+
+The line index numbers only resident lines. `query.toFileLine` and `query.toResidentLine` convert between those and lines of the whole file.
+
+- `toFileLine(state, residentLine)` returns `{ startLine, endLine, complete }`. `endLine` is above `startLine` when an unloaded chunk with line breaks lies inside the resident line. That happens when the gap joins the start of one file line to the end of a later one
+- `toResidentLine(state, fileLine)` returns `{ line, complete }` for the first resident line that holds part of the file line
+- `complete` is true only when the resident line is known to be the whole file line. A missing chunk just before the line makes it false, because that chunk may end without a line break. A missing chunk after it does so unless the line ends with LF
+- Both return `null` when the line does not exist, or when an unloaded chunk before it has no declared line count. `toResidentLine` also returns `null` when no part of the file line is resident
+- The numbers are only as good as the declared line counts. Reed does not compare a declared `lineCount` with the chunk that loads. Avoid splitting a CRLF pair between two chunks, because each half counts as a line break while the other is not loaded
+
+### 1.5 Limits on loaded chunks
+
+`EVICT_CHUNKS` takes `maxLoaded`, a number of chunks, and an optional `maxLoadedBytes`. It evicts until both are met. `ChunkManager` sends its `maxLoadedChunks` and `maxLoadedBytes`.
+
+`maxLoadedBytes` counts each loaded chunk at the length it was loaded with. Text typed or pasted does not count. Eviction cannot free that text, so counting it would evict chunks and discard history without getting under the limit.
 
 ## 2. History Model
 

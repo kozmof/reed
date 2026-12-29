@@ -38,11 +38,16 @@ export type BufferType = "original" | "add" | "chunk";
 export interface ChunkMetadata {
   /** Index of the chunk this metadata describes. */
   readonly chunkIndex: number;
-  /** Total byte length of this chunk (may be less than chunkSize for the final chunk). */
+  /**
+   * Total byte length of this chunk. Without a declared layout, this is
+   * `chunkSize` for every chunk but the last (see `PieceTableState.chunkOffsets`).
+   */
   readonly byteLength: number;
   /**
    * Number of complete newline-terminated lines in this chunk.
-   * Used to pre-populate the line count for unloaded ranges.
+   * Used to pre-populate the line count for unloaded ranges. Avoid splitting a
+   * CRLF pair between two chunks, because each half counts as a line break of
+   * its own while the other is not loaded.
    */
   readonly lineCount: number;
 }
@@ -173,41 +178,53 @@ export interface PieceTableState {
   readonly totalLength: number;
   /**
    * Loaded chunk buffers keyed by chunk index.
-   * Empty map when not in chunked mode (chunkSize === 0).
+   * Empty map when not in chunked mode.
    */
   readonly chunkMap: ReadonlyMap<number, ReadonlyUint8Array>;
+  /** Whether the document loads its content as chunks. */
+  readonly chunked: boolean;
   /**
    * Number of bytes per chunk for large-file streaming.
-   * 0 means the document is not in chunked mode.
+   * 0 when the document is not chunked, or when it is chunked and takes its
+   * chunk lengths only from a declared layout. Read `chunked` to tell them apart.
    */
   readonly chunkSize: number;
+  /**
+   * The declared layout, or null when there is none. Holds the file offset at
+   * which each chunk starts, followed by the file size, so chunk `i` covers
+   * `chunkOffsets[i]` up to `chunkOffsets[i + 1]`.
+   *
+   * One DECLARE_CHUNK_METADATA that covers every chunk before the first load
+   * sets it. The layout does not change after that.
+   */
+  readonly chunkOffsets: readonly number[] | null;
   /**
    * High-water mark for sequential chunk loading.
    * Advances to `Math.max(prev, chunkIndex + 1)` on each first-time load,
    * including out-of-order loads. Use `loadedChunks` to test whether a specific chunk
    * has ever been successfully loaded.
-   * Irrelevant when chunkSize === 0.
+   * Irrelevant when not in chunked mode.
    */
   readonly nextExpectedChunk: number;
   /**
    * Set of chunk indices that have been loaded at least once.
    * Persists across evictions to distinguish first loads from reloads
    * and prevent duplicate registration of unloaded line counts.
-   * Empty when chunkSize === 0.
+   * Empty when not in chunked mode.
    */
   readonly loadedChunks: ReadonlySet<number>;
   /**
    * Pre-declared metadata for chunks not yet in memory.
    * DECLARE_CHUNK_METADATA adds entries. LOAD_CHUNK retains them
    * as a cache for reloads after eviction.
-   * Empty when chunkSize === 0.
+   * Empty when not in chunked mode.
    */
   readonly chunkMetadata: ReadonlyMap<number, ChunkMetadata>;
   /**
    * Known total byte length of the file declared before loading begins.
    * 0 means the total size has not been declared.
-   * When chunkSize > 0 and totalFileSize > 0, callers can compute
-   * Math.ceil(totalFileSize / chunkSize) to determine the expected chunk count.
+   * With a declared layout, `chunkOffsets` gives the chunk count. Without one,
+   * it is Math.ceil(totalFileSize / chunkSize) when both are above 0.
    */
   readonly totalFileSize: number;
 }
@@ -922,8 +939,23 @@ export interface DocumentStoreConfigBase {
    */
   historyMaxBytes?: number;
   /**
+   * Load the content as chunks (default: true when `chunkSize` is positive and
+   * `content` is empty). Requires empty `content`.
+   *
+   * With `chunked: true`, omit `chunkSize` and pass `totalFileSize`. Then declare
+   * the length and line count of every chunk in one DECLARE_CHUNK_METADATA before
+   * the first load, as `createStreamingDocumentLoader` does. Chunk lengths can
+   * vary. The store rejects loads until the layout is declared.
+   */
+  chunked?: boolean;
+  /**
    * Chunk size for large-file streaming.
    * Omit to use non-chunked mode. A positive value enables chunking for an empty document.
+   *
+   * @deprecated Reed 7.0.0 removes this option. Pass `chunked: true` with
+   * `totalFileSize` and declare every chunk instead. Keep `chunkSize` for now to
+   * load a file without declaring its chunks. From 7.0.0, `chunked: true` alone
+   * is enough for that.
    */
   chunkSize?: number;
   /** File encoding. Reed currently supports UTF-8 only. */
@@ -948,9 +980,10 @@ export interface DocumentStoreConfigBase {
   historyEvictionPolicy?: HistoryEvictionPolicy;
   /**
    * Total file size in bytes, declared before chunk loading begins.
-   * Must be a non-negative safe integer. Use it with `chunkSize` to compute the
-   * expected chunk count before content arrives.
-   * Zero or omitted means the total size is unknown.
+   * Must be a non-negative safe integer. The lengths of a declared layout must
+   * add up to it. With `chunkSize`, it gives the expected chunk count.
+   * Zero or omitted means the total size is unknown, which `chunked: true`
+   * without `chunkSize` does not allow.
    */
   totalFileSize?: number;
   /**

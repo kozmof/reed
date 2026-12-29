@@ -20,6 +20,8 @@ export type {
   QueryApi,
   QueryLineIndexApi,
   LineCountInfo,
+  FileLineRange,
+  ResidentLine,
   ScanApi,
   RenderingApi,
   HistoryApi,

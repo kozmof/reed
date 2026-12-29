@@ -5,7 +5,8 @@
  * - Async chunk loading via a user-supplied ChunkLoader
  * - In-flight deduplication (concurrent ensureLoaded calls for the same chunk
  *   share a single fetch)
- * - LRU eviction toward maxLoadedChunks when unpinned chunks can be removed
+ * - LRU eviction toward maxLoadedChunks and maxLoadedBytes when unpinned chunks
+ *   can be removed
  * - Chunk pinning (setActiveChunks prevents LRU eviction of hot chunks)
  *
  * Apply all state transitions through store.dispatch(DocumentActions.*).
@@ -14,9 +15,15 @@
 import type { ReadonlyUint8Array } from "../../types/branded.js";
 import type { DocumentState, ReedLogger } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore, Unsubscribe } from "../../types/store.js";
+import { awaitsChunkLayout, knownChunkCount } from "../core/chunk-layout.js";
 import { describeChunkGeometry, isChunkByteLengthValid } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
-import { chunkHoldReason, hasAttentionAnchoredToChunk } from "./chunk-actions.js";
+import {
+  chunkHoldReason,
+  exceedsChunkLimits,
+  hasAttentionAnchoredToChunk,
+  loadedChunkBytes,
+} from "./chunk-actions.js";
 import { reportCaughtError, warnSafely, withEvictionWarnSink } from "./diagnostics.js";
 
 // =============================================================================
@@ -41,8 +48,8 @@ export interface ChunkLoader {
   /**
    * Optional: total number of chunks in the file.
    * Used by ChunkManager to validate chunk indices and bound LRU eviction.
-   * If omitted, ChunkManager infers the count from totalFileSize / chunkSize
-   * at runtime, or treats the chunk count as unbounded.
+   * If omitted, ChunkManager takes the count from the declared layout or from
+   * totalFileSize / chunkSize, or treats the chunk count as unbounded.
    */
   readonly totalChunkCount?: number;
 }
@@ -57,6 +64,15 @@ export interface ChunkManagerConfig {
    * Must be >= 1. Default: 8.
    */
   maxLoadedChunks?: number;
+  /**
+   * Maximum bytes of loaded chunks to keep in memory, a positive integer.
+   * Default: no limit. Applies along with `maxLoadedChunks`, so raise that too
+   * when many small chunks should fit. Use it when chunk lengths vary.
+   *
+   * Counts each chunk at the length it was loaded with. Text typed or pasted
+   * does not count, because eviction cannot free it.
+   */
+  maxLoadedBytes?: number;
   /** Maximum simultaneous fetches within ensureLoadedMany. Default: 8. */
   maxConcurrentFetches?: number;
   /**
@@ -73,7 +89,7 @@ export interface ChunkManagerConfig {
   /**
    * Optional diagnostics sink. Omit to keep the manager silent.
    *
-   * The manager warns when chunks stay resident over `maxLoadedChunks`. When
+   * The manager warns when chunks stay resident over a limit. When
    * an eviction the manager dispatches discards undo history, the store that
    * commits it warns through the store's own `logger`, or through this one
    * when the store has none, also through a wrapper that forwards the action
@@ -475,6 +491,12 @@ export function createChunkManager(
     );
   }
   if (
+    config.maxLoadedBytes !== undefined &&
+    (!Number.isSafeInteger(config.maxLoadedBytes) || config.maxLoadedBytes < 1)
+  ) {
+    throw new Error(`maxLoadedBytes must be a positive integer: ${String(config.maxLoadedBytes)}`);
+  }
+  if (
     config.fetchStrategy !== undefined &&
     config.fetchStrategy !== "parallel" &&
     config.fetchStrategy !== "queue"
@@ -491,6 +513,9 @@ export function createChunkManager(
   }
   const maxConcurrentFetches = config.maxConcurrentFetches ?? 8;
   const maxLoadedChunks = config.maxLoadedChunks ?? 8;
+  const maxLoadedBytes = config.maxLoadedBytes;
+  const overLimit = ({ pieceTable }: DocumentState): boolean =>
+    exceedsChunkLimits(pieceTable, maxLoadedChunks, maxLoadedBytes);
   const fetchStrategy = config.fetchStrategy ?? "parallel";
   const logger = config.logger;
 
@@ -535,7 +560,7 @@ export function createChunkManager(
   // eviction pass evicts one of them.
   const requested = new Map<number, number>();
 
-  // While more chunks are loaded than maxLoadedChunks allows, as of the last
+  // While more is loaded than the limits allow, as of the last
   // eviction attempt, the reasons chunks have stayed resident since the cache
   // went over (see `PressureCause`); null while within the limit. The pressure
   // warning is logged when a reason is new, so once per cause rather than on
@@ -598,9 +623,13 @@ export function createChunkManager(
   }
 
   function getChunkedModeError(): string | null {
-    return store.getSnapshot().pieceTable.chunkSize > 0
-      ? null
-      : "ChunkManager requires a store configured with chunkSize > 0";
+    const { pieceTable } = store.getSnapshot();
+    if (!pieceTable.chunked) {
+      return "ChunkManager requires a store in chunked mode (chunked: true, or chunkSize > 0)";
+    }
+    return awaitsChunkLayout(pieceTable)
+      ? "ChunkManager requires every chunk to be declared first when the store has no chunkSize"
+      : null;
   }
 
   function getKnownTotalChunkCount(): number | undefined {
@@ -608,12 +637,7 @@ export function createChunkManager(
       return loader.totalChunkCount;
     }
 
-    const { chunkSize, totalFileSize } = store.getSnapshot().pieceTable;
-    if (chunkSize > 0 && totalFileSize > 0) {
-      return Math.ceil(totalFileSize / chunkSize);
-    }
-
-    return undefined;
+    return knownChunkCount(store.getSnapshot().pieceTable);
   }
 
   function getChunkIndexError(chunkIndex: number): string | null {
@@ -805,8 +829,8 @@ export function createChunkManager(
   // ── Eviction ──────────────────────────────────────────────────────────────
 
   /**
-   * Evict least recently used chunks until at most maxLoadedChunks remain, or
-   * none that may go is left, then warn when the cache stays over the limit.
+   * Evict least recently used chunks until the cache is within its limits, or
+   * none that may go is left, then warn when it stays over them.
    * Chunks the last pass saw refused are skipped while the document is as it
    * was (see `refused`). Chunks in `protectedChunks` and chunks still
    * requested stay.
@@ -819,7 +843,7 @@ export function createChunkManager(
     for (let state = store.getSnapshot(), retried = false; ; ) {
       if (refused !== null && !refused.measuredIn(state)) refused = null;
       const resident = state.pieceTable.chunkMap;
-      if (resident.size <= maxLoadedChunks) break;
+      if (!overLimit(state)) break;
       reconcileOwnership(resident);
       // Least recently used first: chunks the manager may evict that are still
       // in memory. Pinned and requested chunks stay. The reducer chooses
@@ -847,13 +871,13 @@ export function createChunkManager(
       // through this manager's (see `withEvictionWarnSink`), and a store
       // with events fires `history-drop`.
       withEvictionWarnSink(logger, state.pieceTable, () =>
-        store.dispatch(DocumentActions.evictChunks(candidates, maxLoadedChunks)),
+        store.dispatch(DocumentActions.evictChunks(candidates, maxLoadedChunks, maxLoadedBytes)),
       );
       // A listener the eviction notified may have disposed the manager.
       if (disposed) return;
       const after = store.getSnapshot();
       const left = after.pieceTable.chunkMap;
-      if (left.size <= maxLoadedChunks) break;
+      if (!overLimit(after)) break;
       if (after.history === state.history && after.attention === state.attention) {
         // Still over the limit, the reducer measured every candidate, and
         // with history unchanged it evicted only those that cost none: the
@@ -895,7 +919,7 @@ export function createChunkManager(
     if (lru.size > lruSweepAt) sweepLru(chunkMap);
 
     const loadedCount = chunkMap.size;
-    if (loadedCount <= maxLoadedChunks) {
+    if (!overLimit(current)) {
       pressureCauses = null;
       anchoredHeldSeen = false;
       refused = null;
@@ -986,7 +1010,11 @@ export function createChunkManager(
       warnSafely(
         logger,
         `[ChunkManager] eviction pressure: ${loadedCount} chunks loaded, over the memory ` +
-          `limit (${maxLoadedChunks}), and none can be evicted: ${reasons.join("; ")}.` +
+          (maxLoadedBytes === undefined
+            ? `limit (${maxLoadedChunks}), `
+            : `limits (${maxLoadedChunks} chunks and ${maxLoadedBytes} bytes, with ` +
+              `${loadedChunkBytes(current.pieceTable)} bytes loaded), `) +
+          `and none can be evicted: ${reasons.join("; ")}.` +
           ((counts.has("held") || anchoredHeldByHistory) && current.history.evictionPolicy === "pin"
             ? ` The "pin" history eviction policy keeps chunks undo history points into; ` +
               `"pin-bounded" or "drop" lets eviction discard that history.`

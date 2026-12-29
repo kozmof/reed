@@ -17,6 +17,8 @@ import type { ChunkMetadata } from "../../types/state.js";
 import { isValidChunkMetadata } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
 import { createChunkManager, type ChunkLoader, type ChunkManagerConfig } from "./chunk-manager.js";
+import { checkDeclaredGeometry } from "./chunk-actions.js";
+import { knownChunkCount } from "../core/chunk-layout.js";
 
 // =============================================================================
 // Public interfaces
@@ -83,7 +85,9 @@ export interface StreamingDocumentLoader {
  * @param metadata - Metadata for every chunk in the file.  The loader
  *                   declares all of it via DECLARE_CHUNK_METADATA on creation
  *                   so the store can answer line-count queries for unloaded
- *                   ranges immediately.
+ *                   ranges immediately. When the store knows `totalFileSize`
+ *                   and has loaded nothing yet, chunk lengths can vary as long
+ *                   as they add up to it.
  * @param config   - Optional configuration.
  *
  * @example
@@ -103,8 +107,10 @@ export function createStreamingDocumentLoader(
   metadata: readonly ChunkMetadata[],
   config: StreamingDocumentLoaderConfig = {},
 ): StreamingDocumentLoader {
-  if (store.getSnapshot().pieceTable.chunkSize === 0) {
-    throw new Error("StreamingDocumentLoader requires a store configured with chunkSize > 0");
+  if (!store.getSnapshot().pieceTable.chunked) {
+    throw new Error(
+      "StreamingDocumentLoader requires a store in chunked mode (chunked: true, or chunkSize > 0)",
+    );
   }
 
   const prefetchWindowSize = config.prefetchWindowSize ?? 2;
@@ -142,35 +148,29 @@ export function createStreamingDocumentLoader(
     seenChunkIndexes.add(m.chunkIndex);
   }
 
-  const { chunkSize, totalFileSize } = store.getSnapshot().pieceTable;
-  if (metadata.some((m) => m.byteLength > chunkSize)) {
-    throw new RangeError(
-      `createStreamingDocumentLoader: chunk byteLength cannot exceed chunkSize ${chunkSize}`,
-    );
-  }
   if (loader.totalChunkCount !== undefined && loader.totalChunkCount !== totalChunks) {
     throw new RangeError(
       `createStreamingDocumentLoader: metadata has ${totalChunks} chunks but loader declares ` +
         `${loader.totalChunkCount}`,
     );
   }
-  if (totalFileSize > 0) {
-    const expectedChunkCount = Math.ceil(totalFileSize / chunkSize);
-    if (totalChunks !== expectedChunkCount) {
-      throw new RangeError(
-        `createStreamingDocumentLoader: metadata has ${totalChunks} chunks but file geometry ` +
-          `requires ${expectedChunkCount}`,
-      );
-    }
-    for (const m of metadata) {
-      const expectedByteLength = Math.min(chunkSize, totalFileSize - m.chunkIndex * chunkSize);
-      if (m.byteLength !== expectedByteLength) {
-        throw new RangeError(
-          `createStreamingDocumentLoader: chunk ${m.chunkIndex} declares ${m.byteLength} bytes; ` +
-            `expected ${expectedByteLength}`,
-        );
-      }
-    }
+  const { pieceTable } = store.getSnapshot();
+  const geometry = checkDeclaredGeometry(
+    pieceTable,
+    new Map(metadata.map((m) => [m.chunkIndex, m])),
+  );
+  if ("problem" in geometry) {
+    throw new RangeError(`createStreamingDocumentLoader: ${geometry.problem}`);
+  }
+  const expectedChunkCount = knownChunkCount({
+    ...pieceTable,
+    chunkOffsets: geometry.chunkOffsets,
+  });
+  if (expectedChunkCount !== undefined && totalChunks !== expectedChunkCount) {
+    throw new RangeError(
+      `createStreamingDocumentLoader: metadata has ${totalChunks} chunks but file geometry ` +
+        `requires ${expectedChunkCount}`,
+    );
   }
 
   // Validate and construct the manager before mutating the store. A configuration

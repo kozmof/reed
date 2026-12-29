@@ -25,6 +25,7 @@ import {
   getCharStartOffset as getCharStartOffsetFromRoot,
   findLineAtCharPosition as findLineAtCharPositionFromRoot,
 } from "../store/core/line-index.js";
+import { toFileLine, toResidentLine } from "../store/core/file-lines.js";
 import { asEagerLineIndex } from "../store/core/state.js";
 import type { QueryApi } from "./interfaces.js";
 
@@ -200,6 +201,22 @@ export const query: QueryApi = {
   getLineCountInfo,
   /** @complexity O(1) — cached lineCount */
   getLineCount: $uncostedFn(getLineCount),
+  /**
+   * The lines of the whole file that a resident line covers. Resident line numbers
+   * skip the text of chunks that are not loaded, and a gap left by such a chunk can
+   * join two file lines into one resident line.
+   *
+   * Returns null when the line does not exist, or when an unloaded chunk before
+   * its end has no declared line count.
+   * @complexity O(log n) — the first call after a declaration also sums its line counts
+   */
+  toFileLine,
+  /**
+   * The first resident line that holds part of a file line, or null when no part of
+   * it is resident or an unloaded chunk before it has no declared line count.
+   * @complexity O(log k * log n) for k unloaded chunks
+   */
+  toResidentLine,
   /** @complexity O(h) — prefix sum via subtreeCharLength */
   getCharStartOffset: $uncostedFn(getCharStartOffset),
   /** @complexity O(h) — tree descent via subtreeCharLength */

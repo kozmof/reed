@@ -11,6 +11,7 @@ import { createChunkManager } from "./chunk-manager.js";
 import { getRedoCount } from "./history.js";
 import { byteOffset } from "../../types/branded.js";
 import type { HistoryDropEvent } from "./events.js";
+import { ignoreChunkSizeNotice } from "../../../test-utils/logger.js";
 
 const CHUNK_SIZE = 8;
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -22,7 +23,7 @@ function pinnedStore(warn: (message: string) => void = () => {}) {
     totalFileSize: CHUNK_SIZE * 2,
     historyEvictionPolicy: "pin-bounded",
     reconcileMode: "none",
-    logger: { warn },
+    logger: { warn: ignoreChunkSizeNotice(warn) },
   });
   store.dispatch(DocumentActions.loadChunk(0, encode("aaaaaaaa")));
   store.dispatch(DocumentActions.loadChunk(1, encode("bbbbbbbb")));

@@ -91,7 +91,15 @@ from the same document. An add piece key is always below
 `nextExpectedChunk`, so a sequential first load can append at the end. See
 `src/store/core/chunk-anchor.ts`.
 
-### 1.5 UTF-8 boundaries
+### 1.5 Declared Chunk Layout
+
+`chunkOffsets` is `null` or a complete layout. A complete layout has metadata for every chunk
+from 0. `chunkOffsets[i + 1] - chunkOffsets[i]` equals the declared `byteLength` of chunk `i`,
+and the last offset equals `totalFileSize`. It is set at most once, before any chunk loads.
+
+A document with `chunked: true`, `chunkSize: 0`, and no layout holds no chunks and no metadata.
+
+### 1.6 UTF-8 boundaries
 
 Every edit range, stored selection, and store-managed attention endpoint must fall on a UTF-8 code-point boundary. The reducer checks these positions before changing state. `query.getText` applies the same rule to bounded public reads.
 
@@ -389,7 +397,8 @@ UTF-8 length of its string.
 Every anchored history position is checked against its placement key (`readAnchor`). The key
 must be `-1` or name a chunk that has loaded at least once. A change position must resolve to a non-negative offset
 in the restored chunk layout. A selection position is clamped into the document when it is
-restored, so it only needs the bound that holds in any layout, `-(key + 1) * chunkSize`.
+restored, so it only needs a bound that holds whichever chunks are loaded. That is minus the
+file offset where chunk `key + 1` starts, or `-(key + 1) * chunkSize` without a declared layout.
 History offsets can exceed the current document length because an undo entry
 describes an older revision.
 

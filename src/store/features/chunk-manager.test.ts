@@ -16,6 +16,7 @@ import { documentReducer } from "./reducer.js";
 import { evictionCandidate } from "./chunk-actions.js";
 import type { DocumentState, HistoryEvictionPolicy } from "../../types/state.js";
 import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
+import { ignoreChunkSizeNotice } from "../../../test-utils/logger.js";
 
 const CHUNK_SIZE = 8;
 
@@ -220,7 +221,7 @@ describe("ChunkManager.ensureLoaded", () => {
     const manager = createChunkManager(store, loader);
 
     await expect(manager.ensureLoaded(0)).rejects.toThrow(
-      "ChunkManager requires a store configured with chunkSize > 0",
+      "ChunkManager requires a store in chunked mode",
     );
     expect(loader.loadChunk).not.toHaveBeenCalled();
     manager.dispose();
@@ -356,7 +357,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
       totalFileSize: CHUNK_SIZE * 3,
       historyEvictionPolicy,
       reconcileMode: "none",
-      logger: { warn },
+      logger: { warn: ignoreChunkSizeNotice(warn) },
     });
     const manager = createChunkManager(store, makeLoader(chunks), {
       maxLoadedChunks: 2,
@@ -869,7 +870,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
-        logger: { warn },
+        logger: { warn: ignoreChunkSizeNotice(warn) },
       });
 
     it("sends the eviction that discards history through a patched dispatch", async () => {
@@ -937,7 +938,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
-        logger: { warn },
+        logger: { warn: ignoreChunkSizeNotice(warn) },
       });
       // Clearing history first leaves the eviction nothing to discard, which
       // only the store's own commit of the eviction can tell.
@@ -1267,7 +1268,7 @@ describe("ChunkManager with the 'pin-bounded' history policy", () => {
         totalFileSize: CHUNK_SIZE * 3,
         historyEvictionPolicy: "pin-bounded",
         reconcileMode: "none",
-        logger: { warn },
+        logger: { warn: ignoreChunkSizeNotice(warn) },
       });
       const manager = createChunkManager(withoutIsInTransaction(store), makeLoader(chunks), {
         maxLoadedChunks: 2,

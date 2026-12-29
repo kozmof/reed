@@ -102,7 +102,11 @@ function normalizeDeserializedAction(action: DocumentAction): DocumentAction {
     case "EVICT_CHUNK":
       return DocumentActions.evictChunk(action.chunkIndex, action.overLimit);
     case "EVICT_CHUNKS":
-      return DocumentActions.evictChunks(action.chunkIndices, action.maxLoaded);
+      return DocumentActions.evictChunks(
+        action.chunkIndices,
+        action.maxLoaded,
+        action.maxLoadedBytes,
+      );
     case "DECLARE_CHUNK_METADATA":
       return DocumentActions.declareChunkMetadata(action.metadata);
   }
@@ -343,12 +347,18 @@ export const DocumentActions = {
    *
    * @param chunkIndices - Chunks that may be evicted, in the order to try them
    * @param maxLoaded - Most chunks to leave loaded
+   * @param maxLoadedBytes - Most bytes of loaded chunks to leave. Omit for no limit.
    */
-  evictChunks(chunkIndices: readonly number[], maxLoaded: number): EvictChunksAction {
+  evictChunks(
+    chunkIndices: readonly number[],
+    maxLoaded: number,
+    maxLoadedBytes?: number,
+  ): EvictChunksAction {
     return Object.freeze({
       type: "EVICT_CHUNKS",
       chunkIndices: Object.freeze([...chunkIndices]),
       maxLoaded,
+      ...(maxLoadedBytes !== undefined && { maxLoadedBytes }),
     });
   },
 

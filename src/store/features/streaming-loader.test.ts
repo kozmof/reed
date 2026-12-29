@@ -49,7 +49,7 @@ describe("StreamingDocumentLoader", () => {
     const loader = { loadChunk: vi.fn(async () => new Uint8Array([0])) };
 
     expect(() => createStreamingDocumentLoader(store, loader, [])).toThrow(
-      "StreamingDocumentLoader requires a store configured with chunkSize > 0",
+      "StreamingDocumentLoader requires a store in chunked mode",
     );
   });
 
