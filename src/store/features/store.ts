@@ -761,7 +761,8 @@ function createStoreOverState(
  * Wraps a base store to automatically emit typed events on dispatch.
  *
  * Events are emitted after state changes:
- * - 'content-change': On INSERT, DELETE, REPLACE, APPLY_REMOTE
+ * - 'content-change': On INSERT, DELETE, REPLACE, APPLY_EDITS, APPLY_TABLE_CHANGES, APPLY_REMOTE
+ * - 'table-change': On the same actions, and UNDO and REDO, in a store with `table`
  * - 'selection-change': On SET_SELECTION, and when INSERT, DELETE, REPLACE, APPLY_REMOTE, UNDO,
  *   REDO, or a chunk load or eviction moves the selection. An edit moves it past the edit, so
  *   typing at the cursor fires it, and so does a remote edit before the cursor

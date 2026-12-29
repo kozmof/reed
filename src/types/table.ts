@@ -196,6 +196,29 @@ export type TableEdit =
   | ColumnDeleteChange
   | CellSetChange;
 
+/** Undoes a row or column operation, or redoes it. */
+export interface RevertChange {
+  readonly type: "revert";
+  /** Name of the operation. */
+  readonly target: string;
+  /** True for undo, and false for redo. */
+  readonly reverted: boolean;
+}
+
+/** Replaces part of the text of a cell, as typing does. */
+export interface CellEditChange {
+  readonly type: "cell-edit";
+  readonly row: RowRef;
+  readonly column: ColumnRef;
+  /** Bytes from the start of the cell's text, as [start, end). */
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+}
+
+/** A change to a table, as a `table-change` event reports it. */
+export type TableChange = TableEdit | RevertChange | CellEditChange;
+
 // =============================================================================
 // History
 // =============================================================================

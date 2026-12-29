@@ -156,6 +156,7 @@ Import `createChunkManager`, `createStreamingDocumentLoader`, `planFixedChunks`,
 Supported event types:
 
 - `content-change`
+- `table-change`
 - `selection-change`
 - `history-change`
 - `history-drop`
@@ -165,9 +166,11 @@ Supported event types:
 
 Auto-emitted by `store.createDocumentStoreWithEvents`:
 
-- `content-change` (`INSERT/DELETE/REPLACE/APPLY_EDITS/APPLY_REMOTE`).
+- `content-change` (`INSERT/DELETE/REPLACE/APPLY_EDITS/APPLY_TABLE_CHANGES/APPLY_REMOTE`).
   `APPLY_EDITS` fires one event, whose `affectedRanges` holds the range of each
   edit's text after the change. An edit that only deletes has an empty range.
+- `table-change` fires in a store with `table` when an action changes the table (see
+  [tables](12-tables.md#64-events)).
 - `selection-change` fires when an action replaces the selection. This includes
   explicit selection changes and changes caused by edits, undo or redo, chunk
   loads, and chunk evictions. The event's `origin` names the action (see

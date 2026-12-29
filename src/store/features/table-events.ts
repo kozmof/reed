@@ -1,0 +1,231 @@
+/** Describes what an action did to a table, for the events of a store. */
+
+import { byteOffset, type ByteOffset } from "../../types/branded.js";
+import {
+  isTextEditAction,
+  type ApplyTableChangesAction,
+  type DocumentAction,
+} from "../../types/actions.js";
+import type { DocumentState, HistoryChange, HistoryEntry } from "../../types/state.js";
+import type { NonEmptyReadonlyArray } from "../../types/utils.js";
+import type { CellEditChange, RowRange, TableChange } from "../../types/table.js";
+import { rowOfTable } from "../core/cell-index.js";
+import {
+  blockOfRow,
+  columnNumber,
+  firstLineOfBlock,
+  isResident,
+  isVisible,
+  lineOfRow,
+  lineStart,
+  rowsOfBlock,
+  tableOf,
+} from "../core/table-state.js";
+import { residentOffset } from "./history-anchor.js";
+import { isTextChange, removedLength } from "./history-entry.js";
+import { documentReducer } from "./reducer.js";
+import { replayTableEntry } from "./table-changes.js";
+import { cellPositionAt } from "./table-selection.js";
+
+/**
+ * The edit of the cell that holds [start, end), or null when it changes nothing. The
+ * offsets are inside the document, as an edit of a table past its rows is rejected.
+ */
+function cellEdit(
+  state: DocumentState,
+  start: number,
+  end: number,
+  text: string,
+): CellEditChange | null {
+  const at = start === end && text.length === 0 ? null : cellPositionAt(state, start);
+  if (at === null) return null;
+  return Object.freeze({
+    type: "cell-edit",
+    row: at.row,
+    column: at.column,
+    start: at.offset,
+    end: at.offset + end - start,
+    text,
+  });
+}
+
+/** What `change`, undone (-1) or redone (1) in `state`, does to the table. */
+function historyChange(
+  state: DocumentState,
+  change: HistoryChange,
+  direction: 1 | -1,
+): TableChange | null {
+  if (change.type === "operation") {
+    return Object.freeze({ type: "revert", target: change.id, reverted: direction < 0 });
+  }
+  if (change.type === "cell-set") {
+    const { row, column, before, after } = change;
+    const value = direction < 0 ? before : after;
+    return Object.freeze({ type: "cell-set", row, column, value });
+  }
+  const start = residentOffset(state.pieceTable, change);
+  const text =
+    direction > 0
+      ? change.type === "delete"
+        ? ""
+        : change.text
+      : change.type === "insert"
+        ? ""
+        : change.type === "delete"
+          ? change.text
+          : change.oldText;
+  return cellEdit(state, start, start + removedLength(change, direction), text);
+}
+
+/** The entry that an undo (-1) or redo (1) applied, or null when it applied none. */
+function replayedEntry(
+  prevState: DocumentState,
+  nextState: DocumentState,
+  direction: 1 | -1,
+): HistoryEntry | null {
+  const stack = direction < 0 ? "redoStack" : "undoStack";
+  const entry = nextState.history[stack]?.top ?? null;
+  return entry === prevState.history[stack]?.top ? null : entry;
+}
+
+/** Whether `action`, which led from one state to the other, changed the table. */
+export function changesTable(
+  action: DocumentAction,
+  prevState: DocumentState,
+  nextState: DocumentState,
+): boolean {
+  if (nextState.table === undefined) return false;
+  switch (action.type) {
+    case "UNDO":
+      return replayedEntry(prevState, nextState, -1) !== null;
+    case "REDO":
+      return replayedEntry(prevState, nextState, 1) !== null;
+    default:
+      return (
+        isTextEditAction(action) ||
+        action.type === "APPLY_TABLE_CHANGES" ||
+        action.type === "APPLY_REMOTE"
+      );
+  }
+}
+
+/**
+ * What `action` changed in the table between two states. Each change applies to the
+ * table that those before it left. Empty for an action that changes no table text or
+ * record, such as a chunk load.
+ */
+export function tableChanges(
+  action: DocumentAction,
+  prevState: DocumentState,
+  nextState: DocumentState,
+): readonly TableChange[] {
+  const changes: (TableChange | null)[] = [];
+  switch (action.type) {
+    case "APPLY_TABLE_CHANGES":
+      return action.changes;
+    case "INSERT":
+      changes.push(cellEdit(prevState, action.start, action.start, action.text));
+      break;
+    case "DELETE":
+      changes.push(cellEdit(prevState, action.start, action.end, ""));
+      break;
+    case "REPLACE":
+      changes.push(cellEdit(prevState, action.start, action.end, action.text));
+      break;
+    case "APPLY_EDITS":
+      // Offsets are those before every edit, which hold when the last edit goes first.
+      for (let i = action.edits.length - 1; i >= 0; i--) {
+        const { start, end, text } = action.edits[i]!;
+        changes.push(cellEdit(prevState, start, end, text));
+      }
+      break;
+    case "APPLY_REMOTE": {
+      // Each position is in the text that the changes before it left.
+      let state = prevState;
+      for (const change of action.changes) {
+        changes.push(
+          change.type === "insert"
+            ? cellEdit(state, change.start, change.start, change.text)
+            : cellEdit(state, change.start, change.start + change.length, ""),
+        );
+        if (action.changes.length > 1) {
+          state = documentReducer(state, { type: "APPLY_REMOTE", changes: [change] });
+        }
+      }
+      break;
+    }
+    case "UNDO":
+    case "REDO": {
+      const direction = action.type === "UNDO" ? -1 : 1;
+      const entry = replayedEntry(prevState, nextState, direction);
+      if (entry === null) break;
+      const pending = direction > 0 ? entry.changes : [...entry.changes].reverse();
+      // Only text has positions, which are in the text that the changes before it left.
+      const replay = pending.length > 1 && pending.some(isTextChange);
+      let state = prevState;
+      for (const change of pending) {
+        changes.push(historyChange(state, change, direction));
+        if (replay) {
+          const only: NonEmptyReadonlyArray<HistoryChange> = [change];
+          state = replayTableEntry(state, { ...entry, changes: only }, direction).state;
+        }
+      }
+      break;
+    }
+  }
+  return Object.freeze(changes.filter((change) => change !== null));
+}
+
+/** Where the rows of `range` are in the text of `state`, hidden ones as empty ranges. */
+function* rangesOfRows(
+  state: DocumentState,
+  { first, count }: RowRange,
+): Generator<readonly [number, number]> {
+  const block = blockOfRow(state, first)!;
+  let line = firstLineOfBlock(state, block);
+  for (const segment of rowsOfBlock(state, block)) {
+    const [source, index] = segment.first;
+    const shown =
+      isResident(state, segment) && isVisible(tableOf(state), segment.first, segment.deletedBy)
+        ? segment.count
+        : 0;
+    // An operation splits segments at its ends, so each is all of it or none.
+    if (source === first[0] && index >= first[1] && index < first[1] + count) {
+      yield [lineStart(state, line), lineStart(state, line + shown)];
+    }
+    line += shown;
+  }
+}
+
+/** The byte ranges of `state` that `action`, which led to it, changed. */
+export function tableAffectedRanges(
+  { changes }: ApplyTableChangesAction,
+  state: DocumentState,
+): readonly (readonly [ByteOffset, ByteOffset])[] {
+  const { visibleColumns, operations } = tableOf(state);
+  const ranges: (readonly [number, number])[] = [];
+  for (const change of changes) {
+    if (change.type === "cell-set") {
+      const line = lineOfRow(state, change.row);
+      const column = columnNumber(visibleColumns, change.column);
+      if (line === null || column < 0) continue;
+      const { start, end, delimiters } = rowOfTable(state, line)!;
+      ranges.push([
+        column === 0 ? start : start + delimiters[column - 1]! + 1,
+        column === delimiters.length ? end : start + delimiters[column]!,
+      ]);
+    } else if (change.type === "row-insert" || change.type === "row-delete") {
+      for (const rows of operations.get(change.id)!.rows) ranges.push(...rangesOfRows(state, rows));
+    } else {
+      // A column has a cell in every row.
+      return [[byteOffset(0), byteOffset(state.pieceTable.totalLength)]];
+    }
+  }
+  const merged: [ByteOffset, ByteOffset][] = [];
+  for (const [start, end] of ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
+    const last = merged.at(-1);
+    if (last !== undefined && start <= last[1]) last[1] = byteOffset(Math.max(last[1], end));
+    else merged.push([byteOffset(start), byteOffset(end)]);
+  }
+  return merged.length === 0 ? [[byteOffset(0), byteOffset(0)]] : merged;
+}

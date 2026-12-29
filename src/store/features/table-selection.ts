@@ -34,7 +34,7 @@ import { anchorSelection, resolveSelection, selectionRange } from "./history-anc
 type RecordedSelection = HistorySelectionState | HistoryCellSelectionState;
 
 /** The cell that `offset` is in, or null at the end of the text. */
-function cellPositionAt(state: DocumentState, offset: number): CellPosition | null {
+export function cellPositionAt(state: DocumentState, offset: number): CellPosition | null {
   const line = findLineAtPosition(state.lineIndex.root, byteOffset(offset))?.lineNumber;
   const row = line === undefined ? null : rowOfLine(state, line);
   if (row === null) return null;

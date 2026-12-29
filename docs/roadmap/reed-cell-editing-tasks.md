@@ -129,7 +129,7 @@ Release in stages as prereleases. Break each group into smaller tasks when it st
 Core changes
 
 - [x] Rewrite the model for §A.11.7 from the rules in the plan, run it, and commit it (`test-utils/table-model.ts`). The original code is lost
-- [ ] Test the reference layer of §A.10.5 against the implementation instead of a model
+- [x] Test the reference layer of §A.10.5 against the implementation instead of a model
 - [x] Add `APPLY_EDITS`, and check edits that span chunk boundaries (§5 item 3)
 - [x] Reimplement `store.applyEdits` on `APPLY_EDITS`
 - [x] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)
@@ -164,7 +164,7 @@ Table operations and history
 - [x] Record logical history entries and follow the five consistency rules (§A.11.7)
 - [x] Apply recorded column operations on load, and rebuild unedited chunks (§A.11.6)
 - [x] Extend the line-node invariant test to rebuilt chunks
-- [ ] Add the `table-change` event (§A.11.8)
+- [x] Add the `table-change` event (§A.11.8)
 
 Checkpoints
 

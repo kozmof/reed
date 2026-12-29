@@ -4,19 +4,20 @@
 
 Reed can convert CSV and TSV files into a form where each line is a row, load them as chunks that hold whole rows, and read and edit their cells, rows and columns.
 
-| Concern                       | Location                                                                                                                            |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                                                                     |
-| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                                                                               |
-| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                                                                    |
-| Cell reads                    | `src/store/core/cell-index.ts`                                                                                                      |
-| Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                               |
-| Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                 |
-| Operations and their undo     | `src/store/features/table-changes.ts`, `src/store/features/table-api.ts`                                                            |
-| Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                     |
-| Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                     |
-| Selections in history         | `src/store/features/table-selection.ts`                                                                                             |
-| Tests                         | `cell-format.test.ts`, `row-plan.test.ts`, `cell-index.test.ts`, `table-rules.test.ts` and `table-changes.test.ts` beside the files |
+| Concern                       | Location                                                                                                                                                    |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Canonical form and cell codec | `src/store/core/cell-format.ts`                                                                                                                             |
+| CSV and TSV conversion        | `src/store/features/row-converter.ts`                                                                                                                       |
+| Row-aligned chunks            | `src/store/features/row-plan.ts`                                                                                                                            |
+| Cell reads                    | `src/store/core/cell-index.ts`                                                                                                                              |
+| Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                                                       |
+| Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                                         |
+| Operations and their undo     | `src/store/features/table-changes.ts`, `src/store/features/table-api.ts`                                                                                    |
+| Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                                             |
+| Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                                             |
+| Events                        | `src/store/features/table-events.ts`                                                                                                                        |
+| Selections in history         | `src/store/features/table-selection.ts`                                                                                                                     |
+| Tests                         | `cell-format.test.ts`, `row-plan.test.ts`, `cell-index.test.ts`, `table-rules.test.ts`, `table-changes.test.ts` and `table-events.test.ts` beside the files |
 
 ## 2. Canonical form
 
@@ -160,3 +161,18 @@ A `RowRef` or `ColumnRef` names a row or column for as long as the document live
 - `query.getOperationTargets(state, id)` — the rows and columns that an operation inserted or deleted
 
 They return `null` for something that never existed, and in a state without a table record.
+
+### 6.4 Events
+
+A store created with `createDocumentStoreWithEvents` emits `table-change` when an action changes rows, columns or cells. That includes typing, `APPLY_REMOTE`, undo and redo. Loading or evicting a chunk does not fire it. Watch `chunkMap` through `subscribe` for that.
+
+`changes` lists what changed by the names of rows and columns. Each change applies to the table that the ones before it left.
+
+- `row-insert`, `row-delete`, `column-insert`, `column-delete` — an operation. Pass its `id` to `query.getOperationTargets` for the rows and columns
+- `revert` — undo of the operation `target`, or redo when `reverted` is false
+- `cell-set` — a cell has a new text
+- `cell-edit` — the bytes from `start` to `end` of a cell were replaced with `text`
+
+`remote` says whether `APPLY_REMOTE` made the change. `changes` is worked out when a listener first reads it, so a listener that does not need it costs nothing.
+
+`content-change` fires as well when a table operation changes loaded text. Its `affectedRanges` holds the cells and rows that changed. A column operation gives one range for the whole text.

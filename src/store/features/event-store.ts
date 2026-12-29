@@ -14,6 +14,7 @@ import {
   guardStoreEventEmitter,
   createContentChangeEvent,
   createSelectionChangeEvent,
+  createTableChangeEvent,
   createHistoryChangeEvent,
   createHistoryDropEvent,
   createAttentionChangeEvent,
@@ -34,6 +35,7 @@ import {
   reportCaughtError,
 } from "./diagnostics.js";
 import type { DocumentTransition } from "./reducer.js";
+import { changesTable, tableChanges } from "./table-events.js";
 
 /**
  * Wrap a store in the typed event layer. Shared by the config-built and
@@ -211,7 +213,13 @@ export function withEvents(
     }
 
     // Content change events for local text edits and remote content updates.
-    if (isTextEditAction(action) || action.type === "APPLY_REMOTE") {
+    // A table operation can change the record alone, when no row is loaded.
+    if (
+      isTextEditAction(action) ||
+      action.type === "APPLY_REMOTE" ||
+      (action.type === "APPLY_TABLE_CHANGES" &&
+        prevState.pieceTable.root !== nextState.pieceTable.root)
+    ) {
       prepare(
         "content-change",
         createContentChangeEvent(
@@ -219,6 +227,21 @@ export function withEvents(
           prevState,
           nextState,
           getAffectedRanges(action, prevState, nextState),
+          origin,
+        ),
+      );
+    }
+
+    // Table change events: the same changes by the names of rows and columns, and
+    // those of undo and redo. An undo that only dropped entries changed no table.
+    if (changesTable(action, prevState, nextState)) {
+      prepare(
+        "table-change",
+        createTableChangeEvent(
+          () => tableChanges(action, prevState, nextState),
+          action.type === "APPLY_REMOTE",
+          prevState,
+          nextState,
           origin,
         ),
       );

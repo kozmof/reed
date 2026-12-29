@@ -1125,6 +1125,8 @@ The implementation differs from the text above in these points.
 - Edited values of hidden rows and columns are kept by block, so a lookup does not scan the whole table
 - Setting a cell to the text it holds records nothing
 - A chunk is rebuilt when its text is unedited and no attention lies in it. History that points inside it does not prevent the rebuild. Undo reaches that entry only after the columns are back, and the bytes with them
+- `table-change` works out `changes` when a listener first reads them. An event store therefore pays nothing for the positions of ordinary typing unless someone wants them
+- The `affectedRanges` of a column operation is one range for the whole text, chunked or not. Every resident row changes, and the resident text is one piece
 - The parts only collaboration needs come with it. These are the `collaboration` option, `applyRemote`, `transform`, the sequence number, reverting an operation by an action, and the rule for zero visible columns. Without collaboration, undo runs in order and cannot reach zero columns that way
 
 Undo/redo has the following exceptions.

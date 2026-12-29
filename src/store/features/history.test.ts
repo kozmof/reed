@@ -759,7 +759,7 @@ describe("Undo coalescing", () => {
     expect(entry?.changes.length).toBe(2);
     expect(entry?.changes[0]!.type).toBe("delete");
     expect(entry?.changes[1]!.type).toBe("insert");
-    expect((entry?.changes[1] as HistoryTextChange).text).toBe("XY");
+    expect((entry!.changes[1] as HistoryTextChange).text).toBe("XY");
   });
 });
 

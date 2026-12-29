@@ -421,6 +421,7 @@ export type ContentChangeAction =
   | DeleteAction
   | ReplaceAction
   | ApplyEditsAction
+  | ApplyTableChangesAction
   | ApplyRemoteAction;
 
 function isInteger(value: unknown): value is number {

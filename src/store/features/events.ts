@@ -11,6 +11,8 @@ import { byteOffset, type ByteOffset, type AttentionID } from "../../types/brand
 import { utf8ByteLength } from "../core/encoding.js";
 import { MAX_OBSERVER_REENTRANT_STEPS, reportCaughtError } from "./diagnostics.js";
 import type { HistoryDropReason, HistoryLoss } from "./history-group.js";
+import type { TableChange } from "../../types/table.js";
+import { tableAffectedRanges } from "./table-events.js";
 
 // =============================================================================
 // Event Types
@@ -110,10 +112,31 @@ export interface ContentChangeEvent extends DocumentEvent {
    * For INSERT / DELETE / REPLACE, this is always a single-element array.
    * For APPLY_EDITS, each edit's text after the change is listed in ascending
    * order, as an empty range where an edit only deleted.
+   * For APPLY_TABLE_CHANGES, each cell or run of rows is listed where it is after
+   * the change, as an empty range for deleted rows. A change to the columns is one
+   * range for the whole text.
    * For APPLY_REMOTE with non-contiguous changes, each changed sub-range is
    * listed separately so consumers can skip unaffected regions.
    */
   readonly affectedRanges: readonly (readonly [ByteOffset, ByteOffset])[];
+}
+
+/**
+ * Fired in a store with `table` when an action changes its rows, columns or cells:
+ * on table operations, text edits, APPLY_REMOTE, and undo and redo. Loading and
+ * evicting chunks does not fire it, since the table stays the same.
+ */
+export interface TableChangeEvent extends DocumentEvent {
+  readonly type: "table-change";
+  /**
+   * What changed, by the names of rows and columns. Each change applies to the
+   * table that those before it left. Worked out from the two states on first read.
+   */
+  readonly changes: readonly TableChange[];
+  /** Whether APPLY_REMOTE made the change. */
+  readonly remote: boolean;
+  readonly prevState: DocumentState;
+  readonly nextState: DocumentState;
 }
 
 /**
@@ -237,6 +260,7 @@ export interface DirtyChangeEvent extends DocumentEvent {
  */
 export type AnyDocumentEvent =
   | ContentChangeEvent
+  | TableChangeEvent
   | SelectionChangeEvent
   | HistoryChangeEvent
   | HistoryDropEvent
@@ -249,6 +273,7 @@ export type AnyDocumentEvent =
  */
 export interface DocumentEventMap {
   "content-change": ContentChangeEvent;
+  "table-change": TableChangeEvent;
   "selection-change": SelectionChangeEvent;
   "history-change": HistoryChangeEvent;
   "history-drop": HistoryDropEvent;
@@ -575,6 +600,45 @@ export function createContentChangeEvent(
 }
 
 /**
+ * Create a table change event. `changes` is called when the event's `changes` is
+ * first read.
+ */
+export function createTableChangeEvent(
+  changes: () => readonly TableChange[],
+  remote: boolean,
+  prevState: DocumentState,
+  nextState: DocumentState,
+  origin: EventOrigin,
+): StoreEvent<TableChangeEvent>;
+export function createTableChangeEvent(
+  changes: () => readonly TableChange[],
+  remote: boolean,
+  prevState: DocumentState,
+  nextState: DocumentState,
+  origin?: EventOrigin,
+): TableChangeEvent;
+export function createTableChangeEvent(
+  changes: () => readonly TableChange[],
+  remote: boolean,
+  prevState: DocumentState,
+  nextState: DocumentState,
+  origin?: EventOrigin,
+): TableChangeEvent {
+  let found: readonly TableChange[] | undefined;
+  return Object.freeze({
+    type: "table-change" as const,
+    timestamp: Date.now(),
+    get changes() {
+      return (found ??= changes());
+    },
+    remote,
+    prevState,
+    nextState,
+    ...(origin !== undefined && { origin }),
+  });
+}
+
+/**
  * Create a selection change event.
  */
 export function createSelectionChangeEvent(
@@ -810,7 +874,8 @@ function insertedTextForState(actionText: string, state: DocumentState): string 
  * re-rendering unaffected regions. For INSERT / DELETE / REPLACE the result is
  * always a single-element array. For APPLY_EDITS each edit contributes the
  * range its text has after every edit, in ascending order, so an edit that only
- * deletes contributes an empty range. For APPLY_REMOTE with non-contiguous
+ * deletes contributes an empty range. For APPLY_TABLE_CHANGES, which needs
+ * `nextState`, see `ContentChangeEvent.affectedRanges`. For APPLY_REMOTE with non-contiguous
  * changes, each change contributes its own [start, end) range.
  */
 export function getAffectedRanges(
@@ -899,6 +964,9 @@ export function getAffectedRanges(
         ([start, end]) => [safeByteOffset(start), safeByteOffset(Math.max(start, end))] as const,
       );
     }
+    case "APPLY_TABLE_CHANGES":
+      if (nextState === undefined) return [[byteOffset(0), byteOffset(0)]];
+      return tableAffectedRanges(action, nextState);
     default:
       return [[byteOffset(0), byteOffset(0)]];
   }
