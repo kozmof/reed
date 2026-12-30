@@ -202,7 +202,7 @@ A transaction begun with `{ groupHistory: true }` records its edits as one undo 
 - `historyLimit` counts entries. `0` records no history.
 - `historyMaxBytes` counts the estimated size of all entries. It adds the UTF-8 bytes of the text in each change, both texts for a replacement, and fixed amounts for each change and each entry.
 - Both discard whole entries, oldest first. An entry larger than `historyMaxBytes` is discarded at once.
-- Undo and redo move entries between the stacks and do not change the total size.
+- Undo and redo move entries between the stacks and do not change the total size. The one exception is a [table](12-tables.md#62-undo) where another user changed cells that the undo or redo takes out of the text. Their text counts from then on, and the next edit applies the limit.
 - Checkpoints store `historyMaxBytes`. Pass another value on restore to replace it.
 
 ## 4. Related Events

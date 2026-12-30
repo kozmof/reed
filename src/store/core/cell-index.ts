@@ -99,6 +99,16 @@ interface CellBoundaries {
 
 const boundariesByLine = new WeakMap<LineIndexNode, CellBoundaries>();
 
+/** Where the delimiters in `bytes`, one line, are. */
+function findBoundaries(bytes: Uint8Array): CellBoundaries {
+  const delimiters: number[] = [];
+  for (let i = bytes.indexOf(US); i >= 0; i = bytes.indexOf(US, i + 1)) delimiters.push(i);
+  return {
+    delimiters: Uint32Array.from(delimiters),
+    contentLength: bytes.at(-1) === LF ? bytes.length - 1 : bytes.length,
+  };
+}
+
 /**
  * The boundaries of line `row`, which starts at `start`. In a table, the first read
  * of a row also checks that it is in the canonical form.
@@ -116,12 +126,7 @@ function cellBoundaries(
     const found = canonicalFormProblem(bytes, state.table.visibleColumns.length);
     if (found !== null) throw new TableFormatError(`row ${row} is not valid: ${found.problem}`);
   }
-  const delimiters: number[] = [];
-  for (let i = bytes.indexOf(US); i >= 0; i = bytes.indexOf(US, i + 1)) delimiters.push(i);
-  const boundaries = {
-    delimiters: Uint32Array.from(delimiters),
-    contentLength: bytes.at(-1) === LF ? bytes.length - 1 : bytes.length,
-  };
+  const boundaries = findBoundaries(bytes);
   boundariesByLine.set(node, boundaries);
   return boundaries;
 }
@@ -147,6 +152,29 @@ export function rowOfTable(state: DocumentState, row: number): TableRow | null {
   if (!Number.isInteger(row) || row < 0) return null;
   for (const found of rowsBetween(state, row, row)) return found;
   return null;
+}
+
+/**
+ * Row `row` of a table, or null when there is none. Checks only that it has a cell for
+ * each column, as a chunk that is rewritten for other columns is (see `rebuildRows`).
+ *
+ * @throws TableFormatError when it does not
+ */
+export function rowByDelimiters(state: DocumentState, row: number): TableRow | null {
+  const [line] = iterateLineRange(state.lineIndex.root, row, row);
+  if (line === undefined || line.node.lineLength === 0) return null;
+  const start = line.startOffset;
+  const lineEnd = start + line.node.lineLength;
+  const { delimiters, contentLength } = findBoundaries(
+    getBytes(state.pieceTable, byteOffset(start), byteOffset(lineEnd)),
+  );
+  const columns = state.table!.visibleColumns.length;
+  if (delimiters.length + 1 !== columns) {
+    throw new TableFormatError(
+      `row ${row} is not valid: it has ${delimiters.length + 1} cells in a table of ${columns} columns`,
+    );
+  }
+  return { row, start, end: start + contentLength, lineEnd, delimiters };
 }
 
 const cellCount = ({ delimiters }: TableRow): number => delimiters.length + 1;

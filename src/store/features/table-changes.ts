@@ -48,7 +48,7 @@ import {
   type PlacedEnds,
 } from "../core/attention.js";
 import { partitionPoint } from "../core/binary-search.js";
-import { rowOfTable, type TableRow } from "../core/cell-index.js";
+import { rowByDelimiters, rowOfTable, type TableRow } from "../core/cell-index.js";
 import {
   canonicalFormProblem,
   CELL_DELIMITER,
@@ -582,6 +582,7 @@ function fileRowsReader(state: DocumentState, block: number): (row: RowRef) => R
 interface Step {
   readonly state: TableDocument;
   readonly keyDeltas: KeyDeltas;
+  /** Bytes of the values that went from the text to `TableState.hidden`, or back. */
   readonly keptBytes: number;
 }
 
@@ -678,7 +679,7 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
   return {
     state: result,
     keyDeltas: Object.freeze(deltas),
-    keptBytes: Math.max(0, hidden.kept),
+    keptBytes: Math.abs(hidden.kept),
   };
 }
 
@@ -855,10 +856,11 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
     for (const { line, first, count } of linesOfBlock(state, block)) {
       if (typeof first[0] === "number" && rebuilt.has(block)) {
         // The chunk changes as a whole. Its cells are those of the file, and only
-        // attentions need to know what happens in their rows.
+        // attentions need to know what happens in their rows. They must not make the
+        // operation fail for a row that the chunk can be rewritten with.
         for (const marked of marks.linesIn(line, line + count)) {
           const ref = rowAfter(first, marked - line);
-          const row = rowOfTable(state, marked)!;
+          const row = rowByDelimiters(state, marked)!;
           for (const edit of rowEdits(state, row, gaps, before, (columns) =>
             columns.map((column) => startCell(fileRows(ref), ref, column)),
           )) {
@@ -913,7 +915,7 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
     keyDeltas: Object.freeze(
       [...deltas].filter(([, bytes]) => bytes !== 0).sort(([a], [b]) => a - b),
     ),
-    keptBytes: Math.max(0, hidden.kept),
+    keptBytes: Math.abs(hidden.kept),
   };
 }
 
@@ -1398,13 +1400,23 @@ export function applyTableEdits(
   });
 }
 
-/** The history change for an operation that `step` applied (1) or reverted (-1). */
-function operationChange(id: string, step: Step, direction: 1 | -1): HistoryTableOperation {
+/**
+ * The history change for an operation that `step` applied (1) or reverted (-1). It counts
+ * the values that it moves whichever stack it is on, and at least `counted` bytes, so
+ * that undo and redo do not change the size of history.
+ */
+function operationChange(
+  id: string,
+  step: Step,
+  direction: 1 | -1,
+  counted = 0,
+): HistoryTableOperation {
   const keyDeltas =
     direction > 0
       ? step.keyDeltas
       : Object.freeze(step.keyDeltas.map(([key, bytes]) => [key, -bytes] as const));
-  return Object.freeze({ type: "operation", id, keyDeltas, keptBytes: step.keptBytes });
+  const keptBytes = Math.max(counted, step.keptBytes);
+  return Object.freeze({ type: "operation", id, keyDeltas, keptBytes });
 }
 
 // =============================================================================
@@ -1507,7 +1519,7 @@ export function replayTableEntry(
       }
       const step = toggleOperation(next, change.id);
       next = step.state;
-      replayed.push(operationChange(change.id, step, direction));
+      replayed.push(operationChange(change.id, step, direction, change.keptBytes));
     } else {
       next = replayCellText(next, change, direction);
       replayed.push(change);

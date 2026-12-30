@@ -33,6 +33,7 @@ import { validateAction } from "../../types/actions.js";
 import { deserializeAction, DocumentActions, serializeAction } from "./actions.js";
 import { encodeCheckpoint } from "./checkpoint.js";
 import { chunkHoldReason, loadedChunkBytes } from "./chunk-actions.js";
+import { historyEntrySize } from "./history-group.js";
 import { getRedoCount, getUndoCount } from "./history.js";
 import { documentReducer, reduceDocument } from "./reducer.js";
 import {
@@ -1105,6 +1106,65 @@ describe("undo", () => {
   });
 });
 
+describe("the size of history", () => {
+  const sizeOf = ({ history }: DocumentState) =>
+    [...pstackToArray(history.undoStack), ...pstackToArray(history.redoStack)].reduce(
+      (sum, entry) => sum + historyEntrySize(entry),
+      0,
+    );
+  const long = "x".repeat(100_000);
+
+  it("counts the values of an inserted row from the start", () => {
+    const { store, table } = wholeTable(parse("a|b"), { historyMaxBytes: 200_000 });
+    table.insertRow(0, [long]);
+    const size = sizeOf(store.getSnapshot());
+    expect(size).toBeGreaterThan(100_000);
+    table.insertRow(0, ["y"]);
+    for (const action of ["undo", "undo", "redo", "redo"] as const) {
+      const before = sizeOf(store.getSnapshot());
+      store.dispatch(DocumentActions[action]());
+      expect(sizeOf(store.getSnapshot())).toBe(before);
+    }
+    // The oldest entry goes, since the two long values do not fit together.
+    table.insertRow(0, [long]);
+    expect(getUndoCount(store.getSnapshot())).toBe(2);
+  });
+
+  it("keeps no values over the limit after undo", () => {
+    const { store, table } = wholeTable(parse("a|b"), { historyMaxBytes: 5000 });
+    table.setCell(0, 0, "c");
+    table.insertRow(0, [long]);
+    expect(getUndoCount(store.getSnapshot())).toBe(0);
+    store.dispatch(DocumentActions.undo());
+    expect(store.getSnapshot().table!.hidden.size).toBe(0);
+    expect(sizeOf(store.getSnapshot())).toBeLessThanOrEqual(5000);
+  });
+
+  it("stays as it is through undo and redo of random operations", () => {
+    for (let seed = 1; seed <= RUNS * 4; seed++) {
+      const rng = makeDeterministicRng(seed);
+      const pick = (low: number, high: number) => randomInt(rng, low, high);
+      const value = () => ["", "x", "value"][pick(0, 2)]!;
+      const { store, table } = wholeTable(parse("a|b|c d|e|f g|h|i"));
+      for (let step = 0; step < 10; step++) {
+        const rows = query.getRowCount(store.getSnapshot()).resident;
+        const columns = query.getColumnCount(store.getSnapshot());
+        const kind = pick(0, 4);
+        if (kind === 0) table.insertRow(pick(0, rows - 1), [value(), value()].slice(0, columns));
+        else if (kind === 1 && rows > 1) table.deleteRow(pick(0, rows - 1));
+        else if (kind === 2) table.insertColumn(pick(0, columns), { value: value() });
+        else if (kind === 3 && columns > 1) table.deleteColumn(pick(0, columns - 1));
+        else table.setCell(pick(0, rows - 1), pick(0, columns - 1), value());
+      }
+      const size = sizeOf(store.getSnapshot());
+      for (let i = 0; i < 25; i++) {
+        store.dispatch(DocumentActions[rng() < 0.6 ? "undo" : "redo"]());
+        expect(sizeOf(store.getSnapshot()), `seed ${seed}`).toBe(size);
+      }
+    }
+  });
+});
+
 describe("ranges over cells that go", () => {
   type Opened = ReturnType<typeof chunkedTable>;
   const LOAD = [0, 2];
@@ -1708,6 +1768,42 @@ describe("attention", () => {
       }
       expect(typed).toBeGreaterThan(RUNS * 20);
     });
+  });
+
+  it.each([
+    ["an unknown escape", [0x63, 0x10, 0x1f, 0x64, 0x0a]],
+    ["bytes that are not UTF-8", [0x63, 0xe9, 0x1f, 0x64, 0x0a]],
+  ])("does not stop a column operation on a row with %s", (_, row) => {
+    const { store, table } = chunkedTable([parse("a|b"), parse("cc|d")], { table: {} });
+    store.dispatch(DocumentActions.loadChunk(0, encode(`a${US}b\n`)));
+    store.dispatch(DocumentActions.loadChunk(1, new Uint8Array(row)));
+    // On the last cell of the row.
+    store.dispatch(DocumentActions.createAttention(byteOffset(7), byteOffset(8)));
+    table.insertColumn(0, { value: "N" });
+    table.insertColumn(1, { value: "M" });
+    expect(marksOf(store)).toEqual(["d"]);
+    for (const [action, undo] of [
+      ["undo", 1],
+      ["undo", 0],
+      ["redo", 1],
+    ] as const) {
+      store.dispatch(DocumentActions[action]());
+      expect(getUndoCount(store.getSnapshot())).toBe(undo);
+      expect(getRedoCount(store.getSnapshot())).toBe(2 - undo);
+      expect(marksOf(store)).toEqual(["d"]);
+    }
+    // The cell that is not valid goes, and the attention stays on the next one.
+    table.deleteColumn(1);
+    expect(marksOf(store)).toEqual(["d"]);
+  });
+
+  it("does not change why a column operation fails", () => {
+    const { store, table } = chunkedTable([parse("a|b"), parse("c|d")], { table: {} });
+    store.dispatch(DocumentActions.loadChunk(1, encode("c-d\n")));
+    store.dispatch(DocumentActions.createAttention(byteOffset(2), byteOffset(3)));
+    const before = store.getSnapshot();
+    expect(() => table.insertColumn(1)).toThrow(TableFormatError);
+    expect(store.getSnapshot()).toBe(before);
   });
 
   it("starts in the next row when an empty cell is between two columns that go", () => {

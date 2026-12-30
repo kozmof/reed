@@ -233,7 +233,10 @@ export interface HistoryTableOperation {
   readonly type: "operation";
   readonly id: string;
   readonly keyDeltas: KeyDeltas;
-  /** Bytes of the edited values that the document keeps for the operation. */
+  /**
+   * Bytes of the values that the document keeps for the operation while they are not in
+   * the text: those of deleted cells, or those of inserted rows once undo took them out.
+   */
   readonly keptBytes: number;
 }
 

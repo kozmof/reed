@@ -163,7 +163,7 @@ History names the operation or the cell instead of the text it changed.
 - Undo leaves a cell alone when it no longer holds what the entry put there. An entry with nothing left to undo is dropped, and the next one is undone. `history-drop` reports it before `history-change`
 - With `validateOnLoad: "lazy"`, a chunk can load with a row that is not valid. An undo or redo that has to read or change that row drops its entry and those that depend on it, and `history-drop` reports them with the reason `"stale"`. The text stays as it is
 - `APPLY_REMOTE` discards the text changes in history and keeps the operations and replaced cells
-- Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them
+- Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them. It counts the values of an inserted row from the start, as undo keeps them for redo
 - The selection in history names cells. When its cell is gone, a caret goes to the next column or row that is there. The ends of a range move to the nearest cells inside it that stay, and a range that has none left becomes a caret. A selection where a chunk is missing is recorded as the start of that chunk, so it is still there when the chunk loads
 
 ### 6.3 Names of rows and columns

@@ -206,6 +206,24 @@ describe("exportTable", () => {
     expect(await write(store.getSnapshot(), "csv", { loadChunk })).toBe("b0\nb1\n");
   });
 
+  it.each([
+    ["a missing cell", "a1xb1\n"],
+    ["an unknown escape", "a\u0010\u001fb1\n"],
+    ["a CR", "a1\u001fb\r\n"],
+    ["no LF at its end", "a1\u001fb1x"],
+  ])("fails the same for a row with %s, whatever the columns", async (_, row) => {
+    for (const change of [false, true]) {
+      const { store, loadChunk, load } = await openFile("a0,b0\na1,b1\n");
+      load(0);
+      if (change) store.table.insertColumn(0);
+      const written = write(store.getSnapshot(), "csv", {
+        loadChunk: (chunk) => (chunk === 1 ? encode(row) : loadChunk(chunk)),
+      });
+      await expect(written).rejects.toThrow(TableFormatError);
+      await expect(written).rejects.toThrow("row 1,0 is not valid");
+    }
+  });
+
   it("fails for what it cannot write", async () => {
     const { store, loadChunk } = await openFile("a0,b0\na1,b1\n");
     const state = store.getSnapshot();

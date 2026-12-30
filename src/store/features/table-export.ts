@@ -11,7 +11,7 @@ import {
 } from "../core/cell-format.js";
 import { contentDecoder, textEncoder } from "../core/encoding.js";
 import { findLineAtPosition } from "../core/line-index-query.js";
-import { getBytes } from "../core/piece-table.js";
+import { getBytes, isChunkByteLengthValid } from "../core/piece-table.js";
 import {
   isResident,
   lastBlock,
@@ -134,10 +134,18 @@ export async function* exportTable(
       }
       // Loading it into the same state each time gives it the current columns. The
       // result is dropped.
-      const action = DocumentActions.loadChunk(block, await options.loadChunk(block));
+      const data = await options.loadChunk(block);
+      const action = DocumentActions.loadChunk(block, data);
       base ??= withPersistentChunkMaps(state);
       const transition = reduceDocument(base, action);
       if (transition.state === base) {
+        // A row that is not valid can be why, unless these are not the declared bytes.
+        const found = isChunkByteLengthValid(state.pieceTable, block, data.length)
+          ? canonicalFormProblem(data, state.table.fileColumns!)
+          : null;
+        if (found !== null) {
+          throw new TableFormatError(`row ${block},${found.row} is not valid: ${found.problem}`);
+        }
         throw new RangeError(`exportTable: ${transition.chunkRejected}`);
       }
       loaded = transition.state;
