@@ -47,6 +47,7 @@ import {
   type AttentionEnds,
   type PlacedEnds,
 } from "../core/attention.js";
+import { emptyAttentionLayerState } from "../core/attention-state.js";
 import { partitionPoint } from "../core/binary-search.js";
 import { rowByDelimiters, rowOfTable, type TableRow } from "../core/cell-index.js";
 import {
@@ -152,6 +153,9 @@ interface CellTextEdit {
   readonly part: EditedPart;
 }
 
+/** What moving attentions needs to know of a `CellTextEdit`. */
+type EditExtent = Omit<CellTextEdit, "bytes"> & { readonly bytes: { readonly length: number } };
+
 /**
  * What an edit replaces: the text of one cell, whole rows, or cells that come or go
  * with the delimiter on the side of the column that stays. That column is after them
@@ -187,7 +191,7 @@ interface MovedEnds extends Omit<PlacedEnds, keyof GapSides> {
  */
 function placeEnds(
   state: DocumentState,
-  { start: from, end: to, bytes, key, part }: CellTextEdit,
+  { start: from, end: to, bytes, key, part }: EditExtent,
   start: number | null,
   end: number | null,
   { startKey, endKey }: Pick<AttentionEnds, "startKey" | "endKey">,
@@ -328,7 +332,7 @@ function leaveRows(next: DocumentState, ends: MovedEnds): PlacedEnds {
 }
 
 /** Item `i` is how far the edits before edit `i` move what follows them. */
-function shiftsOf(edits: readonly CellTextEdit[]): readonly number[] {
+function shiftsOf(edits: readonly EditExtent[]): readonly number[] {
   const shifts = [0];
   for (const { start, end, bytes } of edits) {
     shifts.push(shifts.at(-1)! + bytes.length - (end - start));
@@ -338,14 +342,15 @@ function shiftsOf(edits: readonly CellTextEdit[]): readonly number[] {
 
 /**
  * Where `ends` go when `edits`, in ascending order, change the text of `state`. The
- * result is that of making the edits one at a time from the last to the first.
+ * result is that of making the edits one at a time from the last to the first, but
+ * an end that leaves its row does so only when all of them are made.
  *
  * `edits` can leave out those that no end is in. `shiftAt` tells how far the text at an
  * offset moves by everything before it, given how many of `edits` start before it.
  */
 function moveEnds(
   state: DocumentState,
-  edits: readonly CellTextEdit[],
+  edits: readonly EditExtent[],
   ends: readonly AttentionEnds[],
   shiftAt: (offset: number, count: number) => number,
 ): readonly MovedEnds[] {
@@ -360,31 +365,34 @@ function moveEnds(
     // How many edits are still to move each end.
     let startEdits = start === null ? 0 : editsUpTo(start);
     let endEdits = end === null ? 0 : editsUpTo(end);
-    // Edits on both sides of an empty cell are at one offset, and an end that leaves
-    // the cells of an edit goes one byte back.
-    const near = new Set<number>();
-    for (const [offset, count] of [
-      [start, startEdits],
-      [end, endEdits],
-    ] as const) {
-      for (let i = count - 1; i >= 0 && edits[i]!.end >= offset! - 1; i--) near.add(i);
-    }
-    for (const i of [...near].sort((a, b) => b - a)) {
-      const edit = edits[i]!;
-      const isIn = (offset: number | null) =>
-        offset !== null && offset >= edit.start && offset <= edit.end;
-      const movesStart = isIn(start);
-      const movesEnd = isIn(end);
-      if (!movesStart && !movesEnd) continue;
-      const placed = placeEnds(state, edit, movesStart ? start : null, movesEnd ? end : null, ends);
+    /** The last edit still to move the end at `offset`, or -1 when it is in none of them. */
+    const editAt = (offset: number | null, count: number) =>
+      offset !== null && count > 0 && edits[count - 1]!.end >= offset ? count - 1 : -1;
+    // An end that leaves the text of an edit can be in the one before it.
+    for (;;) {
+      const startEdit = editAt(start, startEdits);
+      const endEdit = editAt(end, endEdits);
+      const i = Math.max(startEdit, endEdit);
+      if (i < 0) break;
+      const movesStart = startEdit === i;
+      const movesEnd = endEdit === i;
+      const placed = placeEnds(
+        state,
+        edits[i]!,
+        movesStart ? start : null,
+        movesEnd ? end : null,
+        ends,
+      );
+      // Nothing is left between ends that are in one edit, so neither leaves its row.
+      const isBetween = movesStart && movesEnd;
       if (movesStart) {
         ({ start, startFollows } = placed);
-        startLeavesRow ||= placed.startLeavesRow;
+        startLeavesRow = placed.startLeavesRow || (startLeavesRow && !isBetween);
         startEdits = i;
       }
       if (movesEnd) {
         ({ end, endFollows } = placed);
-        endLeavesRow ||= placed.endLeavesRow;
+        endLeavesRow = placed.endLeavesRow || (endLeavesRow && !isBetween);
         endEdits = i;
       }
     }
@@ -404,7 +412,7 @@ function moveEnds(
 function withAttentionsMoved(
   state: DocumentState,
   next: DocumentState,
-  edits: readonly CellTextEdit[],
+  edits: readonly EditExtent[],
 ): DocumentState {
   const ends = attentionEndsTouched(state.attention, state.pieceTable.root, edits);
   if (ends.length === 0) return next;
@@ -421,13 +429,27 @@ function withEndsPlaced<S extends DocumentState>(state: S, moved: readonly Moved
   return attention === state.attention ? state : (withState(state, { attention }) as S);
 }
 
-/** Replace [start, end) with `bytes`, which can hold whole rows. */
-function splice(state: DocumentState, edit: CellTextEdit): DocumentState {
-  const { start, end, bytes } = edit;
-  if (start === end && bytes.length === 0) return state;
-  return withAttentionsMoved(state, spliceText(state, edit), [edit]);
+/**
+ * `edits` of whole rows, in ascending order, with those that touch as one. Rows next to
+ * each other go or come together, however many edits they take. Edits on both sides of a
+ * missing chunk stay apart, as an end between them stays on its side.
+ */
+function joinTouching(state: DocumentState, edits: readonly CellTextEdit[]): readonly EditExtent[] {
+  const joined: EditExtent[] = [];
+  for (const edit of edits) {
+    const last = joined.at(-1);
+    if (last?.end === edit.start && chunksLoadedBetween(state, last.key, edit.key)) {
+      const length = last.bytes.length + edit.bytes.length;
+      joined[joined.length - 1] = { ...last, end: edit.end, bytes: { length } };
+    } else joined.push(edit);
+  }
+  return joined;
 }
 
+/**
+ * Replace [start, end) with `bytes`, which can hold whole rows. The caller moves the
+ * attentions.
+ */
 function spliceText(state: DocumentState, { start, end, bytes, key }: CellTextEdit): DocumentState {
   const position = byteOffset(start);
   // The lines are read again from the bytes, so no text is needed.
@@ -621,7 +643,14 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
     blocks.set(block, segments);
     for (const segment of segmentsOfRows(state, block, range)) segments.add(segment);
   }
-  let text = state;
+  // The attentions move once for all edits, as each edit would look at every one that is
+  // on the piece it is in. An unedited file is one piece.
+  let text = withState(state, { attention: emptyAttentionLayerState });
+  const edits: CellTextEdit[] = [];
+  const apply = (edit: CellTextEdit) => {
+    text = spliceText(text, edit);
+    edits.push(edit);
+  };
   // From the last block to the first, so each edit leaves earlier rows in place.
   const toggled = new Map<number, readonly number[]>();
   for (const [block, segments] of [...blocks].sort(([a], [b]) => b - a)) {
@@ -649,7 +678,7 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
           rows.push(shownRow(hidden, block, row, columns, fileRows(row)));
         }
         const bytes = joinRows(rows);
-        text = splice(text, { start, end: start, bytes, key, part: "rows" });
+        apply({ start, end: start, bytes, key, part: "rows" });
         delta += bytes.length;
       } else {
         const end = lineStart(text, line + count);
@@ -668,12 +697,17 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
           }
           from = to + 1;
         }
-        text = splice(text, { start, end, bytes: NO_BYTES, key, part: "rows" });
+        apply({ start, end, bytes: NO_BYTES, key, part: "rows" });
         delta -= end - start;
       }
     }
     if (delta !== 0) deltas.unshift([key, delta]);
   }
+  text = withAttentionsMoved(
+    state,
+    withState(text, { attention: state.attention }),
+    joinTouching(state, edits.reverse()),
+  );
   const result = withTable(text, { ...next, hidden: hidden.finish() });
   for (const [block, segments] of toggled) toggleBlockIndex(state, result, block, segments);
   return {
@@ -1243,7 +1277,13 @@ function deleteColumns(state: DocumentState, { id, columns }: ColumnDeleteChange
   }
   return addOperation(
     state,
-    { id, block: 0, rows: [], columns: Object.freeze([...columns]) },
+    {
+      id,
+      block: 0,
+      rows: [],
+      // The caller can change its own references later.
+      columns: Object.freeze(Array.from(deleted, (column) => table.visibleColumns[column]!.ref)),
+    },
     {
       columns: Object.freeze(
         table.columns.map((column) =>
@@ -1298,8 +1338,9 @@ function setCells(
     edits.push({ start, end, bytes, key, part: "cell" });
     return Object.freeze({
       type: "cell-set" as const,
+      // The caller can change its own references later.
       row: rowAfter(ref, 0),
-      column,
+      column: visibleColumns[col]!.ref,
       before,
       after: value,
       keyDeltas: Object.freeze([Object.freeze([key, bytes.length - old.length] as const)]),

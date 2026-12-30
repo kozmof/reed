@@ -2,7 +2,7 @@
  * Test row, column and cell operations with undo on a real store.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { query } from "../../api/query.js";
 import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
 import {
@@ -22,6 +22,7 @@ import type {
 } from "../../types/state.js";
 import type { ReconcilableDocumentStore, TableStore } from "../../types/store.js";
 import type { LogicalHistoryChange, TableEdit } from "../../types/table.js";
+import * as attentions from "../core/attention.js";
 import { resolveAllAttentions } from "../core/attention.js";
 import { TableFormatError } from "../core/cell-format.js";
 import { keySpan, loadedLengthAtOrBelow } from "../core/chunk-anchor.js";
@@ -467,6 +468,39 @@ describe("table functions", () => {
     expect(text()).toBe("a\nb\nc\nd\ne\nf\n");
   });
 
+  it("delete scattered rows that were inserted together or one at a time", () => {
+    const { store, table, text } = wholeTable(parse("a"));
+    table.insertRows(0, parse("1 2 3 4 5 6 7 8"), { side: "after" });
+    for (const value of ["x", "y", "z"]) table.insertRow(0, [value], { side: "after" });
+    const refs = Array.from({ length: 12 }, (_, row) => query.getRowRef(store.getSnapshot(), row)!);
+    const remove = (id: string, ...rows: [row: number, count: number][]) =>
+      store.dispatch(
+        DocumentActions.applyTableChanges([
+          {
+            type: "row-delete",
+            id,
+            rows: rows.map(([row, count]) => ({ first: refs[row]!, count })),
+          },
+        ]),
+      );
+    const texts = [text()];
+    remove("1", [9, 1], [5, 2], [2, 1]);
+    texts.push(text());
+    expect(text()).toBe("a\nz\nx\n1\n4\n5\n7\n8\n");
+    // A range over segments that an earlier change split, but only the visible ones.
+    remove("2", [7, 2], [4, 1], [11, 1], [1, 1], [3, 1]);
+    texts.push(text());
+    expect(text()).toBe("a\n7\n");
+    for (const step of [1, 0]) {
+      store.dispatch(DocumentActions.undo());
+      expect(text()).toBe(texts[step]);
+    }
+    for (const step of [1, 2]) {
+      store.dispatch(DocumentActions.redo());
+      expect(text()).toBe(texts[step]);
+    }
+  });
+
   it("insert next to rows that were inserted at the end", () => {
     const opened = chunkedTable([parse("a|b")]);
     opened.subject.load(0);
@@ -641,6 +675,28 @@ describe("APPLY_TABLE_CHANGES", () => {
     expect(text()).toBe("a|b\nc|d\n");
     store.dispatch(DocumentActions.redo());
     expect(text()).toBe("2|b|\nc|d|3\n");
+  });
+
+  it("keeps no references of the caller", () => {
+    const { store, table, text } = wholeTable(parse("a|b"));
+    table.insertColumn(2, { count: 2 });
+    const [id] = query.getColumnRef(store.getSnapshot(), 2) as readonly [string, number];
+    const ref: [string, number] = [id, 0];
+    // Without the action creator, which copies what it gets.
+    const apply = (change: TableEdit) =>
+      store.dispatch({ type: "APPLY_TABLE_CHANGES", changes: [change] });
+    apply({ type: "cell-set", row: [0, 0], column: ref, value: "v0" });
+    ref[1] = 1;
+    apply({ type: "cell-set", row: [0, 0], column: ref, value: "v1" });
+    expect(text()).toBe("a|b|v0|v1\n");
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a|b|v0|\n");
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("a|b||\n");
+
+    apply({ type: "column-delete", id: "gone", columns: [ref] });
+    ref[1] = 0;
+    expect(store.getSnapshot().table!.operations.get("gone")!.columns).toEqual([[id, 1]]);
   });
 
   it("needs a table", () => {
@@ -1634,6 +1690,81 @@ describe("attention", () => {
     }
   });
 
+  it("moves once when a change deletes many rows", () => {
+    const spy = vi.spyOn(attentions, "attentionEndsTouched");
+    const rows = parse("a b c  d e f");
+    const remove = (opened: { store: Store }, ...gone: number[]) => {
+      const state = opened.store.getSnapshot();
+      const ranges = gone.map((row) => ({ first: query.getRowRef(state, row)!, count: 1 }));
+      opened.store.dispatch(
+        DocumentActions.applyTableChanges([{ type: "row-delete", id: "gone", rows: ranges }]),
+      );
+    };
+    for (const [text, gone, expected] of [
+      ["a [b c  d e] f", [0, 2, 4], "b\n\ne"],
+      ["a [b c  d e] f", [1, 3, 5], "c\nd"],
+      // The end goes past the empty row, which goes too, to the end of the row before it.
+      ["a [b c  d] e f", [3, 4], "b\nc"],
+      ["a b [c  d] e f", [2, 3, 5], "d"],
+      ["a b [c  d] e f", [0, 2, 3, 4], ""],
+      ["[a b c  d e f]", [0, 1, 3, 5, 6], "c\nd"],
+    ] as const) {
+      for (const opened of marked(text)) {
+        spy.mockClear();
+        remove(opened, ...gone);
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(marksOf(opened.store), text).toEqual([expected]);
+        // Rows that come back go between the ends when they were there.
+        undo(opened);
+        expect(spy).toHaveBeenCalledTimes(2);
+        redo(opened);
+        expect(marksOf(opened.store), text).toEqual([expected]);
+        undo(opened);
+        expect(opened.text()).toBe(show(rowsText(rows)));
+      }
+    }
+    spy.mockRestore();
+  });
+
+  it("keeps a missing chunk when one change deletes rows on both sides of it", () => {
+    const file = [parse("a b c"), parse("m"), parse("d e f")];
+    // From `b` to `e`.
+    for (const [gone, expected] of [
+      [
+        [
+          [0, 1],
+          [2, 0],
+        ],
+        "c\nm\ne",
+      ],
+      [
+        [
+          [0, 2],
+          [2, 0],
+        ],
+        "b\nm\ne",
+      ],
+      [
+        [
+          [0, 1],
+          [0, 2],
+          [2, 0],
+          [2, 1],
+        ],
+        "m\n",
+      ],
+    ] as const) {
+      const { store, subject } = chunkedTable(file);
+      subject.load(0);
+      subject.load(2);
+      store.dispatch(DocumentActions.createAttention(byteOffset(2), byteOffset(9)));
+      const rows = gone.map((first) => ({ first, count: 1 }));
+      store.dispatch(DocumentActions.applyTableChanges([{ type: "row-delete", id: "gone", rows }]));
+      subject.load(1);
+      expect(marksOf(store)).toEqual([expected]);
+    }
+  });
+
   it("does not take in what comes next to it after cells at its ends went", () => {
     for (const opened of marked("a0|[b0 a1|b1] a2|b2")) {
       opened.table.deleteColumn(1);
@@ -1891,8 +2022,23 @@ describe("attention", () => {
         log.push(`${kind}@${at}`);
         if (kind === 0) {
           table.insertRow(at, columns.map(value), { side: rng() < 0.5 ? "before" : "after" });
-        } else if (kind === 1 && rows.length > 1) table.deleteRow(at);
-        else if (kind === 2) table.insertColumn(pick(0, columns.length), { value: value() });
+        } else if (kind === 1 && rows.length > 1) {
+          // Rows next to each other and apart from each other, each in a range of its own.
+          const share = rng();
+          const gone = rows.flatMap((_, i) => (i !== at && rng() < share ? [i] : []));
+          store.dispatch(
+            DocumentActions.applyTableChanges([
+              {
+                type: "row-delete",
+                id: `${seed}-${step}`,
+                rows: (gone.length === 0 ? [at] : gone).map((i) => ({
+                  first: query.getRowRef(state(), i)!,
+                  count: 1,
+                })),
+              },
+            ]),
+          );
+        } else if (kind === 2) table.insertColumn(pick(0, columns.length), { value: value() });
         else if (kind <= 4 && columns.length > 1) {
           // Two columns at once can take cells at both ends of a row.
           const gone = new Set([pick(0, columns.length - 1), pick(0, columns.length - 1)]);

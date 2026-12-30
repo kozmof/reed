@@ -29,6 +29,7 @@ import { rebuildLineIndex, getLineStartOffset, getCharStartOffset } from "../cor
 import { reconcileViewport } from "../core/reconcile.js";
 import { getText } from "../core/piece-table.js";
 import type { LineIndexState } from "../../types/state.js";
+import type { RowRef } from "../../types/table.js";
 import {
   generateLargeContent,
   makeDeterministicRng,
@@ -1033,6 +1034,39 @@ describe("Attentions and tables", () => {
     });
     assertPerf("delete every other row, with a listener", ms, 1_500);
     expect(ranges).toBe(rows / 2);
+    store.dispose();
+  });
+
+  it.each([
+    ["rows of the file, with 1 000 attentions", 1_000, false],
+    ["rows of one insert", 0, true],
+  ] as const)("deletes every other one of 32 000 %s", (name, count, inserted) => {
+    const rows = 32_000;
+    const store = createDocumentStore({
+      content: "a\u001fb\n".repeat(inserted ? 1 : rows),
+      table: {},
+    });
+    if (inserted) {
+      const cells = Array.from({ length: rows }, () => ["x"]);
+      store.table.insertRows(0, cells, { side: "after" });
+    }
+    for (let i = 0; i < count; i++) {
+      const start = i * 128;
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 3)));
+    }
+    const [source] = query.getRowRef(store.getSnapshot(), 1)!;
+    const ranges = Array.from({ length: rows / 2 }, (_, i) => ({
+      first: [source, 2 * i] as unknown as RowRef,
+      count: 1,
+    }));
+    const before = query.getRowCount(store.getSnapshot()).resident;
+    const change = { type: "row-delete", id: "odd", rows: ranges } as const;
+    const ms = bench(() => void store.dispatch(DocumentActions.applyTableChanges([change])));
+    assertPerf(`delete scattered ${name}`, ms, 3_000);
+    expect(query.getRowCount(store.getSnapshot()).resident).toBe(before - rows / 2);
+    const undoMs = bench(() => void store.dispatch(DocumentActions.undo()));
+    assertPerf("undo it", undoMs, 3_000);
+    expect(query.getRowCount(store.getSnapshot()).resident).toBe(before);
     store.dispose();
   });
 

@@ -361,8 +361,10 @@ function segmentsInsertedBy(
 ): readonly number[] {
   const { segments, added } = index;
   if (index.inserted === null) {
-    // The rows of a new operation are in one segment, which was just added.
-    for (let i = added[0]; i < added[1]; i++) {
+    // The rows of a new operation are in one segment, which was just added, at most
+    // with the two halves of the segment that it split. After a deletion there can be
+    // many new ones, and looking through them for each operation would take long.
+    for (let i = added[0]; i < added[1] && added[1] - added[0] <= 3; i++) {
       const { first, count } = segments[i]!;
       if (first[0] === id && count === table!.operations.get(id)!.rows[0]?.count) return [i];
     }
@@ -388,10 +390,11 @@ export function segmentsOfRows(
   const { segments, fileRowsBefore } = index;
   const end = start + count;
   if (typeof source === "string") {
-    return segmentsInsertedBy(state, index, source).filter((i) => {
-      const { first, count: rows } = segments[i]!;
-      return first[1] < end && first[1] + rows > start;
-    });
+    const inserted = segmentsInsertedBy(state, index, source);
+    const startsBefore = (row: number) =>
+      partitionPoint(inserted.length, (i) => segments[inserted[i]!]!.first[1] < row);
+    // The segment before the first one that starts after `start` has the row `start`.
+    return inserted.slice(Math.max(startsBefore(start + 1) - 1, 0), startsBefore(end));
   }
   const found: number[] = [];
   let i = partitionPoint(segments.length, (at) => fileRowsBefore[at + 1]! <= start);
