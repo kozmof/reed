@@ -192,6 +192,20 @@ describe("exportTable", () => {
     expect(await write(store.getSnapshot(), "csv")).toBe("a,b\n");
   });
 
+  it("fails for bytes that are not UTF-8, loaded or not", async () => {
+    const { store, loadChunk } = await openFile("a0,b0\na1,b1\n");
+    // "a", a byte of Latin-1, and "b1".
+    const bad = new Uint8Array([0x61, 0xe9, 0x1f, 0x62, 0x31, 0x0a]);
+    const load = (chunk: number) => (chunk === 1 ? bad : loadChunk(chunk));
+    const problem = "row 1,0 is not valid: it is not valid UTF-8";
+    await expect(write(store.getSnapshot(), "csv", { loadChunk: load })).rejects.toThrow(problem);
+    store.dispatch(DocumentActions.loadChunk(1, bad));
+    await expect(write(store.getSnapshot(), "csv", { loadChunk })).rejects.toThrow(problem);
+    // The cell goes with its column, and what is left can be written.
+    store.table.deleteColumn(0);
+    expect(await write(store.getSnapshot(), "csv", { loadChunk })).toBe("b0\nb1\n");
+  });
+
   it("fails for what it cannot write", async () => {
     const { store, loadChunk } = await openFile("a0,b0\na1,b1\n");
     const state = store.getSnapshot();

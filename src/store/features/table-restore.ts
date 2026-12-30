@@ -18,7 +18,7 @@ import { fail } from "./checkpoint-read.js";
 import { tableTextProblem } from "./checkpoint-table.js";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint.js";
 import { chunkHoldReason } from "./chunk-actions.js";
-import { anchorSelection } from "./history-anchor.js";
+import { anchorSelection, carrySelectionAcrossChunks } from "./history-anchor.js";
 import { isTextChange } from "./history-entry.js";
 import { historyRedo, historyUndo } from "./history.js";
 import { rowCountProblem, tableDeclarationProblem } from "./table-rules.js";
@@ -93,9 +93,19 @@ function chunksAsTable(state: DocumentState): DocumentState {
     fail("MALFORMED", "text was added before the document was opened as a table");
   }
   return withState(state, {
-    pieceTable: { ...pieceTable, rowAligned: true },
+    ...withRowAligned(state, true),
     table: createTableState(columns, 0),
   });
+}
+
+/**
+ * The parts of `state` that depend on `rowAligned`, with another value of it. A caret
+ * without a stored key is on another side of a missing chunk then (see
+ * `endpointSides`), so its key is worked out before the change.
+ */
+function withRowAligned({ pieceTable: before, selection }: DocumentState, rowAligned: boolean) {
+  const pieceTable = { ...before, rowAligned };
+  return { pieceTable, selection: carrySelectionAcrossChunks(before, pieceTable, selection) };
 }
 
 /** Remove the record of a table that nothing refers to. */
@@ -106,10 +116,11 @@ function withoutTable(state: DocumentState): DocumentState {
   if (table!.operations.size > 0 || undo === null || redo === null) {
     fail("TABLE_REQUIRED", "the checkpoint holds changes of a table: pass the table option");
   }
+  const { pieceTable, selection } = withRowAligned(state, false);
   return withState(document, {
+    selection,
     pieceTable: {
-      ...state.pieceTable,
-      rowAligned: false,
+      ...pieceTable,
       // A size of 0 is not a known one without the table (see `EMPTY_FILE_OFFSETS`).
       ...(state.pieceTable.totalFileSize === 0 && { chunkOffsets: null }),
     },

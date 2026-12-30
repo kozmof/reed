@@ -333,6 +333,47 @@ describe("a store without the table option", () => {
   });
 });
 
+describe("a caret next to a missing chunk", () => {
+  const caret = (offset: number) =>
+    DocumentActions.setSelection([{ anchor: byteOffset(offset), head: byteOffset(offset) }]);
+
+  it("stays on its side when a table opens without the table option", () => {
+    const store = chunkedTable();
+    load(store, 0, 2);
+    store.dispatch(caret(6));
+    const checkpoint = save(store);
+    for (const restored of [
+      restoreTable(checkpoint),
+      createDocumentStoreFromCheckpoint(checkpoint),
+      createDocumentStoreFromCheckpoint(save(createDocumentStoreFromCheckpoint(checkpoint))),
+    ]) {
+      expect(at(restored)).toBe(6);
+      load(restored, 1);
+      expect(at(restored)).toBe(18);
+    }
+    const typed = createDocumentStoreFromCheckpoint(checkpoint);
+    typed.dispatch(DocumentActions.insert(byteOffset(6), "x"));
+    load(typed, 1);
+    expect(show(typed)).toBe("a0|b0 a1|b1 a2|b2 xa3|b3");
+  });
+
+  it("stays on its side when another document opens as a table", () => {
+    const store = createDocumentStore(CHUNK_CONFIG);
+    store.dispatch(DocumentActions.declareChunkMetadata(METADATA));
+    load(store, 0, 2);
+    store.dispatch(caret(6));
+    const checkpoint = save(store);
+    for (const restored of [
+      createDocumentStoreFromCheckpoint(checkpoint),
+      restoreTable(checkpoint),
+      restoreTable(save(restoreTable(checkpoint))),
+    ]) {
+      load(restored, 1);
+      expect(at(restored)).toBe(6);
+    }
+  });
+});
+
 describe("a document that was not a table", () => {
   const plain = (content: string, config: DocumentStoreConfig = {}) =>
     createDocumentStore({ ...CONFIG, content, ...config } as DocumentStoreConfig);

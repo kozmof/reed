@@ -144,6 +144,10 @@ export function rowsOfBlock({ table, pieceTable }: TableDocumentParts, block: nu
   return rows;
 }
 
+/** How many rows of `block` nothing hides, whether or not they are in memory. */
+export const visibleRowsOfBlock = (state: TableDocumentParts, block: number): number =>
+  indexOfBlock(state, block).visibleBefore.at(-1)!;
+
 /** Whether the rows of `segment` are in memory when nothing hides them. */
 export function isResident({ pieceTable }: TableDocumentParts, { first }: RowSegment): boolean {
   return typeof first[0] === "string" || !pieceTable.chunked || pieceTable.chunkMap.has(first[0]);

@@ -164,7 +164,7 @@ History names the operation or the cell instead of the text it changed.
 - With `validateOnLoad: "lazy"`, a chunk can load with a row that is not valid. An undo or redo that has to read or change that row drops its entry and those that depend on it, and `history-drop` reports them with the reason `"stale"`. The text stays as it is
 - `APPLY_REMOTE` discards the text changes in history and keeps the operations and replaced cells
 - Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them
-- The selection in history names cells. When its cell is gone, the selection goes to the next column or row that is there. A selection where a chunk is missing is recorded as the start of that chunk, so it is still there when the chunk loads
+- The selection in history names cells. When its cell is gone, a caret goes to the next column or row that is there. The ends of a range move to the nearest cells inside it that stay, and a range that has none left becomes a caret. A selection where a chunk is missing is recorded as the start of that chunk, so it is still there when the chunk loads
 
 ### 6.3 Names of rows and columns
 
@@ -202,6 +202,7 @@ Each end of an [attention](10-attention.md) stays with the cell it is in when a 
 - An end in a deleted row or column moves to the nearest cell inside the attention that stays. This can be the first cell of a later row or the last cell of an earlier one. Undo brings the cells back but does not move the end back. An attention on `b` and `c` is only on `b` after `c` was deleted and restored
 - An attention whose rows or columns are all deleted becomes empty and stays empty after undo
 - Text typed where an attention became empty does not become part of it
+- Rows of a missing chunk between the two ends become part of the attention when they load, also after the rows next to them were deleted. An end needs loaded text on its own side of the missing chunk to stay there. When all of that text is deleted, or a chunk is missing on both sides of a deleted row, the rows of a missing chunk can end up on the wrong side
 
 Typing follows the [rules for text](10-attention.md#5-migration-across-edits).
 
@@ -211,5 +212,7 @@ Typing follows the [rules for text](10-attention.md#5-migration-across-edits).
 
 - `loadChunk(chunkIndex)` returns the bytes of a chunk that is not loaded, as a loader for `createStreamingDocumentLoader` does. Chunks are read one at a time, get the current columns and are not kept. Without it, a missing chunk is an error
 - `formatCell(value, { row, column })` returns what to write for a value
+
+A row that is not in the canonical form, such as one that is not valid UTF-8, makes the export throw a `TableFormatError`. This holds for rows from `loadChunk` too, whatever `validateOnLoad` says.
 
 Rows end with LF. A cell is quoted when it holds the delimiter, a quote or a line break, or starts with a byte order mark. In a table of one column, an empty cell or one of only white space is quoted too, because many readers skip blank lines. The export writes the given state, so later edits do not affect it.

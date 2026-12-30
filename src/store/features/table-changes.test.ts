@@ -1105,6 +1105,171 @@ describe("undo", () => {
   });
 });
 
+describe("ranges over cells that go", () => {
+  type Opened = ReturnType<typeof chunkedTable>;
+  const LOAD = [0, 2];
+  /** The text of the selection and of the attention, once chunk 1 is loaded. */
+  const covered = ({ store }: Opened, file: readonly Cells[]) => {
+    const load = DocumentActions.loadChunk(1, encode(rowsText(file[1]!)));
+    const state = documentReducer(store.getSnapshot(), load);
+    const { pieceTable, attention, selection } = state;
+    const { anchor, head } = selection.ranges[0];
+    const [mark] = [...resolveAllAttentions(pieceTable.root, attention).values()];
+    return [
+      [anchor, head],
+      [mark!.startOffset, mark!.endOffset],
+    ].map(([a, b]) => {
+      const [start, end] = [Math.min(a!, b!), Math.max(a!, b!)];
+      // An end behind a missing chunk also takes in the line break before it.
+      return show(getText(pieceTable, byteOffset(start), byteOffset(end))).replace(/^\n|\n$/g, "");
+    });
+  };
+  /** A table with chunk 1 missing and one with all chunks, both with the range. */
+  const openBoth = (
+    file: readonly Cells[],
+    from: readonly [row: number, col: number],
+    to: readonly [row: number, col: number],
+  ) =>
+    [LOAD, [0, 1, 2]].map((chunks) => {
+      const opened = chunkedTable(file);
+      for (const chunk of chunks) opened.subject.load(chunk);
+      const state = opened.store.getSnapshot();
+      const missing = file[1]!.length;
+      const line = (row: number) =>
+        row >= file[0]!.length && !chunks.includes(1) ? row - missing : row;
+      const { start } = query.getCellRange(state, line(from[0]), from[1])!;
+      const { end } = query.getCellRange(state, line(to[0]), to[1])!;
+      opened.store.dispatch(DocumentActions.setSelection([{ anchor: start, head: end }]));
+      opened.store.dispatch(DocumentActions.createAttention(start, end));
+      return opened;
+    });
+
+  const file = [parse("a|b c|d"), parse("e|f"), parse("g|h i|j")];
+  it.each<[string, [number, number], [number, number], (t: Store["table"]) => void, string]>([
+    ["the row before the gap", [1, 0], [3, 1], (t) => t.deleteRow(1), "e|f\ng|h"],
+    ["the row after the gap", [1, 0], [3, 1], (t) => t.deleteRow(2), "c|d\ne|f"],
+    ["the rows on both sides of the gap", [1, 0], [3, 1], (t) => t.deleteRow(1, 2), "e|f"],
+    ["the last cell before the gap", [1, 1], [3, 1], (t) => t.deleteColumn(1), "e\ng"],
+    ["the first cell after the gap", [1, 0], [3, 0], (t) => t.deleteColumn(0), "d\nf"],
+  ])("keep a missing chunk without %s", (_, from, to, step, expected) => {
+    for (const opened of openBoth(file, from, to)) {
+      const full = opened.subject.isLoaded(1);
+      if (full && expected.startsWith("e|f")) opened.table.deleteRow(1);
+      if (full && expected.endsWith("e|f")) {
+        const row = query.findRow(opened.store.getSnapshot(), [2, 0]) as { row: number };
+        opened.table.deleteRow(row.row);
+      }
+      if (!full || !expected.includes("e|f")) step(opened.table);
+      expect(covered(opened, file)).toEqual([expected, expected]);
+      // What comes next to the range later stays out of it.
+      if (!full) {
+        opened.table.insertColumn(0, { value: "N" });
+        opened.table.deleteColumn(0);
+        expect(covered(opened, file)).toEqual([expected, expected]);
+      }
+    }
+  });
+
+  it("are the same as in a table that is all loaded", { timeout: 30_000 }, () => {
+    let held = 0;
+    /** Whether a range starts or ends in chunk 1, which `store` has. */
+    const endsInChunk1 = ({ store }: Opened) => {
+      const state = store.getSnapshot();
+      const { anchor, head } = state.selection.ranges[0];
+      const [mark] = [...resolveAllAttentions(state.pieceTable.root, state.attention).values()];
+      return [anchor, head, mark!.startOffset, mark!.endOffset].some((offset) => {
+        const cell = query.findCellAtPosition(state, offset);
+        return cell !== null && query.getRowRef(state, cell.row)![0] === 1;
+      });
+    };
+    for (let seed = 1; seed <= RUNS * 12; seed++) {
+      const rng = makeDeterministicRng(seed);
+      const pick = (low: number, high: number) => randomInt(rng, low, high);
+      const width = pick(1, 3);
+      let next = 0;
+      const value = () => `v${next++}`;
+      const cells = [pick(1, 3), pick(1, 2), pick(1, 3)].map((rows) =>
+        Array.from({ length: rows }, () => Array.from({ length: width }, value)),
+      );
+      const [before, missing, after] = cells.map((rows) => rows.length) as [number, number, number];
+      const resident = [
+        ...Array.from({ length: before }, (_, i) => i),
+        ...Array.from({ length: after }, (_, i) => before + missing + i),
+      ];
+      const first = pick(0, resident.length - 1);
+      const last = pick(first, resident.length - 1);
+      const from = [resident[first]!, pick(0, width - 1)] as const;
+      const to = [resident[last]!, pick(first === last ? from[1] : 0, width - 1)] as const;
+      const both = openBoth(cells, from, to);
+      const [partial] = both as [Opened, Opened];
+      const log = [`seed ${seed}: ${JSON.stringify(cells)} ${from} to ${to}`];
+      const dispatch = (action: Parameters<Store["dispatch"]>[0]) =>
+        both.forEach(({ store }) => store.dispatch(action));
+      let atGap = false;
+      let comparesSelection = true;
+      for (let step = 0; step < 8; step++) {
+        const state = partial.store.getSnapshot();
+        const id = `s${step}`;
+        const columns = state.table!.visibleColumns.map(({ ref }) => ref);
+        // Rows of the file, but not the first and the last one, which hold the ends of
+        // the text: a range that starts or ends there has no text left to stay with.
+        const lines = Array.from(
+          { length: query.getRowCount(state).resident },
+          (_, row) => query.getRowRef(state, row)!,
+        );
+        const rows = lines.filter(([source]) => typeof source === "number");
+        const row = rows[pick(0, rows.length - 1)]!;
+        const kind = pick(0, 6);
+        // A range that ends at the missing chunk is in none of its cells, so it cannot
+        // tell which of them a change of the columns takes.
+        if (atGap && kind !== 0 && kind !== 1 && kind !== 4) break;
+        const change: TableEdit | null =
+          kind <= 1
+            ? row === rows[0] || row === rows.at(-1)
+              ? null
+              : { type: "row-delete", id, rows: [{ first: row, count: 1 }] }
+            : kind === 2
+              ? columns.length === 1
+                ? null
+                : { type: "column-delete", id, columns: [columns[pick(0, columns.length - 1)]!] }
+              : kind === 3
+                ? {
+                    type: "column-insert",
+                    id,
+                    before: columns[pick(0, columns.length)] ?? null,
+                    count: 1,
+                    value: value(),
+                  }
+                : kind === 4
+                  ? {
+                      type: "row-insert",
+                      id,
+                      anchor: row,
+                      side: "before",
+                      afterChunk: (row[0] as number) - 1,
+                      columns,
+                      rows: [columns.map(value).join(US)],
+                    }
+                  : null;
+        if (kind >= 5) dispatch(kind === 5 ? DocumentActions.undo() : DocumentActions.redo());
+        else if (change !== null) dispatch(DocumentActions.applyTableChanges([change]));
+        else continue;
+        log.push(change === null ? `${kind}` : JSON.stringify(change));
+        // A selection that ends at the start of a row takes in a row that comes there.
+        // One that ends in the missing chunk only does in the table without it.
+        if (atGap && kind === 4) comparesSelection = false;
+        const [actual, expected] = both.map((opened) =>
+          covered(opened, cells).slice(comparesSelection ? 0 : 1),
+        );
+        expect(actual, log.join("\n")).toEqual(expected);
+        atGap = endsInChunk1(both[1]!);
+        if (cells[1]!.flat().some((cell) => expected!.at(-1)!.includes(cell))) held++;
+      }
+    }
+    expect(held).toBeGreaterThan(RUNS * 5);
+  });
+});
+
 describe("the selection", () => {
   const open = () => {
     const opened = wholeTable(parse("a|bcd e|f"));
@@ -1168,6 +1333,43 @@ describe("the selection", () => {
     expect(at()).toBe(0);
     for (let i = 0; i < 3; i++) store.dispatch(DocumentActions.undo());
     expect(at()).toBe(4);
+  });
+
+  it.each<[string, string, (table: Store["table"]) => void, string]>([
+    ["its row goes", "a|b [c|d] e|f", (t) => t.deleteRow(1), ""],
+    ["its last row goes", "a|b [c|d]", (t) => t.deleteRow(1), ""],
+    ["its first row goes", "a|[b c]|d", (t) => t.deleteRow(0), "c"],
+    ["its first cell goes", "a|[b c]|d", (t) => t.deleteColumn(1), "c"],
+    ["its last cell goes", "a|[b c]|d", (t) => t.deleteColumn(0), "b"],
+    ["its last row goes", "a|[b c|d] e|f", (t) => t.deleteRow(1), "b"],
+    ["its last column goes", "[a|b]|c", (t) => t.deleteColumn(1), "a"],
+    ["its only cell goes", "a|[b]|c", (t) => t.deleteColumn(1), ""],
+    ["the row after its line break goes", "[a|b ]c|d e|f", (t) => t.deleteRow(1), "a|b\n"],
+    ["the first column goes", "[a|b ]c|d", (t) => t.deleteColumn(0), "b\n"],
+    ["a column comes into it", "[a|b]", (t) => t.insertColumn(1, { value: "N" }), "a|N|b"],
+  ])("covers no other cells when %s", (_, text, step, expected) => {
+    const [start, end] = [text.indexOf("["), text.indexOf("]") - 1];
+    for (const [anchor, head] of [
+      [start, end],
+      [end, start],
+    ] as const) {
+      const { store, table } = wholeTable(parse(text.replace(/[[\]]/g, "")));
+      const range = [{ anchor: byteOffset(anchor), head: byteOffset(head) }] as const;
+      store.dispatch(DocumentActions.setSelection([...range]));
+      step(table);
+      const check = () => {
+        const { selection, pieceTable } = store.getSnapshot();
+        const { anchor: from, head: to } = selection.ranges[0];
+        const [low, high] = anchor < head ? [from, to] : [to, from];
+        expect(high).toBeGreaterThanOrEqual(low);
+        expect(show(getText(pieceTable, low, high))).toBe(expected);
+      };
+      check();
+      store.dispatch(DocumentActions.undo());
+      expect(store.getSnapshot().selection.ranges[0]).toEqual(range[0]);
+      store.dispatch(DocumentActions.redo());
+      check();
+    }
   });
 
   it("does not stop inside a character or an escape", () => {

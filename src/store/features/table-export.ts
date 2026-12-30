@@ -3,7 +3,12 @@
 import { byteOffset } from "../../types/branded.js";
 import type { DocumentState } from "../../types/state.js";
 import type { ColumnRef, RowRef } from "../../types/table.js";
-import { CELL_DELIMITER, decodeCell, TableFormatError } from "../core/cell-format.js";
+import {
+  canonicalFormProblem,
+  CELL_DELIMITER,
+  decodeCell,
+  TableFormatError,
+} from "../core/cell-format.js";
 import { contentDecoder, textEncoder } from "../core/encoding.js";
 import { findLineAtPosition } from "../core/line-index-query.js";
 import { getBytes } from "../core/piece-table.js";
@@ -46,7 +51,8 @@ const PIECE_BYTES = 1 << 16;
  * @throws TypeError when `state` is not from a store with `table`
  * @throws RangeError when a chunk is not loaded and `loadChunk` is missing or returns
  * other bytes than declared
- * @throws TableFormatError when a loaded row is not in the canonical form
+ * @throws TableFormatError when a row is not in the canonical form, whether it was loaded
+ * or comes from `loadChunk`
  *
  * @example
  * ```ts
@@ -82,11 +88,6 @@ export async function* exportTable(
   /** One row of the file, for the row named `row` with the text `line`. */
   const writeRow = (line: string, row: RowRef): string => {
     const cells = line.split(CELL_DELIMITER);
-    if (cells.length !== columns.length) {
-      throw new TableFormatError(
-        `row ${String(row)} has ${cells.length} cells; expected ${columns.length}`,
-      );
-    }
     let text = "";
     for (let i = 0; i < cells.length; i++) {
       let value = decodeCell(cells[i]!);
@@ -107,6 +108,12 @@ export async function* exportTable(
         byteOffset(start),
         byteOffset(lineStart(from, line + until)),
       );
+      // Decoding would replace bytes that are not UTF-8 without a trace.
+      const found = canonicalFormProblem(bytes, columns.length);
+      if (found !== null) {
+        const row = rowAfter(first, done + found.row);
+        throw new TableFormatError(`row ${String(row)} is not valid: ${found.problem}`);
+      }
       const lines = contentDecoder.decode(bytes).split("\n");
       let piece = "";
       for (let i = 0; done < until; i++, done++) {

@@ -22,6 +22,7 @@ import { IntervalIndex, type Interval } from "./interval-index.js";
 
 import { PersistentMap } from "./persistent-map.js";
 import { partitionPoint } from "./binary-search.js";
+import { pieceKey } from "./chunk-anchor.js";
 import { resolvePieceIdentity } from "./piece-identity-index.js";
 
 import type { PieceNode, PieceTableState } from "../../types/state.js";
@@ -756,6 +757,12 @@ export interface AttentionEnds {
   readonly id: AttentionID;
   readonly start: number | null;
   readonly end: number | null;
+  /**
+   * Placement keys of the pieces that the ends are on. Where chunks are missing, they
+   * tell which of those are before an end. A null end has key 0, which means nothing.
+   */
+  readonly startKey: number;
+  readonly endKey: number;
 }
 
 /**
@@ -773,7 +780,7 @@ export function attentionEndsTouched(
 ): readonly AttentionEnds[] {
   if (state.attentions.size === 0) return [];
   const idsByPiece = buildAttentionIDsByPiece(state);
-  const pieces = new Map<PieceID, PieceOffsetEntry>();
+  const pieces = new Map<PieceID, PieceOffsetEntry & { readonly key: number }>();
   const ids = new Set<AttentionID>();
   /** The first of the ranges [from, to) that ends at or after `offset`. */
   const reaching = (offset: number, from: number, to: number) =>
@@ -789,7 +796,7 @@ export function attentionEndsTouched(
     visit(node.left, base, from, starting(offset, from, to));
     const found = idsByPiece.get(node.id);
     if (found !== undefined && reaching(offset, from, to) < starting(end, from, to)) {
-      pieces.set(node.id, { offset, length: node.length });
+      pieces.set(node.id, { offset, length: node.length, key: pieceKey(node) });
       for (const id of found.keys()) ids.add(id);
     }
     visit(node.right, end, reaching(end, from, to), to);
@@ -801,6 +808,8 @@ export function attentionEndsTouched(
       id,
       start: resolvePointWithIndex(pieces, start),
       end: resolvePointWithIndex(pieces, end),
+      startKey: pieces.get(start.pieceID)?.key ?? 0,
+      endKey: pieces.get(end.pieceID)?.key ?? 0,
     };
   });
 }
@@ -823,16 +832,21 @@ function isPointAt(root: PieceNode, point: AttentionPoint, offset: number): bool
 export interface PlacedEnds extends AttentionEnds {
   readonly startFollows: boolean;
   readonly endFollows: boolean;
+  /** Whether a chunk is missing at each end, so that its side has to be the right one. */
+  readonly startAtGap: boolean;
+  readonly endAtGap: boolean;
+  /** Whether a chunk is missing between ends at one offset. It goes between them. */
+  readonly holdsGap: boolean;
 }
 
 /**
  * Put ends of attentions at the offsets in `placed`. An end that is there already
- * keeps its point. Another one stays with the text before the offset unless `placed`
+ * keeps its point, unless that is on the wrong side of a missing chunk. Another one stays with the text before the offset unless `placed`
  * says that it follows, so that text which comes in there later goes after it.
  *
- * Ends that meet get one point, also when only one of them is in `placed`. Text or a
- * chunk that comes in between two points at one offset could put the end before the
- * start.
+ * Ends that meet get one point, also when only one of them is in `placed`, unless they
+ * hold a gap. Text or a chunk that comes in between two points at one offset could put
+ * the end before the start.
  */
 export function placeAttentionEnds(
   state: AttentionLayerState,
@@ -840,8 +854,16 @@ export function placeAttentionEnds(
   placed: readonly PlacedEnds[],
 ): AttentionLayerState {
   if (root === null) return state;
-  const place = (point: AttentionPoint, offset: number | null, follows: boolean) => {
-    if (offset === null || isPointAt(root, point, offset)) return point;
+  const place = (
+    point: AttentionPoint,
+    offset: number | null,
+    follows: boolean,
+    atGap: boolean,
+  ) => {
+    if (offset === null) return point;
+    // A chunk goes between pieces, so a point next to it is at the start or end of one.
+    const isOnSide = !atGap || (point.boundary === 0) === follows;
+    if (isOnSide && isPointAt(root, point, offset)) return point;
     if (follows || offset === 0) return createPoint(root, byteOffset(offset))!;
     const { node, pieceStartOffset } = findPieceAtPosition(root, byteOffset(offset - 1))!;
     return freezeAttentionPoint({ pieceID: node.id, boundary: offset - pieceStartOffset });
@@ -850,11 +872,12 @@ export function placeAttentionEnds(
   const moved: AttentionID[] = [];
   for (const ends of placed) {
     const attention = state.attentions.get(ends.id)!;
-    let start = place(attention.start, ends.start, ends.startFollows);
-    let end = place(attention.end, ends.end, ends.endFollows);
+    let start = place(attention.start, ends.start, ends.startFollows, ends.startAtGap);
+    let end = place(attention.end, ends.end, ends.endFollows, ends.endAtGap);
     const at = ends.start ?? ends.end;
     if (
       at !== null &&
+      !ends.holdsGap &&
       start.pieceID !== end.pieceID &&
       isPointAt(root, start, at) &&
       isPointAt(root, end, at)

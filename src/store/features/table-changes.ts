@@ -159,11 +159,14 @@ interface CellTextEdit {
  */
 type EditedPart = "cell" | "rows" | "cells-before" | "cells-after";
 
+/** What is only known once the text is in place. */
+type GapSides = Pick<PlacedEnds, "startAtGap" | "endAtGap" | "holdsGap">;
+
 /**
  * Where the ends of an attention go. An end can leave its row for the cell on the other
  * side of the row break next to it. Its offset is then still on this side of the break.
  */
-interface MovedEnds extends PlacedEnds {
+interface MovedEnds extends Omit<PlacedEnds, keyof GapSides> {
   readonly startLeavesRow: boolean;
   readonly endLeavesRow: boolean;
 }
@@ -178,27 +181,33 @@ interface MovedEnds extends PlacedEnds {
  * in that cell. An end in cells that go away moves to the cells that stay, which can be
  * those of the row after the start or before the end.
  *
+ * Where a chunk is missing, an end also stays on its side of the gap.
+ *
  * `start` and `end` are null when they are not in the edit.
  */
 function placeEnds(
-  { pieceTable }: DocumentState,
-  { start: from, end: to, bytes, part }: EndsEdit,
+  state: DocumentState,
+  { start: from, end: to, bytes, key, part }: CellTextEdit,
   start: number | null,
   end: number | null,
-): Omit<MovedEnds, "id"> {
+  { startKey, endKey }: Pick<AttentionEnds, "startKey" | "endKey">,
+): Omit<MovedEnds, keyof GapSides | "id" | "startKey" | "endKey"> {
+  const { pieceTable } = state;
   const after = from + bytes.length;
   const isRemoval = from < to;
   const isBreak = (offset: number, ...breaks: number[]) =>
     offset < 0 || breaks.includes(getRawByte(pieceTable, byteOffset(offset)));
   const atRowStart = isBreak(from - 1, LF);
-  const isRange = start !== end;
+  const isRange = start !== end || !chunksLoadedBetween(state, startKey, endKey);
   const isEmptyCell = () => isBreak(from - 1, US, LF) && isBreak(from, US, LF);
 
   let newStart = start === null ? null : after;
   const startStays = start === from && isEmptyCell();
   if (
     (part === "cell" && start === from) ||
-    (part === "cells-after" && start !== null && (!isRange || startStays))
+    (part === "cells-after" && start !== null && (!isRange || startStays)) ||
+    // The edit is behind a gap that the start is in front of.
+    (start === from && !chunksLoadedBetween(state, startKey, key))
   ) {
     newStart = from;
   }
@@ -216,6 +225,8 @@ function placeEnds(
     if (from < end && end < to) newEnd = from - 1;
     else if (from === to && isEmptyCell()) newEnd = after;
   }
+  // The edit is in front of a gap that the end is behind.
+  if (end === to && !chunksLoadedBetween(state, key, endKey)) newEnd = after;
 
   // The end of whole rows, with their last LF, is not in a cell.
   const endLeavesRow =
@@ -242,42 +253,82 @@ function placeEnds(
   };
 }
 
-/** Take the ends that leave their row across the row break. `next` has the new text. */
+/**
+ * Take the ends that leave their row across the row break, and tie each to the text on
+ * its side of a gap. `next` has the new text.
+ *
+ * An end can only be tied to text that is there. When none is left on its side, or a
+ * chunk is missing on both sides of a row that went, it ends up on the other side of a
+ * gap.
+ */
 function leaveRows(next: DocumentState, ends: MovedEnds): PlacedEnds {
   const { pieceTable } = next;
-  const { id, startLeavesRow, endLeavesRow } = ends;
-  if (!startLeavesRow && !endLeavesRow) return ends;
+  const { root, totalLength } = pieceTable;
+  const { id, startKey, endKey, startLeavesRow } = ends;
+  const isGap = (from: number, to: number) => !chunksLoadedBetween(next, from, to);
+  const isGapAt = (offset: number | null): offset is number =>
+    pieceTable.chunked &&
+    offset !== null &&
+    offset > 0 &&
+    offset < totalLength &&
+    isGap(byteKey(root, offset - 1), byteKey(root, offset));
+  // Rows of a chunk that is missing in front of the end are in the attention.
+  const endLeavesRow =
+    ends.endLeavesRow &&
+    !(ends.end! > 0 && pieceTable.chunked && isGap(byteKey(root, ends.end! - 1), endKey));
   const start = startLeavesRow ? ends.start! + 1 : ends.start;
   const end = endLeavesRow ? ends.end! - 1 : ends.end;
   const isRowStart = (offset: number) =>
     offset === 0 || getRawByte(pieceTable, byteOffset(offset - 1)) === LF;
-  if (start !== null && end !== null && start >= end) {
+  const holdsGap = start !== null && start === end && isGap(startKey, endKey);
+  if (
+    (startLeavesRow || endLeavesRow) &&
+    !holdsGap &&
+    start !== null &&
+    end !== null &&
+    start >= end
+  ) {
     // Only row breaks are left between the ends.
     const at = startLeavesRow ? start - 1 : end;
     const follows = isRowStart(at);
-    return { id, start: at, end: at, startFollows: follows, endFollows: follows };
+    return {
+      id,
+      start: at,
+      end: at,
+      startKey,
+      endKey,
+      startFollows: follows,
+      endFollows: follows,
+      startAtGap: false,
+      endAtGap: false,
+      holdsGap,
+    };
   }
+  const startAtGap = isGapAt(start);
+  const endAtGap = isGapAt(end);
   return {
     id,
+    startKey,
+    endKey,
+    holdsGap,
+    // Rows of a missing chunk come after the start and before the end.
     start,
+    startAtGap,
+    startFollows: startAtGap
+      ? !isGap(startKey, byteKey(root, start))
+      : startLeavesRow || ends.startFollows,
     end,
-    // Rows of a missing chunk come after the start.
-    startFollows: startLeavesRow
-      ? chunksLoadedBetween(
-          next,
-          byteKey(pieceTable.root, start! - 1),
-          byteKey(pieceTable.root, start!),
-        )
-      : ends.startFollows,
-    endFollows: endLeavesRow ? isRowStart(end!) : ends.endFollows,
+    endAtGap,
+    endFollows: endAtGap
+      ? isGap(byteKey(root, end - 1), endKey)
+      : endLeavesRow
+        ? isRowStart(end!)
+        : ends.endFollows,
   };
 }
 
-/** What an edit does to attentions. */
-type EndsEdit = Omit<CellTextEdit, "key">;
-
 /** Item `i` is how far the edits before edit `i` move what follows them. */
-function shiftsOf(edits: readonly EndsEdit[]): readonly number[] {
+function shiftsOf(edits: readonly CellTextEdit[]): readonly number[] {
   const shifts = [0];
   for (const { start, end, bytes } of edits) {
     shifts.push(shifts.at(-1)! + bytes.length - (end - start));
@@ -294,13 +345,13 @@ function shiftsOf(edits: readonly EndsEdit[]): readonly number[] {
  */
 function moveEnds(
   state: DocumentState,
-  edits: readonly EndsEdit[],
+  edits: readonly CellTextEdit[],
   ends: readonly AttentionEnds[],
   shiftAt: (offset: number, count: number) => number,
 ): readonly MovedEnds[] {
   const editsUpTo = (offset: number) =>
     partitionPoint(edits.length, (i) => edits[i]!.start <= offset);
-  return ends.map(({ id, ...ends }) => {
+  return ends.map((ends) => {
     let { start, end } = ends;
     let startFollows = false;
     let endFollows = false;
@@ -325,7 +376,7 @@ function moveEnds(
       const movesStart = isIn(start);
       const movesEnd = isIn(end);
       if (!movesStart && !movesEnd) continue;
-      const placed = placeEnds(state, edit, movesStart ? start : null, movesEnd ? end : null);
+      const placed = placeEnds(state, edit, movesStart ? start : null, movesEnd ? end : null, ends);
       if (movesStart) {
         ({ start, startFollows } = placed);
         startLeavesRow ||= placed.startLeavesRow;
@@ -338,7 +389,7 @@ function moveEnds(
       }
     }
     return {
-      id,
+      ...ends,
       start: start === null ? null : start + shiftAt(ends.start!, startEdits),
       end: end === null ? null : end + shiftAt(ends.end!, endEdits),
       startFollows,
@@ -713,7 +764,7 @@ class RowMarks {
   readonly #ends: readonly AttentionEnds[];
   /** The lines that ends are in, in ascending order. */
   readonly #lines: readonly number[];
-  readonly #edits: EndsEdit[] = [];
+  readonly #edits: CellTextEdit[] = [];
   /** How many of the edits are in earlier lines, for each of the lines with edits. */
   readonly #firstEdit = new Map<number, number>();
   readonly #isMarked: ReadonlySet<number>;
@@ -748,7 +799,7 @@ class RowMarks {
   }
 
   /** Add an edit of `line`. Edits come in the order of the text. */
-  add(line: number, edit: EndsEdit): void {
+  add(line: number, edit: CellTextEdit): void {
     if (!this.#isMarked.has(line)) return;
     if (!this.#firstEdit.has(line)) this.#firstEdit.set(line, this.#edits.length);
     this.#edits.push(edit);
@@ -811,7 +862,7 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
           for (const edit of rowEdits(state, row, gaps, before, (columns) =>
             columns.map((column) => startCell(fileRows(ref), ref, column)),
           )) {
-            marks.add(marked, edit);
+            marks.add(marked, { ...edit, key });
           }
         }
         continue;
@@ -832,8 +883,9 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
             return value === undefined ? startCell(rows, ref, column) : textEncoder.encode(value);
           });
         })) {
-          edits.push({ ...edit, key });
-          marks.add(line + i, edit);
+          const keyed = { ...edit, key };
+          edits.push(keyed);
+          marks.add(line + i, keyed);
           delta += edit.bytes.length - (edit.end - edit.start);
         }
         deltas.set(key, (deltas.get(key) ?? 0) + delta);
