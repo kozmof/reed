@@ -295,8 +295,6 @@ describe("Diff Algorithm", () => {
     });
 
     it("charToByteOffset / byteToCharOffset round-trips over a lone high surrogate", () => {
-      // Ensures the byte-map built during computeSetValueActions is consistent with
-      // the piece-table offset helpers for the same lone-surrogate encoding.
       const loneHighSurrogate = "\uD800";
       const str = `abc${loneHighSurrogate}xyz`;
       // char index 4 = 'x', one position past the lone surrogate
@@ -307,7 +305,7 @@ describe("Diff Algorithm", () => {
     });
   });
 
-  describe("Unicode in buildCharToByteMap (Myers diff path)", () => {
+  describe("Unicode byte offsets in diff actions", () => {
     it("should handle 2-byte UTF-8 characters (Latin extended)", () => {
       // 'é' = U+00E9 is a 2-byte UTF-8 character (0x80 <= c < 0x800)
       const actions = computeSetValueActions("café", "caféè");

@@ -64,7 +64,7 @@ export function setValue(
   if (options?.strategy === "diff") return setValueWithDiff(state, newContent);
   return $proveCtx(
     $beginCost("O(n)"),
-    applyDocumentActions(state, computeSetValueActionsFromState(state.pieceTable, newContent)),
+    applyDocumentActions(state, computeSetValueActionsFromState(state, newContent)),
   );
 }
 
@@ -110,20 +110,22 @@ export function setValueWithDiff(
  * Compute the optimized REPLACE actions needed to transform a piece table to new content.
  * O(n), comparing piece bytes with bounded temporary encoding buffers.
  *
- * @param pieceTable - Current piece table state
+ * @param state - Pass the full state when the store normalizes inserted line endings.
  * @param newContent - The desired new content
  * @returns Array of DocumentActions to apply
  */
 export function computeSetValueActionsFromState(
-  pieceTable: PieceTableState,
+  state: PieceTableState | DocumentState,
   newContent: string,
 ): LinearCost<DocumentAction[]> {
+  const pieceTable = "pieceTable" in state ? state.pieceTable : state;
   // Check for a no-op first, for every document. The decoded comparison runs
   // natively and stops at the first differing block, so it is far cheaper than
   // the byte-level scan below. It also preserves decoded-value no-ops where raw
   // bytes differ: malformed chunk bytes, and a leading BOM the decoder strips.
   if (hasValue(pieceTable, newContent)) return $proveCtx($beginCost("O(n)"), []);
-  return $proveCtx($beginCost("O(n)"), streamingReplacement(pieceTable, newContent));
+  const normalize = "metadata" in state && state.metadata.normalizeInsertedLineEndings;
+  return $proveCtx($beginCost("O(n)"), streamingReplacement(pieceTable, newContent, normalize));
 }
 
 /**
@@ -153,10 +155,13 @@ export function computeSetValueActionsFromStateWithDiff(
     residentStartIsFileStart(pieceTable) &&
     !newContent.startsWith("\uFEFF");
   const target = keepBOM ? "\uFEFF" + newContent : newContent;
-  // A malformed sequence can occupy fewer bytes than its decoded replacement.
-  if (!exact) return $proveCtx($beginCost("O(n^2)"), streamingReplacement(pieceTable, target));
-
   const metadata = "pieceTable" in state ? state.metadata : undefined;
+  // A malformed sequence can occupy fewer bytes than its decoded replacement.
+  if (!exact)
+    return $proveCtx(
+      $beginCost("O(n^2)"),
+      streamingReplacement(pieceTable, target, metadata?.normalizeInsertedLineEndings),
+    );
   return computeSetValueActions(
     text,
     target,

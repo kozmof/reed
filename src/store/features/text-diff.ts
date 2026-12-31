@@ -10,7 +10,7 @@
 import type { DocumentAction } from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { DocumentActions } from "./actions.js";
-import { normalizeLineEndings, utf8ByteLength } from "../core/encoding.js";
+import { normalizeLineEndings, splitsCRLF, utf8ByteLength } from "../core/encoding.js";
 import { charToByteOffset } from "../core/piece-table-offset-convert.js";
 import { $beginCost, $proveCtx, type LinearCost, type QuadCost } from "../../types/cost-doc.js";
 
@@ -443,73 +443,64 @@ export function computeSetValueActions(
   if (containsSurrogateCodeUnit(oldContent) || containsSurrogateCodeUnit(newContent)) {
     return $proveCtx(
       $beginCost("O(n^2)"),
-      computeSetValueActionsOptimized(oldContent, newContent) as DocumentAction[],
+      singleReplacement(oldContent, newContent, lineEnding !== undefined) as DocumentAction[],
     );
   }
 
   const diffResult = diff(oldContent, newContent);
   const actions: DocumentAction[] = [];
 
-  // Collect operations at their original UTF-16 offsets. Track the byte
-  // offset changes when applying them in document order below.
-  interface PendingOp {
-    type: "insert" | "delete";
-    position: number; // UTF-16 offset in the original content.
-    text: string;
-  }
+  const edits =
+    lineEnding !== undefined && diffResult.edits.some((edit) => splitsCRLF(newContent, edit.newPos))
+      ? wholeLineEndings(diffResult.edits, oldContent, newContent)
+      : diffResult.edits;
 
-  const ops: PendingOp[] = [];
-
-  for (const edit of diffResult.edits) {
+  // Walk the bytes of the result in order. A deletion leaves the cursor in
+  // place, while an insertion advances it by what the reducer actually writes.
+  let cursor = 0;
+  for (const edit of edits) {
     if (edit.type === "delete") {
-      ops.push({
-        type: "delete",
-        position: edit.oldPos,
-        text: edit.text,
-      });
-    } else if (edit.type === "insert") {
-      ops.push({
-        type: "insert",
-        position: edit.oldPos,
-        text: edit.text,
-      });
-    }
-  }
-
-  // Retain offsets only for edit boundaries, not every character in the document.
-  const positions = [...new Set(ops.map((op) => op.position))].sort((a, b) => a - b);
-  const charToByteMap = new Map<number, number>();
-  let previousPosition = 0;
-  let bytes = 0;
-  for (const position of positions) {
-    bytes += utf8ByteLength(oldContent.slice(previousPosition, position));
-    charToByteMap.set(position, bytes);
-    previousPosition = position;
-  }
-
-  // Process operations, adjusting byte positions as earlier edits change the document.
-  let byteOffsetDelta = 0;
-
-  for (const op of ops) {
-    // Convert string position to byte position using the pre-built map (O(1))
-    const bytePos = charToByteMap.get(op.position)! + byteOffsetDelta;
-
-    if (op.type === "delete") {
-      const deleteByteLen = utf8ByteLength(op.text);
       actions.push(
-        DocumentActions.delete(byteOffset(bytePos), byteOffset(bytePos + deleteByteLen)),
+        DocumentActions.delete(byteOffset(cursor), byteOffset(cursor + utf8ByteLength(edit.text))),
       );
-      byteOffsetDelta -= deleteByteLen;
-    } else if (op.type === "insert") {
-      actions.push(DocumentActions.insert(byteOffset(bytePos), op.text));
-      // Positions of subsequent actions account for the bytes the reducer inserts.
-      byteOffsetDelta += utf8ByteLength(
-        lineEnding === undefined ? op.text : normalizeLineEndings(op.text, lineEnding),
+    } else if (edit.type === "insert") {
+      actions.push(DocumentActions.insert(byteOffset(cursor), edit.text));
+      cursor += utf8ByteLength(
+        lineEnding === undefined ? edit.text : normalizeLineEndings(edit.text, lineEnding),
       );
+    } else {
+      cursor += utf8ByteLength(edit.text);
     }
   }
-
   return $proveCtx($beginCost("O(n^2)"), actions);
+}
+
+/**
+ * Keep unchanged runs between edits, trimming any half of a target CRLF
+ * from their edges so the reducer normalizes the pair in a single insert.
+ */
+function* wholeLineEndings(
+  edits: readonly DiffEdit[],
+  oldText: string,
+  newText: string,
+): Generator<Pick<DiffEdit, "type" | "text">> {
+  let oldStart = 0;
+  let newStart = 0;
+  for (const { type, text, oldPos, newPos } of edits) {
+    if (type !== "equal") continue;
+    const start = splitsCRLF(newText, newPos) ? 1 : 0;
+    const end = text.length - (splitsCRLF(newText, newPos + text.length) ? 1 : 0);
+    if (start >= end) continue;
+    if (oldStart < oldPos + start)
+      yield { type: "delete", text: oldText.slice(oldStart, oldPos + start) };
+    if (newStart < newPos + start)
+      yield { type: "insert", text: newText.slice(newStart, newPos + start) };
+    yield { type, text: text.slice(start, end) };
+    oldStart = oldPos + end;
+    newStart = newPos + end;
+  }
+  if (oldStart < oldText.length) yield { type: "delete", text: oldText.slice(oldStart) };
+  if (newStart < newText.length) yield { type: "insert", text: newText.slice(newStart) };
 }
 
 /**
@@ -553,6 +544,14 @@ function containsSurrogateCodeUnit(text: string): boolean {
 export function computeSetValueActionsOptimized(
   oldContent: string,
   newContent: string,
+): LinearCost<DocumentAction[]> {
+  return singleReplacement(oldContent, newContent, false);
+}
+
+function singleReplacement(
+  oldContent: string,
+  newContent: string,
+  normalize: boolean,
 ): LinearCost<DocumentAction[]> {
   if (oldContent === newContent) {
     return $proveCtx($beginCost("O(n)"), []);
@@ -601,6 +600,12 @@ export function computeSetValueActionsOptimized(
     isHighSurrogate(newContent.charCodeAt(newEnd - 1)) &&
     isLowSurrogate(newContent.charCodeAt(newEnd))
   ) {
+    newEnd++;
+  }
+
+  if (normalize && splitsCRLF(newContent, start)) start--;
+  if (normalize && splitsCRLF(newContent, newEnd)) {
+    oldEnd++;
     newEnd++;
   }
 

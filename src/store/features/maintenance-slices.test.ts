@@ -25,6 +25,80 @@ function flush(callbacks: Array<IdleRequestCallback>): void {
     expect(++iterations).toBeLessThan(500);
   }
 }
+describe("transactional reconciliation", () => {
+  it.each(["rollbackTransaction", "emergencyReset"] as const)(
+    "resumes idle work after %s and never exposes discarded edits",
+    async (restore) => {
+      vi.useFakeTimers();
+      vi.stubGlobal("requestIdleCallback", undefined);
+      const store = createDocumentStore({ content: "a\nb" });
+      store.dispatch(DocumentActions.insert(byteOffset(0), "saved\n"));
+      const pending = store.whenReconciled();
+      store.beginTransaction();
+      store.beginTransaction();
+      store.dispatch(DocumentActions.insert(byteOffset(0), "discard\n"));
+      store.reconcileNow();
+      store.commitTransaction();
+      store[restore]();
+      await vi.runAllTimersAsync();
+      expect(store.getSnapshot().lineIndex.rebuildPending).toBe(false);
+      expect(await pending).toBe(store.getSnapshot());
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("saved\na\nb");
+      store.dispose();
+    },
+  );
+
+  it.each(["none", "sync", "idle"] as const)(
+    "waits for the outer commit in %s mode",
+    async (reconcileMode) => {
+      const store = createDocumentStore({ reconcileMode });
+      store.beginTransaction();
+      const waiting = store.whenReconciled();
+      store.dispatch(DocumentActions.insert(byteOffset(0), "first\nsecond"));
+      store.commitTransaction();
+      const eager = await waiting;
+      expect(eager).toBe(store.getSnapshot());
+      expect(eager.lineIndex.rebuildPending).toBe(false);
+      store.dispose();
+    },
+  );
+
+  it("rejects pending and direct requests if custom scheduling fails", async () => {
+    const failure = new Error("scheduler failed");
+    const error = vi.fn();
+    const store = createDocumentStore({
+      logger: { error },
+      scheduler: {
+        schedule() {
+          throw failure;
+        },
+        cancel() {},
+        runNow() {},
+        isRunning: false,
+      },
+    });
+    store.beginTransaction();
+    store.dispatch(DocumentActions.insert(byteOffset(0), "a\nb"));
+    const waiting = store.whenReconciled();
+    store.commitTransaction();
+    await expect(waiting).rejects.toBe(failure);
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/scheduler/i), failure);
+    await expect(store.whenReconciled()).rejects.toBe(failure);
+    expect(getValue(store.getEagerSnapshot().pieceTable)).toBe("a\nb");
+    store.dispose();
+  });
+
+  it("rejects deferred waiters on disposal even after in-transaction reconciliation", async () => {
+    const store = createDocumentStore();
+    store.dispatch(DocumentActions.insert(byteOffset(0), "a\nb"));
+    const waiting = store.whenReconciled();
+    store.beginTransaction();
+    store.getEagerSnapshot();
+    store.dispose();
+    await expect(waiting).rejects.toThrow(/disposed/);
+  });
+});
+
 describe("idle maintenance slices", () => {
   it("yields, discards stale work, and resolves waiters only on a complete current index", async () => {
     const callbacks = idleQueue();

@@ -3,6 +3,7 @@
  * Unit tests for reducer, state factories, action creators, and invariants.
  */
 
+import { getValue } from "../core/piece-table.js";
 import { planFixedChunks } from "../core/chunk-layout.js";
 import { describe, it, expect, vi } from "vitest";
 import {
@@ -148,7 +149,29 @@ describe("State Factories", () => {
     });
   });
 
-  describe("assertValidDocumentStoreConfig validation throws", () => {
+  describe("document store configuration", () => {
+    it("treats explicit undefined from JavaScript callers like an omitted option", () => {
+      const options = {
+        historyLimit: undefined,
+        undoGroupTimeout: undefined,
+        historyEvictionPolicy: undefined,
+        maxDirtyRanges: undefined,
+        totalFileSize: undefined,
+      };
+      for (const content of [undefined, "a\nb"]) {
+        const doc = createDocumentStore({ ...options, content } as object);
+        const state = doc.getSnapshot();
+        expect(getValue(state.pieceTable)).toBe(content ?? "");
+        expect(state.lineIndex.maxDirtyRanges).toBe(32);
+        expect(state.history).toMatchObject({
+          limit: 1000,
+          coalesceTimeout: 0,
+          evictionPolicy: "pin-bounded",
+        });
+        doc.dispose();
+      }
+    });
+
     it("throws for chunkSize, which 7.0.0 removed", () => {
       for (const chunkSize of [0, 64]) {
         expect(() => createInitialState({ chunkSize } as object)).toThrow("pass chunked: true");

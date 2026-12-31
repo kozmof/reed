@@ -17,6 +17,7 @@ import type { DocumentState, ReedLogger } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore, Unsubscribe } from "../../types/store.js";
 import { knownChunkCount } from "../core/chunk-layout.js";
 import { describeChunkGeometry, isChunkByteLengthValid } from "../core/piece-table.js";
+import { createChunkFetcher } from "./chunk-fetcher.js";
 import { DocumentActions } from "./actions.js";
 import {
   chunkHoldReason,
@@ -536,7 +537,7 @@ export function createChunkManager(
   const maxLoadedBytes = config.maxLoadedBytes;
   const overLimit = (state: DocumentState): boolean =>
     exceedsChunkLimits(state, maxLoadedChunks, maxLoadedBytes);
-  const fetchStrategy = config.fetchStrategy ?? "parallel";
+  const fetchChunk = createChunkFetcher(loader, config.fetchStrategy ?? "parallel");
   const logger = config.logger;
 
   // In-flight fetch promises keyed by chunk index.
@@ -631,9 +632,6 @@ export function createChunkManager(
   // have, and then releases them. Other passes do not, just as they would
   // not protect a chunk loaded with no transaction open.
   let deferredProtected = new Set<number>();
-
-  // When fetchStrategy is 'queue', serialise fetches through this promise chain.
-  let fetchQueue: Promise<void> = Promise.resolve();
 
   // Disposed flag: prevents dispatches after dispose().
   let disposed = false;
@@ -1048,66 +1046,6 @@ export function createChunkManager(
   // ── Core fetch ────────────────────────────────────────────────────────────
 
   /**
-   * Call the loader for `chunkIndex`, settling as soon as `signal` aborts,
-   * even when the loader ignores it, so a canceled fetch never keeps a call
-   * or its holds pending. `idle` is called once the loader call itself has
-   * settled, or at once when `signal` has already aborted and it makes none.
-   */
-  function loadAbortable(
-    chunkIndex: number,
-    signal: AbortSignal,
-    idle: () => void,
-  ): Promise<Uint8Array> {
-    return new Promise<Uint8Array>((resolve, reject) => {
-      if (signal.aborted) {
-        idle();
-        reject(signal.reason);
-        return;
-      }
-      const onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-      new Promise<Uint8Array>((load) => load(loader.loadChunk(chunkIndex, signal)))
-        .then(resolve, reject)
-        .finally(() => {
-          signal.removeEventListener("abort", onAbort);
-          idle();
-        });
-    });
-  }
-
-  /**
-   * Start `fetch` as the fetch strategy allows. Under 'queue', it starts once
-   * the fetch queued before it is idle: its loader call has settled, which
-   * can be after that fetch settled on cancellation, so loader calls never
-   * overlap. `fetch` calls `idle` once its loader call has settled, or once
-   * it knows it makes none. A fetch canceled while it waits settles at once
-   * with `canceled`, and keeps its place until the one before it is idle.
-   */
-  function scheduleFetch<T>(
-    signal: AbortSignal,
-    canceled: T,
-    fetch: (idle: () => void) => Promise<T>,
-  ): Promise<T> {
-    if (fetchStrategy === "parallel") return fetch(() => {});
-    const previous = fetchQueue;
-    let idle!: () => void;
-    fetchQueue = new Promise<void>((resolve) => {
-      idle = resolve;
-    });
-    return new Promise<T>((resolve, reject) => {
-      const onAbort = () => resolve(canceled);
-      // An abort listener never fires for a signal already aborted, such as
-      // when ensureLoadedMany's worker reaches a chunk canceled while queued.
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-      void previous.then(() => {
-        signal.removeEventListener("abort", onAbort);
-        fetch(idle).then(resolve, reject);
-      });
-    });
-  }
-
-  /**
    * Throw when the bytes the loader returned for `chunkIndex` are empty or
    * contradict the declared file geometry. Otherwise the reducer drops the
    * load and the retention check after dispatch reports a misleading error.
@@ -1214,31 +1152,19 @@ export function createChunkManager(
     const abortController = new AbortController();
     abortControllers.set(chunkIndex, abortController);
 
-    const fetch = async (idle: () => void): Promise<void> => {
-      if (disposed || abortController.signal.aborted) {
-        idle();
-        return;
-      }
-      return loadAbortable(chunkIndex, abortController.signal, idle)
-        .then((data) => {
-          if (disposed || abortController.signal.aborted) return;
-          const failures = commitLoads([{ chunkIndex, data }], false, new Set([chunkIndex]));
-          if (failures.has(chunkIndex)) throw failures.get(chunkIndex);
-        })
-        .catch((error: unknown) => {
-          // Manager-owned cancellation settles pending calls without loading.
-          if (abortController.signal.aborted) return;
-          throw error;
-        });
-    };
-
-    // Clean up even when cancellation prevents a queued fetch from starting.
-    const promise = scheduleFetch(abortController.signal, undefined, fetch).finally(() => {
-      if (inFlight.get(chunkIndex) === promise) inFlight.delete(chunkIndex);
-      if (abortControllers.get(chunkIndex) === abortController) {
-        abortControllers.delete(chunkIndex);
-      }
-    });
+    const { signal } = abortController;
+    const promise = fetchChunk(chunkIndex, signal)
+      .then((data) => {
+        if (data === null || disposed || signal.aborted) return;
+        const failures = commitLoads([{ chunkIndex, data }], false, new Set([chunkIndex]));
+        if (failures.has(chunkIndex)) throw failures.get(chunkIndex);
+      })
+      .finally(() => {
+        if (inFlight.get(chunkIndex) === promise) inFlight.delete(chunkIndex);
+        if (abortControllers.get(chunkIndex) === abortController) {
+          abortControllers.delete(chunkIndex);
+        }
+      });
     return promise;
   }
 
@@ -1309,7 +1235,7 @@ export function createChunkManager(
     // failure does not release chunks a fetch still loading would then
     // evict, and settle only then, with the first failure if any, so the
     // call is pending exactly while it holds chunks. A canceled fetch settles
-    // at once (see `loadAbortable`), so a hung loader keeps the call pending
+    // at once (see `createChunkFetcher`), so a hung loader keeps the call pending
     // only until its chunk is canceled or the manager disposed. Once
     // released, the chunks are offered for eviction again: the passes their
     // loads ran could not evict them, and may have left the cache over the
@@ -1340,29 +1266,6 @@ export function createChunkManager(
       controllers.set(chunkIndex, controller);
       abortControllers.set(chunkIndex, controller);
     }
-
-    const fetchOne = (
-      chunkIndex: number,
-      controller: AbortController,
-    ): Promise<Uint8Array | null> => {
-      const fetch = async (idle: () => void): Promise<Uint8Array | null> => {
-        if (disposed || controller.signal.aborted) {
-          idle();
-          return null;
-        }
-        // The commit checks the bytes, against the document as it is then.
-        try {
-          const data = await loadAbortable(chunkIndex, controller.signal, idle);
-          if (disposed || controller.signal.aborted) return null;
-          return data;
-        } catch (error) {
-          if (controller.signal.aborted) return null;
-          throw error;
-        }
-      };
-
-      return scheduleFetch(controller.signal, null, fetch);
-    };
 
     // Coalesce completions without waiting for a slow sibling. Workers bound
     // outstanding I/O and completed buffers waiting for dispatch. A commit
@@ -1418,7 +1321,7 @@ export function createChunkManager(
           const load = loads.get(chunkIndex)!;
           const controller = controllers.get(chunkIndex)!;
           try {
-            const data = await fetchOne(chunkIndex, controller);
+            const data = await fetchChunk(chunkIndex, controller.signal);
             if (data !== null) await enqueue(chunkIndex, data);
             load.resolve();
           } catch (error) {

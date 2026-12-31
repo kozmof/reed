@@ -129,11 +129,8 @@ function createStoreOverState(
 ): StoreCore {
   // Internal mutable state
   let state = initialState;
-  const whenReconciledWaiters: Array<{
-    resolve(state: DocumentState<"eager">): void;
-    reject(error: Error): void;
-  }> = [];
   const reconcileMode = config.reconcileMode ?? "idle";
+  const manual = config.scheduler === undefined && reconcileMode === "none";
   const logger = config.logger;
   const validateOnLoad = config.table?.validateOnLoad === "eager";
   let disposed = false;
@@ -153,25 +150,7 @@ function createStoreOverState(
       maintenance.invalidate(nextState);
       state = nextState;
     }
-    resolveWhenReconciledIfReady();
-  }
-
-  function resolveWhenReconciledIfReady(): void {
-    if (state.lineIndex.rebuildPending || whenReconciledWaiters.length === 0) return;
-
-    const eagerState = state as DocumentState<"eager">;
-    const waiters = whenReconciledWaiters.splice(0);
-    for (const waiter of waiters) {
-      waiter.resolve(eagerState);
-    }
-  }
-
-  function rejectWhenReconciledWaiters(error: Error): void {
-    if (whenReconciledWaiters.length === 0) return;
-    const waiters = whenReconciledWaiters.splice(0);
-    for (const waiter of waiters) {
-      waiter.reject(error);
-    }
+    maintenance.resolveWaiters();
   }
 
   const maintenance = createStoreMaintenance({
@@ -268,25 +247,38 @@ function createStoreOverState(
         else logWarnings([warning]);
       }
     }
-    if (changed && !transaction.isActive) afterCommit();
+    if (changed && !transaction.isActive) publishChange();
     return transition;
   }
 
   /**
-   * Notify listeners of a committed change and schedule reconciliation.
+   * Publish a committed change or a restored snapshot. A transaction may
+   * have canceled scheduled work or reconciled only its temporary state.
    *
    * The change has already committed, so neither step may throw: a listener's
    * error is reported by `notifyListeners`, and a scheduler's error here. A
    * caller can then rely on a throw from `dispatch` or `commitTransaction`
    * meaning the change did not take effect.
    */
-  function afterCommit(): void {
+  function publishChange(): void {
+    if (
+      manual &&
+      maintenance.hasWaiters() &&
+      state.lineIndex.rebuildPending &&
+      !transaction.isActive
+    ) {
+      // No background worker will service a request deferred by this transaction.
+      reconcileInPlace();
+      return;
+    }
+    maintenance.resolveWaiters();
     notifyListeners();
     try {
-      if (schedulerOptions.hasPendingWork()) {
+      if (!transaction.isActive && schedulerOptions.hasPendingWork()) {
         scheduleReconciliation();
       }
     } catch (error) {
+      maintenance.rejectWaiters(error);
       reportCaughtError(logger, "Reconciliation scheduler threw after a commit", error);
     }
   }
@@ -314,7 +306,7 @@ function createStoreOverState(
    * Notifies listeners and schedules reconciliation when the outermost transaction completes.
    * On throw (invariant violation) the store calls emergencyReset before rethrowing,
    * so a throw means the transaction did not commit. Errors after the commit
-   * are reported instead (see `afterCommit`).
+   * are reported instead (see `publishChange`).
    * Do not attempt rollback if `commitTransaction` throws.
    */
   function commitTransaction(): void {
@@ -338,7 +330,7 @@ function createStoreOverState(
       const warnings = deferredWarnings;
       deferredWarnings = [];
       logWarnings(warnings);
-      afterCommit();
+      publishChange();
     } else {
       // The enclosing level now holds what this one committed.
       for (const entry of deferredWarnings) {
@@ -376,9 +368,7 @@ function createStoreOverState(
     if (result.snapshot) {
       setState(result.snapshot);
     }
-    if (result.isOutermost) {
-      notifyListeners();
-    }
+    if (result.isOutermost) publishChange();
   }
 
   /** Whether a transaction is open. A disposed store has none. */
@@ -411,7 +401,7 @@ function createStoreOverState(
     if (earliest) {
       setState(earliest);
     }
-    notifyListeners();
+    publishChange();
     return earliest ?? null;
   }
 
@@ -426,7 +416,7 @@ function createStoreOverState(
     maintenance.reset();
     disposeListeners();
     deferredWarnings = [];
-    rejectWhenReconciledWaiters(
+    maintenance.rejectWaiters(
       new Error("DocumentStore was disposed before reconciliation completed"),
     );
     // Finish cleanup before calling consumer code. A throwing scheduler must
@@ -456,7 +446,6 @@ function createStoreOverState(
         notifyListeners();
       }
     }
-    resolveWhenReconciledIfReady();
     return eagerSnapshot;
   }
 
@@ -491,30 +480,13 @@ function createStoreOverState(
     return reconcileNow();
   }
 
-  /**
-   * Return a Promise that resolves once the line index is fully reconciled.
-   * Resolve immediately if rebuildPending is false, or wait until a store state
-   * update leaves the index clean.
-   * In reconcileMode 'none', this performs an immediate synchronous reconcile
-   * because there is no background scheduler to make forward progress.
-   */
   function whenReconciled(): Promise<DocumentState<"eager">> {
-    if (disposed) {
-      return Promise.reject(new Error("DocumentStore has been disposed"));
+    if (disposed) return Promise.reject(new Error("DocumentStore has been disposed"));
+    if (!transaction.isActive) {
+      if (!state.lineIndex.rebuildPending) return Promise.resolve(state as DocumentState<"eager">);
+      if (manual) return Promise.resolve(reconcileNow());
     }
-    if (!state.lineIndex.rebuildPending) {
-      return Promise.resolve(state as DocumentState<"eager">);
-    }
-    if (config.scheduler === undefined && reconcileMode === "none") {
-      return Promise.resolve(reconcileNow());
-    }
-    return new Promise<DocumentState<"eager">>((resolve, reject) => {
-      whenReconciledWaiters.push({ resolve, reject });
-      // Register the waiter first because a custom scheduler is allowed to
-      // reconcile synchronously from schedule(), in which case setState() must
-      // be able to observe and resolve this waiter during the same call stack.
-      scheduleReconciliation();
-    });
+    return maintenance.waitForReconciliation(scheduleReconciliation);
   }
 
   /**

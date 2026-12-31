@@ -176,7 +176,7 @@ function setStoreValue(
   const actions =
     options?.strategy === "diff"
       ? computeSetValueActionsFromStateWithDiff(state, newContent)
-      : computeSetValueActionsFromState(state.pieceTable, newContent);
+      : computeSetValueActionsFromState(state, newContent);
   return documentStore.batch(actions);
 }
 

@@ -38,6 +38,7 @@ Functional suites (`pnpm test`):
 - `src/store/core/piece-table.test.ts`: piece-table operations and buffer behavior
 - `src/store/core/line-index.test.ts`: line-index operations and lookups
 - `src/store/features/reconciliation-scheduler.test.ts`: scheduler mode, cancel, and idle reschedule behavior
+- `src/store/features/maintenance-slices.test.ts`: idle work, transaction boundaries, rollback, and disposal of pending reconciliation requests
 - `src/store/features/store.logic.test.ts`: reducer invariants, action validation, store logic
 - `src/store/features/store.usecase.test.ts`: end-to-end workflows and randomized reconciliation checks
 - `src/store/features/chunk-manager.test.ts`: ChunkManager load/evict/LRU/pin behavior
@@ -60,7 +61,7 @@ Functional suites (`pnpm test`):
 - `src/store/features/model-based.test.ts`: seeded edit sequences checked against a string model, including mid-sequence checkpoint restore
 - `src/store/core/piece-table-rb.test.ts`: red-black contract of the persistent piece tree — minimal deletion reproducers, deletion shapes, and the height bound
 - `src/store/features/complexity.test.ts`: deterministic complexity gates asserting piece-tree and line-index height against `2*log2(n+1)`
-- `src/index.test.ts`: public entry point namespace wiring
+- `src/index.test.ts`: public entry point namespace wiring and line-ending normalization for both replacement strategies
 
 Performance suite (`pnpm test:perf`):
 

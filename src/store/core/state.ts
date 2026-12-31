@@ -56,9 +56,7 @@ export function generatePieceID(): PieceID {
  */
 const DEFAULT_CONFIG: Required<
   Omit<DocumentStoreConfigBase, "logger" | "historyMaxBytes" | "chunked" | "table">
-> & {
-  reconcileMode: "idle" | "sync" | "none";
-} = {
+> = {
   content: "",
   historyLimit: 1000,
   encoding: "utf-8",
@@ -67,7 +65,6 @@ const DEFAULT_CONFIG: Required<
   historyEvictionPolicy: "pin-bounded",
   totalFileSize: 0,
   maxDirtyRanges: 32,
-  reconcileMode: "idle",
   normalizeInsertedLineEndings: false,
 };
 
@@ -281,7 +278,7 @@ export function freezeLineIndexState<M extends EvaluationMode = EvaluationMode>(
  */
 export function createEmptyPieceTableState(
   chunked: boolean = false,
-  totalFileSize: number = 0,
+  totalFileSize: number = DEFAULT_CONFIG.totalFileSize,
   rowAligned: boolean = false,
 ): PieceTableState {
   return freezePieceTableState({
@@ -516,7 +513,9 @@ function createPieceTableFromBytes(
  * Uses a zero-length sentinel node so root is never null when lineCount >= 1.
  * @param maxDirtyRanges - Sentinel collapse threshold for mergeDirtyRanges (default 32)
  */
-export function createEmptyLineIndexState(maxDirtyRanges: number = 32): LineIndexState {
+export function createEmptyLineIndexState(
+  maxDirtyRanges: number = DEFAULT_CONFIG.maxDirtyRanges,
+): LineIndexState {
   return freezeLineIndexState({
     root: createLineIndexNode(0, 0, "black"),
     lineCount: 1, // Empty document has 1 line
@@ -566,7 +565,10 @@ export function createLineIndexNode(
  * Returns the line index state with all line positions.
  * @param maxDirtyRanges - Sentinel collapse threshold for mergeDirtyRanges (default 32)
  */
-export function createLineIndexState(content: string, maxDirtyRanges: number = 32): LineIndexState {
+export function createLineIndexState(
+  content: string,
+  maxDirtyRanges: number = DEFAULT_CONFIG.maxDirtyRanges,
+): LineIndexState {
   return createLineIndexFromBytes(content, textEncoder.encode(content), maxDirtyRanges);
 }
 
@@ -735,9 +737,9 @@ export function createInitialSelectionState(): SelectionState {
  * Create initial history state.
  */
 export function createInitialHistoryState(
-  limit: number = 1000,
-  coalesceTimeout: number = 0,
-  evictionPolicy: HistoryEvictionPolicy = "pin-bounded",
+  limit: number = DEFAULT_CONFIG.historyLimit,
+  coalesceTimeout: number = DEFAULT_CONFIG.undoGroupTimeout,
+  evictionPolicy: HistoryEvictionPolicy = DEFAULT_CONFIG.historyEvictionPolicy,
   maxBytes?: number,
 ): HistoryState {
   return Object.freeze({
@@ -755,6 +757,10 @@ export function createInitialHistoryState(
  */
 export function createInitialMetadata(config: DocumentStoreConfig = {}): DocumentMetadata {
   assertValidDocumentStoreConfig(config);
+  return metadataFromConfig(config);
+}
+
+function metadataFromConfig(config: DocumentStoreConfig): DocumentMetadata {
   return Object.freeze({
     filePath: undefined,
     encoding: config.encoding ?? DEFAULT_CONFIG.encoding,
@@ -774,12 +780,14 @@ export function createInitialMetadata(config: DocumentStoreConfig = {}): Documen
  */
 export function createInitialState(config: DocumentStoreConfig = {}): DocumentState {
   assertValidDocumentStoreConfig(config);
-  const mergedConfig = { ...DEFAULT_CONFIG, ...config };
-  const content = mergedConfig.content;
+  const {
+    content = DEFAULT_CONFIG.content,
+    maxDirtyRanges = DEFAULT_CONFIG.maxDirtyRanges,
+    table,
+  } = config;
   const bytes = textEncoder.encode(content);
-  const { table } = config;
   const rowAligned = table !== undefined;
-  const lineIndex = createLineIndexFromBytes(content, bytes, mergedConfig.maxDirtyRanges);
+  const lineIndex = createLineIndexFromBytes(content, bytes, maxDirtyRanges);
 
   return Object.freeze({
     revision: 0,
@@ -787,22 +795,22 @@ export function createInitialState(config: DocumentStoreConfig = {}): DocumentSt
     pieceTable:
       content.length > 0
         ? createPieceTableFromBytes(bytes, rowAligned)
-        : createEmptyPieceTableState(mergedConfig.chunked, mergedConfig.totalFileSize, rowAligned),
+        : createEmptyPieceTableState(config.chunked, config.totalFileSize, rowAligned),
     lineIndex,
     selection: createInitialSelectionState(),
     history: createInitialHistoryState(
-      mergedConfig.historyLimit,
-      mergedConfig.undoGroupTimeout,
-      mergedConfig.historyEvictionPolicy,
-      mergedConfig.historyMaxBytes,
+      config.historyLimit,
+      config.undoGroupTimeout,
+      config.historyEvictionPolicy,
+      config.historyMaxBytes,
     ),
-    metadata: createInitialMetadata(config),
+    metadata: metadataFromConfig(config),
     attention: emptyAttentionLayerState,
     ...(table !== undefined && {
       table: createTableFromBytes(
         bytes,
         lineIndex.lineCount - 1,
-        mergedConfig.chunked === true && mergedConfig.totalFileSize > 0,
+        config.chunked === true && (config.totalFileSize ?? DEFAULT_CONFIG.totalFileSize) > 0,
         table.validateOnLoad === "eager",
       ),
     }),

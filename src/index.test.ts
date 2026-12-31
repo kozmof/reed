@@ -26,6 +26,34 @@ import {
 } from "./index.js";
 
 describe("public package entry point", () => {
+  it.each(["fast", "diff"] as const)(
+    "keeps CRLF pairs intact in normalized %s replacements",
+    (strategy) => {
+      for (const [content, target] of [
+        ["a\nb", "a\r\nb"],
+        ["a\rb", "a\r\nb"],
+        ["😀\nb", "😀\r\nb"],
+        ["😀\rb", "😀\r\nb"],
+        ["\n", "\r\n"],
+        ["\r", "\r\n"],
+        ["a\nb\rc", "!a\r\nb\r\nc?"],
+      ] as const) {
+        const doc = store.createDocumentStore({
+          content,
+          lineEnding: "crlf",
+          normalizeInsertedLineEndings: true,
+          reconcileMode: "none",
+        });
+        const detached = diff.setValue(doc.getSnapshot(), target, { strategy });
+        expect(scan.getValue(detached.pieceTable)).toBe(target);
+        const live = store.setValue(doc, target, { strategy });
+        expect(scan.getValue(live.pieceTable)).toBe(target);
+        expect(store.setValue(doc, target, { strategy })).toBe(live);
+        doc.dispose();
+      }
+    },
+  );
+
   it("honors the diff strategy on a detached state", () => {
     const doc = store.createDocumentStore({ content: "abc" });
     const state = doc.getSnapshot();

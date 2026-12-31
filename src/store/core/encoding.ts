@@ -14,6 +14,11 @@ export const textDecoder = new TextDecoder();
  */
 export const contentDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
+/** Whether a UTF-16 offset separates the two characters of one CRLF. */
+export function splitsCRLF(text: string, offset: number): boolean {
+  return text[offset - 1] === "\r" && text[offset] === "\n";
+}
+
 /** Normalize inserted text before applying an edit or measuring its byte length. */
 export function normalizeLineEndings(text: string, lineEnding: "lf" | "crlf" | "cr"): string {
   if (!text.includes("\r") && !text.includes("\n")) return text;

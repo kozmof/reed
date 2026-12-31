@@ -55,10 +55,16 @@ Returns `ReconcilableDocumentStore` with:
 - `reconcileNow()` — reconcile and return `DocumentState<'eager'>`
 - `reconcileIfCurrent(snapshot)` — reconcile only if `snapshot` is still current, returning `DocumentState<'eager'> | null`
 - `getEagerSnapshot()` — return current state with eager line-index without incrementing revision
-- `whenReconciled()` — resolve with eager state after background reconciliation completes
+- `whenReconciled()` — resolve with an eager snapshot once the outermost transaction has closed and reconciliation is complete
 - `setViewport(startLine, endLine)`
 - `emergencyReset()`
 - `dispose()`
+
+Close any open transaction before awaiting `whenReconciled()`. For synchronous reads
+of provisional edits, use `getEagerSnapshot()`. Disposal rejects pending requests.
+
+For JavaScript callers, passing `undefined` for an optional configuration field has the
+same effect as omitting it.
 
 Supported config fields (`DocumentStoreConfig`):
 
@@ -407,8 +413,10 @@ Choose the helper for the state you own.
 - `diff.setValueAuto` is an alias of `diff.setValue`.
 - The diff strategy accounts for a file's leading byte order mark and the byte lengths of normalized inserts.
   On malformed UTF-8 it computes one replacement against the original bytes.
-- Pass a full `DocumentState` to `diff.computeSetValueActionsFromStateWithDiff` when the store
-  normalizes inserted line endings. Passing a `PieceTableState` assumes the store keeps them unchanged.
+- When the store normalizes inserted line endings, both strategies keep CRLF pairs together in
+  replacement text. Pass a full `DocumentState` to `diff.computeSetValueActionsFromState` or
+  `diff.computeSetValueActionsFromStateWithDiff` to enable this behavior. Passing a
+  `PieceTableState` assumes the store keeps inserted line endings unchanged.
 
 ## 6. Breaking Changes
 

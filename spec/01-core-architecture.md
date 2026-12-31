@@ -105,7 +105,10 @@ The result is the same as applying the edits from the last to the first.
 
 `store.withTransaction(store, fn, options?)` provides scoped transaction execution with rollback safety.
 
-The store handles transaction control actions (`TRANSACTION_START/COMMIT/ROLLBACK`).
+Transactions use the methods on `TransactionControl`. Each level saves its starting snapshot.
+An inner rollback restores that snapshot and leaves the parent transaction open.
+When the outermost transaction closes, the store notifies subscribers and resumes pending
+maintenance on the committed or restored snapshot.
 
 `store.createDocumentStoreWithEvents()` wraps the base store with typed event emission.
 

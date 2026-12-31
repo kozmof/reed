@@ -35,6 +35,40 @@ export function createStoreMaintenance({
   shouldDefer,
   isDisposed,
 }: MaintenanceHost) {
+  type EagerState = DocumentState<"eager">;
+  const waiters = new Set<{
+    resolve(state: EagerState): void;
+    reject(error: unknown): void;
+  }>();
+
+  function waitForReconciliation(schedule: () => void): Promise<EagerState> {
+    return new Promise((resolve, reject) => {
+      // A custom scheduler can publish synchronously.
+      const waiter = { resolve, reject };
+      waiters.add(waiter);
+      if (shouldDefer()) return;
+      try {
+        schedule();
+      } catch (error) {
+        waiters.delete(waiter);
+        reject(error);
+      }
+    });
+  }
+
+  function resolveWaiters(): void {
+    if (waiters.size === 0 || shouldDefer()) return;
+    const state = getSnapshot();
+    if (state.lineIndex.rebuildPending) return;
+    for (const waiter of waiters) waiter.resolve(state as EagerState);
+    waiters.clear();
+  }
+
+  function rejectWaiters(error: unknown): void {
+    for (const waiter of waiters) waiter.reject(error);
+    waiters.clear();
+  }
+
   function needsCompaction(state: DocumentState): boolean {
     const stats = getBufferStats(state.pieceTable);
     return (
@@ -123,6 +157,7 @@ export function createStoreMaintenance({
     shouldDefer,
     performWork(shouldYield) {
       if (isDisposed()) return false;
+      if (shouldDefer()) return schedulerOptions.hasPendingWork();
       if (shouldYield) {
         // A slice stops at advanceMaintenance's step cap, often after about
         // 1 ms. Keep slicing until the time budget is spent, so each callback
@@ -156,5 +191,13 @@ export function createStoreMaintenance({
     compactWorkspace = null;
   }
 
-  return { schedulerOptions, invalidate, reset };
+  return {
+    schedulerOptions,
+    invalidate,
+    reset,
+    waitForReconciliation,
+    hasWaiters: () => waiters.size > 0,
+    resolveWaiters,
+    rejectWaiters,
+  };
 }

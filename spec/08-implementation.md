@@ -34,6 +34,7 @@ Implemented in:
 - `src/store/features/transaction.ts`
 - `src/store/features/history.ts`
 - `src/store/features/history-coalesce.ts`
+- `src/store/features/store-maintenance.ts`
 - `src/store/features/reconciliation-scheduler.ts`
 
 Includes immutable reducer transitions, undo/redo, nested transactions, batching, snapshot-gated reconciliation, `whenReconciled`, background maintenance scheduling, and emergency reset paths.
@@ -93,7 +94,7 @@ Fully implemented:
 
 - Action types and creators: `LOAD_CHUNK`, `EVICT_CHUNK`, `DECLARE_CHUNK_METADATA`
 - Reducer handles both load and evict paths (byte decode, piece-table updates, line-index update)
-- `createChunkManager` runtime: async loading, in-flight deduplication, LRU eviction, chunk pinning
+- `createChunkManager` coordinates in-flight deduplication, LRU eviction, and chunk pinning. Single and batched loads share scheduling and cancellation in `src/store/features/chunk-fetcher.ts`.
 - `createStreamingDocumentLoader` runtime: metadata declaration, viewport loading, pinned/prefetched windows
 - `chunked` and `totalFileSize` in config, and `planFixedChunks` for chunks of one size
 

@@ -183,7 +183,11 @@ export interface ReconcilableDocumentStore extends DocumentStore, TransactionCon
   /**
    * Return a Promise that resolves with an eager (fully-reconciled) state.
    *
-   * Resolves immediately when `lineIndex.rebuildPending` is already false.
+   * Pending calls wait for the outermost transaction to commit or roll back.
+   * Close the transaction before awaiting this promise. Use getEagerSnapshot()
+   * for a synchronous read of provisional edits.
+   *
+   * Outside a transaction, resolves immediately when the line index is clean.
    * Otherwise wait for a state update with `rebuildPending` false after
    * background reconciliation or a `reconcileNow()` call. In `reconcileMode: "none"`,
    * Reed reconciles immediately because no background scheduler exists.
@@ -196,7 +200,7 @@ export interface ReconcilableDocumentStore extends DocumentStore, TransactionCon
    * const range = query.getLineRange(eager, 0);
    * ```
    *
-   * Rejects if `dispose()` is called before reconciliation completes.
+   * Rejects on disposal or if scheduling the requested reconciliation fails.
    */
   whenReconciled(): Promise<DocumentState<"eager">>;
 
