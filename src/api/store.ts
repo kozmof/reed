@@ -167,11 +167,11 @@ function setStoreValue(
   if (typeof newContent !== "string") {
     throw new TypeError("store.setValue: newContent must be a string");
   }
-  const pieceTable = documentStore.getSnapshot().pieceTable;
+  const state = documentStore.getSnapshot();
   const actions =
     options?.strategy === "diff"
-      ? computeSetValueActionsFromStateWithDiff(pieceTable, newContent)
-      : computeSetValueActionsFromState(pieceTable, newContent);
+      ? computeSetValueActionsFromStateWithDiff(state, newContent)
+      : computeSetValueActionsFromState(state.pieceTable, newContent);
   return documentStore.batch(actions);
 }
 

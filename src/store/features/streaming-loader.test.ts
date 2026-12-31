@@ -2,8 +2,29 @@ import { describe, it, expect, vi } from "vitest";
 import { createDocumentStore } from "./store.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
 import { getValue } from "../core/piece-table.js";
+import { DocumentActions } from "./actions.js";
 
 describe("StreamingDocumentLoader", () => {
+  it("rejects conflicting declarations before creating a manager and accepts identical ones", () => {
+    const store = createDocumentStore({ chunked: true, totalFileSize: 4, table: {} });
+    const metadata = [{ chunkIndex: 0, byteLength: 4, lineCount: 1 }];
+    const before = store.dispatch(DocumentActions.declareChunkMetadata(metadata, 2));
+    const source = { loadChunk: async () => new Uint8Array(4) };
+    const subscribe = vi.spyOn(store, "subscribe");
+    expect(() =>
+      createStreamingDocumentLoader(store, source, [{ ...metadata[0]!, lineCount: 2 }], {
+        columns: 2,
+      }),
+    ).toThrow(/already declared/);
+    expect(() => createStreamingDocumentLoader(store, source, metadata, { columns: 1 })).toThrow(
+      /already declared/,
+    );
+    expect(subscribe).not.toHaveBeenCalled();
+    createStreamingDocumentLoader(store, source, metadata, { columns: 2 }).dispose();
+    expect(store.getSnapshot()).toBe(before);
+    store.dispose();
+  });
+
   it("loads the latest viewport after an immediate A-to-B-to-A change", async () => {
     const store = createDocumentStore({ chunked: true });
     const loadChunk = vi.fn(async (index: number) => new Uint8Array([65 + index]));

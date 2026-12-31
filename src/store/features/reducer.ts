@@ -13,6 +13,7 @@ import {
 } from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { withState } from "../core/state.js";
+import { normalizeLineEndings } from "../core/encoding.js";
 import { getText, isUtf8Boundary } from "../core/piece-table.js";
 import {
   validatePosition,
@@ -51,26 +52,6 @@ import {
   loadChunk,
   loadChunks,
 } from "./chunk-actions.js";
-
-/**
- * Normalize line endings in `text` to match `lineEnding`.
- * Returns the original string unchanged if it contains no CR or LF characters
- * to avoid regex work on typical short inserts without newlines.
- */
-function normalizeLineEndings(text: string, lineEnding: "lf" | "crlf" | "cr"): string {
-  if (!text.includes("\r") && !text.includes("\n")) return text;
-  // Collapse every CRLF and lone CR to LF in one pass (\r\n is tried before \r),
-  // then convert to the requested style with a second pass when needed.
-  const lf = text.replace(/\r\n|\r/g, "\n");
-  switch (lineEnding) {
-    case "lf":
-      return lf;
-    case "crlf":
-      return lf.replace(/\n/g, "\r\n");
-    case "cr":
-      return lf.replace(/\n/g, "\r");
-  }
-}
 
 function validateBoundaryPosition(state: DocumentState, position: number, what: string) {
   const clamped = validatePosition(position, state.pieceTable.totalLength);

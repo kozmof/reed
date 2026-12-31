@@ -1,20 +1,10 @@
 import { pieceByteRanges } from "../core/decoded-metrics.js";
+import { decodeRun } from "../core/encoding.js";
+import { byteOffset } from "../../types/branded.js";
 import type { DocumentAction } from "../../types/actions.js";
 import type { DocumentState, PieceTableState } from "../../types/state.js";
-import {
-  $beginCost,
-  $prove,
-  $proveCtx,
-  $checked,
-  $from,
-  $lift,
-  $pipe,
-  $andThen,
-  $map,
-  type LinearCost,
-  type QuadCost,
-} from "../../types/cost-doc.js";
-import { getValue } from "../core/piece-table.js";
+import { $beginCost, $proveCtx, type LinearCost, type QuadCost } from "../../types/cost-doc.js";
+import { getBytes, residentStartIsFileStart } from "../core/piece-table.js";
 import { computeSetValueActions } from "./text-diff.js";
 import { streamingReplacement } from "./streaming-replacement.js";
 import { documentReducer } from "./reducer.js";
@@ -29,7 +19,7 @@ function matchesAt(text: string, part: string, offset: number): boolean {
 
 /** Compare with bounded temporary storage instead of materializing the document. */
 function hasValue(state: PieceTableState, text: string): boolean {
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: !residentStartIsFileStart(state) });
   let offset = 0;
   for (const range of pieceByteRanges(state, 0, state.totalLength)) {
     for (let start = range.start; start < range.end; start += 65536) {
@@ -57,16 +47,21 @@ function applyDocumentActions(
 }
 
 /**
- * Set the entire document value to new content using a single optimized REPLACE operation.
- * Find the changed region in O(n) time and emit at most one action.
- *
- * Use `store.batch()` to notify once and roll back the batch if an action fails.
- *
- * @param state - Current document state
- * @param newContent - The new content to set
- * @returns New document state with the content changed
+ * Return a detached state, replacing one range in O(n) by default.
+ * Pass `{ strategy: "diff" }` for finer edits in O(n²) worst-case time.
  */
-export function setValue(state: DocumentState, newContent: string): LinearCost<DocumentState> {
+export function setValue(state: DocumentState, newContent: string): LinearCost<DocumentState>;
+export function setValue(
+  state: DocumentState,
+  newContent: string,
+  options?: SetValueOptions,
+): QuadCost<DocumentState>;
+export function setValue(
+  state: DocumentState,
+  newContent: string,
+  options?: SetValueOptions,
+): QuadCost<DocumentState> {
+  if (options?.strategy === "diff") return setValueWithDiff(state, newContent);
   return $proveCtx(
     $beginCost("O(n)"),
     applyDocumentActions(state, computeSetValueActionsFromState(state.pieceTable, newContent)),
@@ -74,7 +69,7 @@ export function setValue(state: DocumentState, newContent: string): LinearCost<D
 }
 
 /**
- * Options for setValueAuto.
+ * Options for store and detached value replacement.
  */
 export interface SetValueOptions {
   /**
@@ -85,31 +80,8 @@ export interface SetValueOptions {
   strategy?: "fast" | "diff";
 }
 
-/**
- * Unified entry point for setting the entire document value.
- * Routes to `setValue` (O(n), single REPLACE) or `setValueWithDiff` (O(n²),
- * memory-bounded diff) based on the `strategy` option.
- *
- * Use `strategy: 'diff'` when fine-grained undo history matters.
- * Prefer the default `'fast'` for interactive updates.
- *
- * Use `store.batch()` to notify once and roll back the batch if an action fails.
- *
- * @param state - Current document state
- * @param newContent - The new content to set
- * @param options - Optional strategy selector
- * @returns New document state with the content changed
- */
-export function setValueAuto(
-  state: DocumentState,
-  newContent: string,
-  options?: SetValueOptions,
-): QuadCost<DocumentState> {
-  if (options?.strategy === "diff") {
-    return setValueWithDiff(state, newContent);
-  }
-  return $proveCtx($beginCost("O(n^2)"), setValue(state, newContent) as DocumentState);
-}
+/** Compatibility alias for callers that already select a strategy. */
+export const setValueAuto = setValue;
 
 /**
  * Set the entire document value to new content using the Myers diff algorithm.
@@ -128,27 +100,9 @@ export function setValueWithDiff(
   state: DocumentState,
   newContent: string,
 ): QuadCost<DocumentState> {
-  if (hasValue(state.pieceTable, newContent)) return $proveCtx($beginCost("O(n^2)"), state);
-  return $prove(
-    "O(n^2)",
-    $checked(() =>
-      $pipe(
-        $from(getValue(state.pieceTable)),
-        $andThen((oldContent) => {
-          if (oldContent === newContent) {
-            return $lift("O(n^2)", state);
-          }
-
-          return $pipe(
-            $from(computeSetValueActions(oldContent, newContent)),
-            $map((resolvedActions) => {
-              if (resolvedActions.length === 0) return state;
-              return applyDocumentActions(state, resolvedActions);
-            }),
-          );
-        }),
-      ),
-    ),
+  return $proveCtx(
+    $beginCost("O(n^2)"),
+    applyDocumentActions(state, computeSetValueActionsFromStateWithDiff(state, newContent)),
   );
 }
 
@@ -177,26 +131,35 @@ export function computeSetValueActionsFromState(
  * Produces minimal actions while the trace and search fit their budgets and a coarse
  * replacement otherwise. O(n²) worst-case time.
  *
- * @param pieceTable - Current piece table state
+ * @param state - Pass the full document to account for insert normalization.
+ *   A piece table alone assumes inserts keep their line endings.
  * @param newContent - The desired new content
  * @returns Array of DocumentActions to apply
  */
 export function computeSetValueActionsFromStateWithDiff(
-  pieceTable: PieceTableState,
+  state: PieceTableState | DocumentState,
   newContent: string,
 ): QuadCost<DocumentAction[]> {
-  return $prove(
-    "O(n^2)",
-    $checked(() =>
-      $pipe(
-        $from(getValue(pieceTable)),
-        $andThen((oldContent) => {
-          if (oldContent === newContent) {
-            return $lift<"O(n^2)", DocumentAction[]>("O(n^2)", []);
-          }
-          return $from(computeSetValueActions(oldContent, newContent));
-        }),
-      ),
-    ),
+  const pieceTable = "pieceTable" in state ? state.pieceTable : state;
+  if (hasValue(pieceTable, newContent)) return $proveCtx($beginCost("O(n^2)"), []);
+
+  // Diff offsets must include every physical byte. decodeRun keeps the BOM and
+  // distinguishes real U+FFFD characters from malformed sequences.
+  const { text, exact } = decodeRun(
+    getBytes(pieceTable, byteOffset(0), byteOffset(pieceTable.totalLength)),
+  );
+  const keepBOM =
+    text.startsWith("\uFEFF") &&
+    residentStartIsFileStart(pieceTable) &&
+    !newContent.startsWith("\uFEFF");
+  const target = keepBOM ? "\uFEFF" + newContent : newContent;
+  // A malformed sequence can occupy fewer bytes than its decoded replacement.
+  if (!exact) return $proveCtx($beginCost("O(n^2)"), streamingReplacement(pieceTable, target));
+
+  const metadata = "pieceTable" in state ? state.metadata : undefined;
+  return computeSetValueActions(
+    text,
+    target,
+    metadata?.normalizeInsertedLineEndings ? metadata.lineEnding : undefined,
   );
 }

@@ -10,7 +10,7 @@
 import type { DocumentAction } from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { DocumentActions } from "./actions.js";
-import { utf8ByteLength } from "../core/encoding.js";
+import { normalizeLineEndings, utf8ByteLength } from "../core/encoding.js";
 import { charToByteOffset } from "../core/piece-table-offset-convert.js";
 import { $beginCost, $proveCtx, type LinearCost, type QuadCost } from "../../types/cost-doc.js";
 
@@ -420,11 +420,13 @@ function consolidateEdits(edits: DiffEdit[]): DiffEdit[] {
  *
  * @param oldContent - The current document content
  * @param newContent - The desired new content
+ * @param lineEnding - When the reducer normalizes inserts, use its line ending for offsets
  * @returns Array of DocumentActions to apply
  */
 export function computeSetValueActions(
   oldContent: string,
   newContent: string,
+  lineEnding?: "lf" | "crlf" | "cr",
 ): QuadCost<DocumentAction[]> {
   if (oldContent === newContent) {
     return $proveCtx($beginCost("O(n^2)"), []);
@@ -500,7 +502,10 @@ export function computeSetValueActions(
       byteOffsetDelta -= deleteByteLen;
     } else if (op.type === "insert") {
       actions.push(DocumentActions.insert(byteOffset(bytePos), op.text));
-      byteOffsetDelta += utf8ByteLength(op.text);
+      // Positions of subsequent actions account for the bytes the reducer inserts.
+      byteOffsetDelta += utf8ByteLength(
+        lineEnding === undefined ? op.text : normalizeLineEndings(op.text, lineEnding),
+      );
     }
   }
 

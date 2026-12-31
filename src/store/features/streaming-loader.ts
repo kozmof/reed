@@ -17,8 +17,7 @@ import type { ChunkMetadata } from "../../types/state.js";
 import { isValidChunkMetadata } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
 import { createChunkManager, type ChunkLoader, type ChunkManagerConfig } from "./chunk-manager.js";
-import { checkDeclaredGeometry } from "./chunk-actions.js";
-import { tableDeclarationProblem } from "./table-rules.js";
+import { chunkDeclarationRejection } from "./chunk-actions.js";
 
 // =============================================================================
 // Public interfaces
@@ -158,19 +157,13 @@ export function createStreamingDocumentLoader(
         `${loader.totalChunkCount}`,
     );
   }
-  const { pieceTable } = store.getSnapshot();
-  const geometry = checkDeclaredGeometry(
-    pieceTable,
-    new Map(metadata.map((m) => [m.chunkIndex, m])),
-  );
-  if ("problem" in geometry) {
-    throw new RangeError(`createStreamingDocumentLoader: ${geometry.problem}`);
-  }
-  if (store.getSnapshot().table?.fileColumns === null) {
-    const problem = tableDeclarationProblem(metadata, config.columns);
-    if (problem !== null) throw new RangeError(`createStreamingDocumentLoader: ${problem}`);
-  }
-  const { totalFileSize } = pieceTable;
+  // Dispatch reports rejected declarations through the logger. Check the same
+  // rules here so construction fails before the manager subscribes to the store.
+  const state = store.getSnapshot();
+  const declaration = DocumentActions.declareChunkMetadata(metadata, config.columns);
+  const problem = chunkDeclarationRejection(state, declaration);
+  if (problem !== null) throw new RangeError(`createStreamingDocumentLoader: ${problem}`);
+  const { totalFileSize } = state.pieceTable;
   const declaredBytes = metadata.reduce((sum, { byteLength }) => sum + byteLength, 0);
   if (totalFileSize > 0 && declaredBytes !== totalFileSize) {
     throw new RangeError(
@@ -191,7 +184,7 @@ export function createStreamingDocumentLoader(
   // Declare all chunk metadata upfront so the store can answer total line-count
   // queries even while most chunks are not yet loaded.
   if (metadata.length > 0) {
-    store.dispatch(DocumentActions.declareChunkMetadata([...metadata], config.columns));
+    store.dispatch(declaration);
   }
 
   async function setViewport(startChunkIndex: number, endChunkIndex: number): Promise<void> {

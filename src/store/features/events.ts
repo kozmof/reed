@@ -8,7 +8,7 @@ import { transformRemoteRanges } from "./remote-ranges.js";
 import type { DocumentState, ReedLogger } from "../../types/state.js";
 import type { ContentChangeAction, DocumentAction } from "../../types/actions.js";
 import { byteOffset, type ByteOffset, type AttentionID } from "../../types/branded.js";
-import { utf8ByteLength } from "../core/encoding.js";
+import { normalizeLineEndings, utf8ByteLength } from "../core/encoding.js";
 import { MAX_OBSERVER_REENTRANT_STEPS, reportCaughtError } from "./diagnostics.js";
 import type { HistoryDropReason, HistoryLoss } from "./history-group.js";
 import type { TableChange } from "../../types/table.js";
@@ -847,19 +847,6 @@ function safeByteOffset(position: number): ByteOffset {
 
 function addOffset(position: number, length: number): ByteOffset {
   return safeByteOffset(position + length);
-}
-
-function normalizeLineEndings(text: string, lineEnding: "lf" | "crlf" | "cr"): string {
-  if (!text.includes("\r") && !text.includes("\n")) return text;
-  const lf = text.replace(/\r\n|\r/g, "\n");
-  switch (lineEnding) {
-    case "lf":
-      return lf;
-    case "crlf":
-      return lf.replace(/\n/g, "\r\n");
-    case "cr":
-      return lf.replace(/\n/g, "\r");
-  }
 }
 
 function insertedTextForState(actionText: string, state: DocumentState): string {

@@ -14,6 +14,20 @@ export const textDecoder = new TextDecoder();
  */
 export const contentDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
+/** Normalize inserted text before applying an edit or measuring its byte length. */
+export function normalizeLineEndings(text: string, lineEnding: "lf" | "crlf" | "cr"): string {
+  if (!text.includes("\r") && !text.includes("\n")) return text;
+  const lf = text.replace(/\r\n|\r/g, "\n");
+  switch (lineEnding) {
+    case "lf":
+      return lf;
+    case "crlf":
+      return lf.replace(/\n/g, "\r\n");
+    case "cr":
+      return lf.replace(/\n/g, "\r");
+  }
+}
+
 /** Number of U+FFFD characters in `text`. */
 function replacementCharCount(text: string): number {
   let count = 0;

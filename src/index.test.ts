@@ -20,6 +20,69 @@ import {
 } from "./index.js";
 
 describe("public package entry point", () => {
+  it("honors the diff strategy on a detached state", () => {
+    const doc = store.createDocumentStore({ content: "abc" });
+    const state = doc.getSnapshot();
+    const next = diff.setValue(state, "!abc!", { strategy: "diff" });
+    expect(next.revision).toBe(state.revision + 2);
+    expect(scan.getValue(next.pieceTable)).toBe("!abc!");
+    expect(doc.getSnapshot()).toBe(state);
+  });
+
+  it("computes diff offsets in the original bytes, including a leading file BOM", () => {
+    const doc = store.createDocumentStore({ content: "\uFEFFhello" });
+    const next = store.setValue(doc, "hello!", { strategy: "diff" });
+    expect(scan.getValue(next.pieceTable)).toBe("hello!");
+    expect(next.pieceTable.totalLength).toBe(9);
+    expect(scan.getValue(doc.dispatch(store.DocumentActions.undo()).pieceTable)).toBe("hello");
+  });
+
+  it("uses raw byte boundaries for malformed UTF-8 in a diff", () => {
+    const doc = store.createDocumentStore({ chunked: true });
+    const state = doc.dispatch(store.DocumentActions.loadChunk(0, Uint8Array.of(0xff, 97, 98, 99)));
+    expect(diff.setValueWithDiff(state, "\uFFFDabc")).toBe(state);
+    const target = "\uFFFDa!bc";
+    expect(scan.getValue(diff.setValueWithDiff(state, target).pieceTable)).toBe(target);
+    expect(scan.getValue(store.setValue(doc, target, { strategy: "diff" }).pieceTable)).toBe(
+      target,
+    );
+    expect(doc.dispatch(store.DocumentActions.undo()).pieceTable.totalLength).toBe(4);
+  });
+
+  it.each(["fast", "diff"] as const)(
+    "keeps a later chunk's leading U+FEFF visible to %s",
+    (strategy) => {
+      const doc = store.createDocumentStore({ chunked: true });
+      const state = doc.dispatch(
+        store.DocumentActions.loadChunk(1, new TextEncoder().encode("\uFEFFabc")),
+      );
+      expect(scan.getValue(state.pieceTable)).toBe("\uFEFFabc");
+      expect(diff.setValueAuto(state, "\uFEFFabc", { strategy })).toBe(state);
+      expect(scan.getValue(diff.setValueAuto(state, "abc", { strategy }).pieceTable)).toBe("abc");
+      expect(scan.getValue(store.setValue(doc, "abc", { strategy }).pieceTable)).toBe("abc");
+    },
+  );
+
+  it.each([
+    ["crlf", "\n", "\r\n"],
+    ["lf", "\r\n", "\n"],
+  ] as const)(
+    "counts normalized %s bytes before subsequent diff edits",
+    (lineEnding, input, output) => {
+      const doc = store.createDocumentStore({
+        content: "abc",
+        lineEnding,
+        normalizeInsertedLineEndings: true,
+      });
+      const target = input + "ab!c";
+      const expected = output + "ab!c";
+      const detached = diff.setValueWithDiff(doc.getSnapshot(), target);
+      const live = store.setValue(doc, target, { strategy: "diff" });
+      expect(scan.getValue(detached.pieceTable)).toBe(expected);
+      expect(scan.getValue(live.pieceTable)).toBe(expected);
+    },
+  );
+
   it("initializes every runtime namespace", () => {
     expect(attention.emptyState).toBeDefined();
     expect(checkpoint.create).toBeTypeOf("function");

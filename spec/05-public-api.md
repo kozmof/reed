@@ -126,7 +126,9 @@ Returns a `StreamingDocumentLoader` with:
 - `setViewport(startChunkIndex, endChunkIndex)` — load viewport chunks, pin/prefetch the configured surrounding window
 - `dispose()` — release loader resources
 
-Config (`StreamingDocumentLoaderConfig`): `prefetchWindowSize`, `chunkManagerConfig`.
+`StreamingDocumentLoaderConfig` accepts `prefetchWindowSize`, `chunkManagerConfig` and `columns`.
+Construction throws `RangeError` before starting the manager if byte lengths, line counts or
+the table's column count conflict with an existing declaration.
 
 ### 2.6 Flat `createReconciliationScheduler(mode, options)`
 
@@ -398,6 +400,11 @@ Choose the helper for the state you own.
 - `store.setValue(doc, newContent, options?)` updates a live store with notifications, events, and transaction rollback.
 - `diff.setValue(state, newContent, options?)` returns a detached state.
 - Both helpers default to one changed range. Pass `{ strategy: "diff" }` for finer edit ranges.
+- `diff.setValueAuto` is an alias of `diff.setValue`.
+- The diff strategy accounts for a file's leading byte order mark and the byte lengths of normalized inserts.
+  On malformed UTF-8 it computes one replacement against the original bytes.
+- Pass a full `DocumentState` to `diff.computeSetValueActionsFromStateWithDiff` when the store
+  normalizes inserted line endings. Passing a `PieceTableState` assumes the store keeps them unchanged.
 
 ## 6. Breaking Changes
 
