@@ -26,7 +26,8 @@ Fully implemented:
   - Chunk pinning via `setActiveChunks` to prevent hot-chunk eviction
   - Cooperative cancellation via `cancelPendingOutside` and the loader abort signal
 - `DECLARE_CHUNK_METADATA` pre-declares per-chunk byte lengths and line counts so `query.getLineCount` reports the expected count across unloaded ranges
-- A direct `LOAD_CHUNK` or `LOAD_CHUNKS` is refused as a whole when a chunk is empty, contradicts the declared file geometry, or the store is not in chunked mode. The state stays the same and the store's `logger` receives a warning. Check `pieceTable.chunkMap` to detect a refused load without a logger. `ChunkManager` checks bytes before dispatch and rejects the load instead
+- `LOAD_CHUNKS` skips resident chunks and considers only the first occurrence of each missing chunk index. Eager table validation follows the same rule.
+- A direct `LOAD_CHUNK` or `LOAD_CHUNKS` is refused as a whole when a chunk to load is empty, contradicts the declared file geometry, or the store is not in chunked mode. The state stays the same and the store's `logger` receives a warning. Check `pieceTable.chunkMap` to detect a refused load without a logger. `ChunkManager` checks bytes before dispatch and rejects the load instead
 - A refused `DECLARE_CHUNK_METADATA` also leaves the state the same and warns through the store's `logger`
 - `query.getResidentLineCount` reports the lines represented by the current line tree
 - `query.getLineCountInfo` returns resident, unloaded, expected, and completion fields together

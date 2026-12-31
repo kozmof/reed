@@ -6,11 +6,9 @@
  * that is not a table pays one comparison per edit.
  */
 
-import type { LoadChunkAction, LoadChunksAction } from "../../types/actions.js";
 import type { ChunkMetadata, DocumentState } from "../../types/state.js";
 import { byteOffset } from "../../types/branded.js";
 import {
-  canonicalFormProblem,
   CELL_DELIMITER,
   CELL_ESCAPE,
   CR,
@@ -21,7 +19,6 @@ import {
   US,
 } from "../core/cell-format.js";
 import { getBytes, getRawByte } from "../core/piece-table.js";
-import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 
 export function assertCellText(text: string): void {
   if (!isEncodedCell(text)) {
@@ -123,22 +120,4 @@ export function rowCountProblem(
   return rows === declared
     ? null
     : `chunk ${chunkIndex} has ${rows} rows, but ${declared} are declared`;
-}
-
-/**
- * Why a chunk that `action` loads is not in the canonical form, or null, for a store
- * that checks text on load (see `TableConfig.validateOnLoad`).
- */
-export function chunkFormatProblem(
-  { table, pieceTable }: DocumentState,
-  action: LoadChunkAction | LoadChunksAction,
-): string | null {
-  if (table === undefined || table.fileColumns === null) return null;
-  for (const { chunkIndex, data } of action.type === "LOAD_CHUNK" ? [action] : action.chunks) {
-    if (pieceTable.chunkMap.has(chunkIndex)) continue;
-    const found = canonicalFormProblem(unwrapReadonlyUint8Array(data), table.fileColumns);
-    if (found !== null)
-      return `row ${found.row} of chunk ${chunkIndex} is not valid: ${found.problem}`;
-  }
-  return null;
 }

@@ -43,7 +43,7 @@ import { withEvents } from "./event-store.js";
 import { createStoreListeners } from "./store-listeners.js";
 import { createTableApi } from "./table-api.js";
 import { openRestoredState } from "./table-restore.js";
-import { chunkFormatProblem } from "./table-rules.js";
+import { chunkFormatProblem } from "./chunk-actions.js";
 import { createReconciliationScheduler } from "./reconciliation-scheduler.js";
 
 /**
@@ -413,6 +413,9 @@ function createStoreOverState(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    // Release every saved snapshot without rolling back or notifying subscribers.
+    transaction.emergencyReset();
+    state = closeHistoryGroup(state);
     maintenance.reset();
     disposeListeners();
     deferredWarnings = [];

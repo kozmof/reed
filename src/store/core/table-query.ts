@@ -43,7 +43,8 @@ function firstFileRow(state: DocumentState, block: number): number | null {
  * The name of row `fileRow` of the whole file, whether it is in memory or not. Null
  * when there is no such row, or while the chunks are not declared.
  *
- * O(log K * log n) for K chunks, plus the changed rows of one chunk.
+ * O(log K * log n) for K chunks with indexed counts, plus visibility checks
+ * for the segments of one block. Building the count indexes costs O(K log K).
  */
 export function getRowRefAtFileRow(state: DocumentState, fileRow: number): RowRef | null {
   const { table } = state;

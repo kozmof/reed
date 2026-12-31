@@ -9,6 +9,7 @@ import { canUndo, canRedo, getUndoCount, getRedoCount, isHistoryEmpty } from "./
 import { createInitialState, withState } from "./../core/state.js";
 import { documentReducer } from "./reducer.js";
 import { DocumentActions } from "./actions.js";
+import { createCheckpoint, restoreCheckpoint } from "./checkpoint.js";
 import type { DocumentState, HistoryState, HistoryTextChange } from "../../types/state.js";
 import { pstackFromArray, pstackPush } from "../../types/state.js";
 import { byteOffset, byteLength } from "../../types/branded.js";
@@ -608,6 +609,21 @@ describe("undo and redo caret contract", () => {
 // =============================================================================
 
 describe("Undo coalescing", () => {
+  it("preserves separately encoded surrogate halves across undo, redo and restore", () => {
+    let state = createInitialState({ undoGroupTimeout: 300, content: "ab" });
+    state = documentReducer(state, DocumentActions.insert(byteOffset(1), "x\uD83D", undefined, 1));
+    state = documentReducer(state, DocumentActions.insert(byteOffset(5), "\uDE00y", undefined, 2));
+    expect(getUndoCount(state)).toBe(1);
+    expect(getValue(state.pieceTable)).toBe("ax\uFFFD\uFFFDyb");
+    for (const snapshot of [state, restoreCheckpoint(createCheckpoint(state))]) {
+      const undone = documentReducer(snapshot, DocumentActions.undo());
+      expect(getValue(undone.pieceTable)).toBe("ab");
+      const redone = documentReducer(undone, DocumentActions.redo());
+      expect(getValue(redone.pieceTable)).toBe(getValue(state.pieceTable));
+      expect(redone.pieceTable.totalLength).toBe(state.pieceTable.totalLength);
+    }
+  });
+
   it("should not coalesce when timeout is 0 (default)", () => {
     let state = createInitialState();
     state = documentReducer(state, DocumentActions.insert(byteOffset(0), "a"));

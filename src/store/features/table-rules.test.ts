@@ -308,6 +308,32 @@ describe("chunks of a table", () => {
     expect(load(0, "a|\r|b\n")).toContain("chunk 0 holds a CR");
   });
 
+  it.each(["lazy", "eager"] as const)(
+    "uses the first occurrence of each chunk in %s mode",
+    (validateOnLoad) => {
+      const { store, data, warnings, text } = openChunks(chunks, 2, { validateOnLoad });
+      const first = { chunkIndex: 0, data: data[0]! };
+      const bad = { chunkIndex: 0, data: encode("a0-b0\n") };
+      const other = { chunkIndex: 2, data: data[2]! };
+      store.dispatch(DocumentActions.loadChunks([first, bad, other]));
+      expect(text()).toBe("a0|b0\na3|b3\n");
+      expect(warnings).toEqual([]);
+    },
+  );
+
+  it("rejects the whole batch when the first occurrence fails eager validation", () => {
+    const { store, data, warnings, text } = openChunks(chunks, 2, { validateOnLoad: "eager" });
+    store.dispatch(
+      DocumentActions.loadChunks([
+        { chunkIndex: 2, data: data[2]! },
+        { chunkIndex: 0, data: encode("a0-b0\n") },
+        { chunkIndex: 0, data: data[0]! },
+      ]),
+    );
+    expect(text()).toBe("");
+    expect(warnings[0]).toContain("row 0 of chunk 0 is not valid");
+  });
+
   it("checks rows on load only with validateOnLoad: eager", () => {
     const bad = ["a0|b0\n", "a1|b1\na2|b2\n", "a3bb3\n"];
     const eager = openChunks(bad, 2, { validateOnLoad: "eager" });

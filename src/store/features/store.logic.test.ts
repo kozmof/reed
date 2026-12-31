@@ -1408,6 +1408,43 @@ describe("Type Guards", () => {
     expect(cancelCount).toBe(1);
   });
 
+  it("closes a nested history group on disposal without notifying or undoing edits", () => {
+    const store = createDocumentStore({ reconcileMode: "none" });
+    const listener = vi.fn();
+    store.subscribe(listener);
+    store.beginTransaction();
+    store.beginTransaction({ groupHistory: true });
+    store.dispatch(DocumentActions.insert(byteOffset(0), "saved"));
+    store.dispose();
+    expect(store.isInTransaction()).toBe(false);
+    expect(store.getSnapshot().history.group).toBeUndefined();
+    expect(getValue(store.getSnapshot().pieceTable)).toBe("saved");
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!globalThis.gc)("releases nested transaction snapshots on disposal", async () => {
+    const store = createDocumentStore({ reconcileMode: "none", historyLimit: 0 });
+    const begin = () => {
+      store.dispatch(DocumentActions.insert(byteOffset(0), "x"));
+      const saved = new WeakRef(store.getSnapshot());
+      store.beginTransaction();
+      return saved;
+    };
+    const saved = [begin(), begin()];
+    store.dispatch(DocumentActions.insert(byteOffset(0), "y"));
+    const current = store.getSnapshot();
+    store.dispose();
+    // WeakRef keeps its target alive until the current task finishes.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      globalThis.gc!();
+      if (saved.every((ref) => ref.deref() === undefined)) break;
+    }
+    expect(saved.every((ref) => ref.deref() === undefined)).toBe(true);
+    expect(store.getSnapshot()).toBe(current);
+    expect(store.isInTransaction()).toBe(false);
+  });
+
   it("should ignore mutation and scheduling APIs after dispose", async () => {
     let scheduleCount = 0;
     const store = createDocumentStore({

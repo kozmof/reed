@@ -4,6 +4,18 @@ import type { HistoryChange, HistoryEntry, HistoryTextChange } from "../../types
 import { coalescedTails, isTextChange, lastHistoryChange } from "./history-entry.js";
 
 /**
+ * Each insertion was encoded separately. Joining two lone surrogates must preserve
+ * the two U+FFFD characters already stored in the document. Check the incoming
+ * text first so ordinary typing never needs to scan the accumulated string.
+ */
+function joinInserts(left: string, right: string): string {
+  if (/^[\uDC00-\uDFFF]/.test(right) && /[\uD800-\uDBFF]$/.test(left)) {
+    return left.slice(0, -1) + "\uFFFD\uFFFD" + right.slice(1);
+  }
+  return left + right;
+}
+
+/**
  * Only contiguous edits with the same placement key merge. Their anchored
  * positions have the same distance as their resident offsets, even if a
  * chunk loaded between edits. Raw bytes must stay separate for exact undo.
@@ -38,7 +50,12 @@ export function coalesceEntry(
     type: incoming.type,
     position: backspace ? incoming.position : last.position,
     afterChunk: last.afterChunk,
-    text: backspace ? incoming.text + last.text : last.text + incoming.text,
+    text:
+      incoming.type === "insert"
+        ? joinInserts(last.text, incoming.text)
+        : backspace
+          ? incoming.text + last.text
+          : last.text + incoming.text,
     byteLength: byteLength(last.byteLength + incoming.byteLength),
   });
   const base = coalescedTails.get(entry)?.base ?? entry.changes;

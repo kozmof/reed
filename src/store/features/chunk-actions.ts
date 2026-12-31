@@ -10,6 +10,7 @@
 import type { ChunkMetadata, DocumentState, LineIndexState, PieceNode } from "../../types/state.js";
 import { pstackSize } from "../../types/state.js";
 import type {
+  ChunkLoad,
   DeclareChunkMetadataAction,
   EvictChunkAction,
   EvictChunksAction,
@@ -27,7 +28,7 @@ import {
   getRawByte,
   pieceTableDelete,
 } from "../core/piece-table.js";
-import { LF, TableFormatError } from "../core/cell-format.js";
+import { canonicalFormProblem, LF, TableFormatError } from "../core/cell-format.js";
 import { rebuildRows, type Rows } from "../core/row-rebuild.js";
 import {
   createTableState,
@@ -334,6 +335,39 @@ function chunkLoadProblem(
   );
 }
 
+/** Validation, loading and rejection reporting all use the first occurrence
+ * of each chunk that is missing from the snapshot. */
+function* chunksToLoad(
+  { pieceTable }: DocumentState,
+  action: LoadChunkAction | LoadChunksAction,
+): Generator<ChunkLoad> {
+  if (action.type === "LOAD_CHUNK") {
+    if (!pieceTable.chunkMap.has(action.chunkIndex)) yield action;
+    return;
+  }
+  const seen = new Set<number>();
+  for (const chunk of action.chunks) {
+    if (seen.has(chunk.chunkIndex) || pieceTable.chunkMap.has(chunk.chunkIndex)) continue;
+    seen.add(chunk.chunkIndex);
+    yield chunk;
+  }
+}
+
+/** Check the canonical form of the chunks an eager table store would load. */
+export function chunkFormatProblem(
+  state: DocumentState,
+  action: LoadChunkAction | LoadChunksAction,
+): string | null {
+  const columns = state.table?.fileColumns;
+  if (columns == null) return null;
+  for (const { chunkIndex, data } of chunksToLoad(state, action)) {
+    const found = canonicalFormProblem(unwrapReadonlyUint8Array(data), columns);
+    if (found !== null)
+      return `row ${found.row} of chunk ${chunkIndex} is not valid: ${found.problem}`;
+  }
+  return null;
+}
+
 /**
  * Why a LOAD_CHUNK or LOAD_CHUNKS that left `state` unchanged was rejected, or
  * null when it had nothing to load: no chunks, or only chunks already in
@@ -345,13 +379,9 @@ export function chunkLoadRejection(
   action: LoadChunkAction | LoadChunksAction,
 ): string | null {
   const { pieceTable } = state;
-  const chunks = action.type === "LOAD_CHUNK" ? [action] : action.chunks;
-  if (chunks.length === 0) return null;
+  if (action.type === "LOAD_CHUNKS" && action.chunks.length === 0) return null;
   if (!pieceTable.chunked) return "the store is not in chunked mode";
-  const seen = new Set<number>();
-  for (const { chunkIndex, data } of chunks) {
-    if (seen.has(chunkIndex) || pieceTable.chunkMap.has(chunkIndex)) continue;
-    seen.add(chunkIndex);
+  for (const { chunkIndex, data } of chunksToLoad(state, action)) {
     const problem = chunkLoadProblem(pieceTable, chunkIndex, data.length);
     if (problem !== null) return problem;
     if (state.table !== undefined) {
@@ -384,24 +414,17 @@ export function withPersistentChunkMaps(state: DocumentState): DocumentState {
   });
 }
 
-export function loadChunk(state: DocumentState, action: LoadChunkAction): DocumentState {
-  return loadChunks(state, {
-    type: "LOAD_CHUNKS",
-    chunks: [action],
-  });
-}
-
-export function loadChunks(state: DocumentState, action: LoadChunksAction): DocumentState {
+export function loadChunks(
+  state: DocumentState,
+  action: LoadChunkAction | LoadChunksAction,
+): DocumentState {
   if (!state.pieceTable.chunked) return state;
-  if (action.chunks.length === 0) return state;
+  if (action.type === "LOAD_CHUNKS" && action.chunks.length === 0) return state;
 
   const { table } = state;
   const built = new Map<number, Rows>();
   const prepared: Array<{ chunkIndex: number; data: Uint8Array }> = [];
-  const seen = new Set<number>();
-  for (const chunk of action.chunks) {
-    if (seen.has(chunk.chunkIndex) || state.pieceTable.chunkMap.has(chunk.chunkIndex)) continue;
-    seen.add(chunk.chunkIndex);
+  for (const chunk of chunksToLoad(state, action)) {
     // Copy from the raw bytes: copying through the read-only proxy reads every
     // byte through its get trap.
     const data = new Uint8Array(unwrapReadonlyUint8Array(chunk.data));

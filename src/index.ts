@@ -4,7 +4,7 @@
  * Main entry point with public API namespaces and supporting exports:
  *
  * - `store.*`     — store lifecycle, actions, type guards, and unsafe low-level helpers
- * - `query.*`     — O(1) and tree-height-bounded read operations
+ * - `query.*`     — indexed lookups and range reads, including lazy index construction
  * - `scan.*`      — O(n) operations (full document traversals)
  * - `events.*`    — event emitter and document event factories
  * - `rendering.*` — viewport calculations and position/line-column conversion

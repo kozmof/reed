@@ -250,8 +250,9 @@ export interface ChunkLoad {
 }
 
 /**
- * Load multiple chunks in one reducer transition. One chunk the store refuses
- * (see {@link LoadChunkAction}) refuses the whole action.
+ * Load multiple chunks in one reducer transition. Only the first occurrence
+ * of each missing chunk is considered. If the store refuses any of those
+ * chunks (see {@link LoadChunkAction}), it refuses the whole action.
  */
 export interface LoadChunksAction {
   readonly type: "LOAD_CHUNKS";

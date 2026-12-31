@@ -49,7 +49,6 @@ import {
   declareChunkMetadata,
   evictChunk,
   evictChunks,
-  loadChunk,
   loadChunks,
 } from "./chunk-actions.js";
 
@@ -457,8 +456,6 @@ function reduceAction(
       return declareChunkMetadata(state, action);
 
     case "LOAD_CHUNK":
-      return loadChunk(state, action);
-
     case "LOAD_CHUNKS":
       return loadChunks(state, action);
 

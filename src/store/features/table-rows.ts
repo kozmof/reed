@@ -280,6 +280,8 @@ export function insertRows(state: DocumentState, change: RowInsertChange): Table
   const hidden = new HiddenEditor(table);
   const all =
     given.length === table.visibleColumns.length && given.every((column, i) => column === i);
+  // Build the default row once, then write each supplied cell directly into its column.
+  const values = all || given.length === 0 ? null : table.visibleColumns.map(({ value }) => value);
   rows.forEach((text, i) => {
     if (given.length === 0) {
       if (text !== "") throw new RangeError(`row ${i} has text but no columns`);
@@ -290,15 +292,13 @@ export function insertRows(state: DocumentState, change: RowInsertChange): Table
       throw new RangeError(`row ${i} has ${cells.length} cells for ${given.length} columns`);
     }
     cells.forEach(assertCellText);
-    const values = all
-      ? text
-      : table.visibleColumns
-          .map(({ value }, column) => cells[given.indexOf(column)] ?? value)
-          .join(CELL_DELIMITER);
+    if (values !== null) {
+      for (let j = 0; j < given.length; j++) values[given[j]!] = cells[j]!;
+    }
     hidden.hideRow(block, {
       row: rowAfter(inserted.first, i),
       columns: table.visibleColumns,
-      text: values,
+      text: values === null ? text : values.join(CELL_DELIMITER),
     });
   });
   return addOperation(

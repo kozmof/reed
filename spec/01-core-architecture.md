@@ -112,7 +112,13 @@ maintenance on the committed or restored snapshot.
 
 `store.createDocumentStoreWithEvents()` wraps the base store with typed event emission.
 
-Idle maintenance runs in resumable batches with a 5 ms cooperative budget and a cap of 1,024 work units per callback. Compaction copies at most 64 KiB per copy step. Native buffer allocation and garbage collection can exceed the time budget. Completed results are published only if their source state is still current. Transactions defer maintenance, and disposal releases unfinished jobs.
+Each idle callback has a cooperative budget of 5 ms. It can run several batches
+of up to 1,024 work units each while time remains. Compaction copies at most
+64 KiB per copy step. Native buffer allocation and garbage collection can exceed
+the time budget. The store publishes completed work only while the source index
+or piece table is still current. Transactions defer maintenance. Disposal clears
+unfinished jobs and saved transaction snapshots, closes any open history group
+and retains the current edits without notifying subscribers.
 
 Explicit synchronous reconciliation and custom schedulers that call `performWork()` without a yield predicate retain blocking behavior. Custom schedulers can pass a yield predicate and resume when `performWork` returns `true`.
 

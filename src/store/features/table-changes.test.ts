@@ -670,6 +670,22 @@ describe("APPLY_TABLE_CHANGES", () => {
     expect(text()).toBe("a|v|b\n|v|\ny|v|x\nc|v|d\n");
   });
 
+  it("maps multiple wide rows with reordered and omitted columns", () => {
+    const width = 4096;
+    const original = US.repeat(width - 1) + "\n";
+    const store = createDocumentStore({ content: original, table: {}, reconcileMode: "none" });
+    const columns = Array.from({ length: width / 2 }, (_, i) => width - 1 - 2 * i);
+    const rows = ["a", "b"].map((prefix) => columns.map((col) => prefix + col).join(US));
+    const expected = ["a", "b"].map(
+      (prefix) =>
+        Array.from({ length: width }, (_, col) => (col % 2 ? prefix + col : "")).join(US) + "\n",
+    );
+    store.dispatch(DocumentActions.applyTableChanges([{ ...insert, columns, rows }]));
+    expect(textOf(store.getSnapshot())).toBe(original + expected.join(""));
+    expect(textOf(store.dispatch(DocumentActions.undo()))).toBe(original);
+    expect(textOf(store.dispatch(DocumentActions.redo()))).toBe(original + expected.join(""));
+  });
+
   it("gives the same state through the reducer as through the store", () => {
     const { store } = wholeTable(parse("a|b c|d"));
     let state = store.getSnapshot();
