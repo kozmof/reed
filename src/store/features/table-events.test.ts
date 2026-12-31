@@ -12,7 +12,7 @@ import type { ColumnRef, RowRef, TableChange } from "../../types/table.js";
 import { cellKey } from "../core/table-state.js";
 import { getText } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
-import type { TableChangeEvent } from "./events.js";
+import { getAffectedRanges, type ContentChangeEvent, type TableChangeEvent } from "./events.js";
 import { createDocumentStoreWithEvents, withTransaction } from "./store.js";
 
 const RUNS = Number(process.env.TABLE_FUZZ_RUNS ?? 25);
@@ -187,6 +187,33 @@ describe("table-change", () => {
         { ...set, value: "y" },
       ),
     );
+  });
+
+  it("omits unchanged cells from mixed pastes and preserves the submitted action", () => {
+    const store = open("a|b");
+    const taken = listen(store);
+    const content: ContentChangeEvent[] = [];
+    store.addEventListener("content-change", (event) => content.push(event));
+    store.table.pasteCells(0, 0, [["a", "xyz"]]);
+    const cell = { type: "cell-set", row: [0, 0], column: 1 };
+    expect(taken()).toEqual(local({ ...cell, value: "xyz" }));
+    expect(content).toHaveLength(1);
+    const { action, prevState, nextState, affectedRanges } = content[0]!;
+    expect(affectedRanges).toEqual([[2, 5]]);
+    expect(getAffectedRanges(action, prevState, nextState)).toEqual(affectedRanges);
+    expect(action).toMatchObject({ changes: [{ value: "a" }, { value: "xyz" }] });
+    store.dispatch(DocumentActions.undo());
+    expect(taken()).toEqual(local({ ...cell, value: "b" }));
+    store.dispose();
+  });
+
+  it("compares repeated assignments with the preceding edit even without history", () => {
+    const store = createDocumentStoreWithEvents({ content: "a\n", table: {}, historyLimit: 0 });
+    const taken = listen(store);
+    const set = (value: string) => ({ type: "cell-set", row: [0, 0], column: 0, value }) as const;
+    store.dispatch(DocumentActions.applyTableChanges(["a", "b", "b", "a"].map(set)));
+    expect(taken()).toEqual(local(set("b"), set("a")));
+    store.dispose();
   });
 
   it("does not fire when the table stays the same", () => {

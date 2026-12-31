@@ -2,7 +2,15 @@ import type { ReadonlyUint8Array } from "../../types/branded.js";
 
 const READONLY_UINT8_ARRAY_ERROR = "Cannot mutate a read-only Uint8Array";
 
-const UINT8_ARRAY_MUTATORS = new Set(["copyWithin", "fill", "reverse", "set", "sort"]);
+const UINT8_ARRAY_MUTATORS = new Set([
+  "copyWithin",
+  "fill",
+  "reverse",
+  "set",
+  "setFromBase64",
+  "setFromHex",
+  "sort",
+]);
 
 const UINT8_ARRAY_CALLBACKS = new Set([
   "forEach",

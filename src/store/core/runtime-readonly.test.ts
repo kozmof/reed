@@ -40,6 +40,17 @@ describe("asReadonlyUint8Array", () => {
     expect(() => (ro as Uint8Array).sort()).toThrow(TypeError);
   });
 
+  it.each([
+    ["setFromHex", "ff"],
+    ["setFromBase64", "/w=="],
+  ])("blocks %s on runtimes with typed array decoders", (method, value) => {
+    const raw = new Uint8Array([1]);
+    if (!(method in raw)) return;
+    const bytes = asReadonlyUint8Array(raw);
+    expect(() => Reflect.get(bytes, method)(value)).toThrow(TypeError);
+    expect(raw[0]).toBe(1);
+  });
+
   it("should throw on property assignment", () => {
     const raw = new Uint8Array([1, 2, 3]);
     const ro = asReadonlyUint8Array(raw);

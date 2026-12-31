@@ -130,7 +130,8 @@ export interface TableChangeEvent extends DocumentEvent {
   readonly type: "table-change";
   /**
    * What changed, by the names of rows and columns. Each change applies to the
-   * table that those before it left. Worked out from the two states on first read.
+   * table that those before it left. Cell assignments that leave the value unchanged
+   * are omitted. The submitted action remains available through the event origin.
    */
   readonly changes: readonly TableChange[];
   /** Whether APPLY_REMOTE made the change. */
@@ -875,7 +876,8 @@ function insertedTextForState(actionText: string, state: DocumentState): string 
  * always a single-element array. For APPLY_EDITS each edit contributes the
  * range its text has after every edit, in ascending order, so an edit that only
  * deletes contributes an empty range. For APPLY_TABLE_CHANGES, which needs
- * `nextState`, see `ContentChangeEvent.affectedRanges`. For APPLY_REMOTE with non-contiguous
+ * `nextState`, pass `prevState` too to omit unchanged cell assignments.
+ * See `ContentChangeEvent.affectedRanges`. For APPLY_REMOTE with non-contiguous
  * changes, each change contributes its own [start, end) range.
  */
 export function getAffectedRanges(
@@ -966,7 +968,7 @@ export function getAffectedRanges(
     }
     case "APPLY_TABLE_CHANGES":
       if (nextState === undefined) return [[byteOffset(0), byteOffset(0)]];
-      return tableAffectedRanges(action, nextState);
+      return tableAffectedRanges(action.changes, nextState, prevState);
     default:
       return [[byteOffset(0), byteOffset(0)]];
   }

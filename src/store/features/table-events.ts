@@ -1,15 +1,11 @@
 /** Describes what an action did to a table, for the events of a store. */
 
 import { byteOffset, type ByteOffset } from "../../types/branded.js";
-import {
-  isTextEditAction,
-  type ApplyTableChangesAction,
-  type DocumentAction,
-} from "../../types/actions.js";
+import { isTextEditAction, type DocumentAction } from "../../types/actions.js";
 import type { DocumentState, HistoryChange, HistoryEntry } from "../../types/state.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
-import type { CellEditChange, RowRange, TableChange } from "../../types/table.js";
-import { rowOfTable } from "../core/cell-index.js";
+import type { CellEditChange, RowRange, TableChange, TableEdit } from "../../types/table.js";
+import { getCellText, rowOfTable } from "../core/cell-index.js";
 import { columnNumber } from "../core/row-rebuild.js";
 import {
   blockOfRow,
@@ -227,8 +223,9 @@ function* rangesOfRows(
 
 /** The byte ranges of `state` that `action`, which led to it, changed. */
 export function tableAffectedRanges(
-  { changes }: ApplyTableChangesAction,
+  changes: readonly TableEdit[],
   state: DocumentState,
+  prevState?: DocumentState,
 ): readonly (readonly [ByteOffset, ByteOffset])[] {
   const { visibleColumns, operations } = tableOf(state);
   const ranges: (readonly [number, number])[] = [];
@@ -238,6 +235,19 @@ export function tableAffectedRanges(
       const line = lineOfRow(state, change.row);
       const column = columnNumber(visibleColumns, change.column);
       if (line === null || column < 0) continue;
+      // Standalone getAffectedRanges receives the original action. A cell that
+      // differs from its initial value at any step contributes its final range.
+      // Store events already have the applied list and skip this extra read.
+      if (prevState?.table) {
+        const oldLine = lineOfRow(prevState, change.row);
+        const oldCol = columnNumber(prevState.table.visibleColumns, change.column);
+        if (
+          oldLine !== null &&
+          oldCol >= 0 &&
+          getCellText(prevState, oldLine, oldCol) === change.value
+        )
+          continue;
+      }
       const { start, end, delimiters } = rowOfTable(state, line)!;
       ranges.push([
         column === 0 ? start : start + delimiters[column - 1]! + 1,

@@ -62,6 +62,8 @@ type ByteArrayCallback<R> = (value: number, index: number, array: ReadonlyUint8A
 export interface ReadonlyUint8Array extends Omit<
   Readonly<Uint8Array>,
   | "set"
+  | "setFromBase64"
+  | "setFromHex"
   | "fill"
   | "copyWithin"
   | "reverse"

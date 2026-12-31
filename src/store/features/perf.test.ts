@@ -1110,7 +1110,11 @@ describe("Attentions and tables", () => {
     });
     assertPerf("delete every other row", deleteMs, 1_500);
     const pasteMs = bench(() => {
-      store.table.pasteCells(0, 0, new Array(rows / 2).fill(["x"]));
+      store.table.pasteCells(
+        0,
+        0,
+        Array.from({ length: rows / 2 }, () => ["x"]),
+      );
     });
     assertPerf("paste between deleted rows", pasteMs, 1_000);
     const groupMs = bench(() => {

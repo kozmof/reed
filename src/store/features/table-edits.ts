@@ -28,7 +28,7 @@ import {
 import { historyPush, selectionReader } from "./edit.js";
 import { keepSameSelection } from "./history-anchor.js";
 import { recordSelection, restoreSelection } from "./table-selection.js";
-import { applyOperation, operationChange } from "./table-changes.js";
+import { applyOperation, discardHiddenValues, operationChange } from "./table-changes.js";
 import { assertCellText } from "./table-rules.js";
 import { type CellTextEdit, editCells, withAttentionsMoved } from "./table-text.js";
 
@@ -122,16 +122,21 @@ export function applyTableEdits(
   state: DocumentState,
   edits: readonly TableEdit[],
   timestamp: number | undefined,
-): DocumentState {
+): { state: DocumentState; applied: readonly TableEdit[] } {
   if (state.table === undefined) {
     throw new RangeError("APPLY_TABLE_CHANGES requires a store created with the table option");
   }
   let text = state;
+  // Reuse the submitted list unless a cell assignment did nothing. Decide here,
+  // in execution order, even if another edit in the action sets that cell again.
+  let applied: TableEdit[] | undefined;
+  let added = 0;
   const changes: LogicalHistoryChange[] = [];
   for (let i = 0; i < edits.length; ) {
     const edit = edits[i]!;
     if (edit.type === "cell-set") {
       // Cells in a row go in together, as a paste can set many.
+      const batchStart = i;
       const batch: CellSetChange[] = [];
       const seen = new Set<string>();
       for (let next: TableEdit | undefined = edit; next?.type === "cell-set"; next = edits[i]) {
@@ -148,15 +153,24 @@ export function applyTableEdits(
       }
       const set = setCells(text, batch);
       text = set.state;
-      for (const change of set.changes) if (change !== null) changes.push(change);
+      for (const [index, change] of set.changes.entries()) {
+        if (change === null) {
+          applied ??= edits.slice(0, batchStart + index);
+        } else {
+          changes.push(change);
+          applied?.push(batch[index]!);
+        }
+      }
       continue;
     }
     i++;
     const step = applyOperation(text, edit);
     text = step.state;
     changes.push(operationChange(edit.id, step, 1));
+    applied?.push(edit);
+    added++;
   }
-  if (!hasChanges(changes)) return state;
+  if (!hasChanges(changes)) return { state, applied: [] };
 
   text = carrySelection(state, text);
   const recorded = historyPush(
@@ -167,8 +181,12 @@ export function applyTableEdits(
     selectionReader(text),
     true,
   );
-  return withState(recorded, {
+  const next = withState(recorded, {
     revision: state.revision + 1,
     metadata: Object.freeze({ ...state.metadata, isDirty: true }),
   });
+  return {
+    state: discardHiddenValues(state.history, next, added),
+    applied: applied ? Object.freeze(applied) : edits,
+  };
 }

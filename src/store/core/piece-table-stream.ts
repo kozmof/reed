@@ -1,6 +1,7 @@
 /** Lazy traversal and UTF-8-safe streaming for piece-table content. */
 import type { PieceNode, PieceTableState } from "../../types/state.js";
 import { unwrapReadonlyUint8Array } from "./runtime-readonly.js";
+import { readAddBuffer } from "./growable-buffer.js";
 import { residentStartIsFileStart } from "./chunk-anchor.js";
 
 /**
@@ -45,7 +46,7 @@ function getPieceBufferRaw(
     case "original":
       return unwrapReadonlyUint8Array(state.originalBuffer).subarray(start, end);
     case "add":
-      return state.addBuffer.rawSubarray(start, end);
+      return readAddBuffer(state.addBuffer, start, end);
     case "chunk": {
       const chunk = state.chunkMap.get(piece.chunkIndex);
       if (chunk === undefined) throw new Error(`Chunk ${piece.chunkIndex} is not loaded`);

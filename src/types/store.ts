@@ -202,7 +202,8 @@ export interface ReconcilableDocumentStore extends DocumentStore, TransactionCon
   /**
    * Cancel any pending background maintenance owned by this store.
    * Call when permanently discarding a store instance.
-   * Pending `whenReconciled()` callers are rejected during disposal.
+   * Pending `whenReconciled()` callers are rejected during disposal. A custom
+   * scheduler cancellation error is reported through the diagnostics sink.
    */
   dispose(): void;
 }

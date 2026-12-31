@@ -36,7 +36,7 @@ import {
 } from "./diagnostics.js";
 import { getRedoCount, getUndoCount } from "./history.js";
 import type { DocumentTransition } from "./reducer.js";
-import { changesTable, tableChanges } from "./table-events.js";
+import { changesTable, tableAffectedRanges, tableChanges } from "./table-events.js";
 
 /**
  * Wrap a store in the typed event layer. Shared by the config-built and
@@ -192,7 +192,7 @@ export function withEvents(
   function prepareEventsForAction(
     action: DocumentAction,
     prevState: DocumentState,
-    { state: nextState, historyDropped }: DocumentTransition,
+    { state: nextState, historyDropped, appliedTableEdits }: DocumentTransition,
     originId: number,
     transactionId: number | null,
   ): Array<() => void> {
@@ -227,7 +227,9 @@ export function withEvents(
           action,
           prevState,
           nextState,
-          getAffectedRanges(action, prevState, nextState),
+          appliedTableEdits === undefined
+            ? getAffectedRanges(action, prevState, nextState)
+            : tableAffectedRanges(appliedTableEdits, nextState),
           origin,
         ),
       );
@@ -239,7 +241,7 @@ export function withEvents(
       prepare(
         "table-change",
         createTableChangeEvent(
-          () => tableChanges(action, prevState, nextState),
+          () => appliedTableEdits ?? tableChanges(action, prevState, nextState),
           action.type === "APPLY_REMOTE",
           prevState,
           nextState,

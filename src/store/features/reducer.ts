@@ -5,7 +5,12 @@
  */
 
 import type { DocumentState, HistoryState, SelectionRange } from "../../types/state.js";
-import { textEditsError, type DocumentAction } from "../../types/actions.js";
+import type { TableEdit } from "../../types/table.js";
+import {
+  textEditsError,
+  type ApplyTableChangesAction,
+  type DocumentAction,
+} from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { withState } from "../core/state.js";
 import { getText, isUtf8Boundary } from "../core/piece-table.js";
@@ -128,6 +133,8 @@ export interface DocumentTransition {
   readonly state: DocumentState;
   readonly historyDropped: HistoryLoss | null;
   readonly chunkRejected: string | null;
+  /** Ordered table edits that took effect, independent of history retention. */
+  readonly appliedTableEdits?: readonly TableEdit[];
 }
 
 /** The entries `to` lacks that `from` had, or null when it lacks none. */
@@ -220,6 +227,15 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
         chunkRejected: next === state ? chunkDeclarationRejection(state, action) : null,
       };
     }
+    case "APPLY_TABLE_CHANGES": {
+      const { state: next, applied } = applyTableEdits(state, action.changes, action.timestamp);
+      return {
+        state: next,
+        appliedTableEdits: applied,
+        historyDropped: next.history === state.history ? null : limitLossOf(next.history),
+        chunkRejected: null,
+      };
+    }
     default: {
       // An edit clears redo and can trim the oldest undo entry at the entry
       // limit: that is how editing works, not history lost to something else.
@@ -239,16 +255,16 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
  * Handles all document actions and returns new immutable state.
  */
 export function documentReducer(state: DocumentState, action: DocumentAction): DocumentState {
+  if (action.type === "APPLY_TABLE_CHANGES")
+    return applyTableEdits(state, action.changes, action.timestamp).state;
   const next = reduceAction(state, action);
-  if (state.table === undefined) return next;
-  const added =
-    action.type === "APPLY_TABLE_CHANGES"
-      ? action.changes.filter(({ type }) => type !== "cell-set").length
-      : 0;
-  return discardHiddenValues(state.history, next, added);
+  return state.table === undefined ? next : discardHiddenValues(state.history, next, 0);
 }
 
-function reduceAction(state: DocumentState, action: DocumentAction): DocumentState {
+function reduceAction(
+  state: DocumentState,
+  action: Exclude<DocumentAction, ApplyTableChangesAction>,
+): DocumentState {
   switch (action.type) {
     case "INSERT": {
       const position = validateBoundaryPosition(state, action.start, "INSERT start");
@@ -327,9 +343,6 @@ function reduceAction(state: DocumentState, action: DocumentAction): DocumentSta
       });
       return applyEditBatch(state, edits, action.timestamp);
     }
-
-    case "APPLY_TABLE_CHANGES":
-      return applyTableEdits(state, action.changes, action.timestamp);
 
     case "SET_SELECTION":
       return setSelection(state, action.ranges);
