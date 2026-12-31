@@ -13,7 +13,12 @@ import {
   TableFormatError,
   US,
 } from "../core/cell-format.js";
-import { decodeRun, encodedReplacementCount, textEncoder } from "../core/encoding.js";
+import {
+  decodeRun,
+  encodedReplacementCount,
+  isContinuationByte,
+  textEncoder,
+} from "../core/encoding.js";
 
 /** The format of the file a table is read from. */
 export type TableSourceFormat = "csv" | "tsv" | "canonical";
@@ -141,8 +146,10 @@ export class RowConverter {
       } else if (byte === QUOTE && at === CELL_START) {
         at = QUOTED;
       } else {
-        // Text after a closing quote stays in the cell, as spreadsheets read it.
-        this.#write(byte);
+        // A continuation byte just after a closing quote is always stray.
+        // Mark it with an invalid lead byte so removing the quote cannot join
+        // two broken sequences. The UTF-8 decoder replaces and counts it once.
+        this.#write(at === QUOTE_IN_QUOTED && isContinuationByte(byte) ? 0xff : byte);
         at = PLAIN;
       }
     }

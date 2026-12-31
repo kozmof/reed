@@ -278,11 +278,14 @@ envelope before reading its sections directly. Pass the value to `restore` for
 full validation. Restore entry points accept `unknown` input and check
 line boundaries and UTF-16 lengths against the resident document bytes.
 
-The store entry points accept `DocumentStoreRestoreConfig`, which is `logger` plus
-`reconcileMode` or `scheduler`, and optionally `historyEvictionPolicy` and `historyMaxBytes`. Set `historyEvictionPolicy` to replace
-`history.evictionPolicy` for future evictions. Checkpoints do not store `historyMaxBytes`, so pass it
-again to keep the limit. The next edit applies it to the restored history. Content, history limit, line ending, chunk size, and the other
-state-bearing options come from the checkpoint. Passing one throws rather than being ignored.
+Use `DocumentStoreRestoreConfig` to set `logger` and either `reconcileMode` or `scheduler`.
+Pass `table` to [resume table editing](12-tables.md#51-checkpoints).
+Set `historyEvictionPolicy` to override the saved policy for future evictions.
+
+Version 3 checkpoints preserve `historyMaxBytes` when set. Versions 1 and 2 have no saved byte limit.
+Pass `historyMaxBytes` on restore to set or replace the limit. The next edit applies it to the restored history.
+The checkpoint supplies the content, history entry limit, line ending and chunk layout.
+Passing any of these in the restore configuration throws.
 
 Restoring into an event store emits nothing. The first event a subscriber sees is the one their
 own first dispatch produces.

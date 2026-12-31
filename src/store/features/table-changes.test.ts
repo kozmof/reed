@@ -773,6 +773,30 @@ describe("chunks that are not loaded", () => {
     for (let chunk = 0; chunk < 3; chunk++) subject.load(chunk);
   };
 
+  it("keeps row deletion deltas in ascending key order across chunks", () => {
+    const opened = chunkedTable(file);
+    loadAll(opened);
+    const { store, table, text } = opened;
+    const original = text();
+    table.deleteRow(0, 4);
+    const deltas = [
+      [-1, -12],
+      [0, -6],
+      [1, -6],
+    ];
+    expect(store.getSnapshot().history.undoStack!.top.changes[0]).toMatchObject({
+      keyDeltas: deltas,
+    });
+    store.dispatch(DocumentActions.undo());
+    expect(text()).toBe(original);
+    store.dispatch(DocumentActions.redo());
+    expect(text()).toBe("");
+    expect(store.getSnapshot().history.undoStack!.top.changes[0]).toMatchObject({
+      keyDeltas: deltas,
+    });
+    store.dispose();
+  });
+
   it("put a new row on the side it was inserted on", () => {
     for (const [row, side, expected] of [
       [1, "after", "a0|b0\na1|b1\nx|\na2|b2\na3|b3\n"],

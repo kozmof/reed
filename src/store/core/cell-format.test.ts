@@ -47,6 +47,8 @@ describe("encodeCell and decodeCell", () => {
   });
 
   it.each([
+    ["an unpaired high surrogate", "\ud800"],
+    ["an unpaired low surrogate after an escape", `${CELL_ESCAPE}n\udfff`],
     ["an unknown escape", `${CELL_ESCAPE}x`],
     ["an escape cut short", `a${CELL_ESCAPE}`],
     ["an escaped DLE and then one cut short", CELL_ESCAPE.repeat(3)],

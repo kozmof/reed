@@ -132,11 +132,14 @@ export function encodeCell(value: string): string {
 /**
  * The value that `text`, the text of one cell, stands for. Reverses `encodeCell`.
  *
- * @throws TableFormatError when `text` holds a character that has to be escaped,
- *         or an escape that `encodeCell` does not write
+ * @throws TableFormatError for an unpaired surrogate, an unescaped control
+ *         character that ends a cell or row, or an unknown escape
  * @complexity O(n) in the length of `text`
  */
 export function decodeCell(text: string): string {
+  if (text.search(LONE_SURROGATE) >= 0) {
+    throw new TableFormatError("decodeCell: the text holds an unpaired surrogate");
+  }
   if (/[\n\r]/.test(text) || text.includes(CELL_DELIMITER)) {
     throw new TableFormatError("decodeCell: the text holds a line break or a cell delimiter");
   }

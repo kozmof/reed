@@ -57,6 +57,24 @@ A value that holds one of these characters has it escaped with DLE (`0x10`, `CEL
 
 A chunk holds as many rows as fit in `targetChunkSize` converted bytes, after UTF-8 repair and before padding. A longer row gets a chunk of its own.
 
+For a file with uneven rows, a wide row can increase the size of every chunk.
+Set limits in the third argument to reject a plan before loading its chunks.
+
+```ts
+const plan = await planRowAlignedChunks(source, 65_536, {
+  from: "csv",
+  maxRows: 1_000_000,
+  maxColumns: 256,
+  maxChunkBytes: 1_048_576,
+  maxTotalBytes: 500_000_000,
+});
+```
+
+Each limit is optional and accepts a positive safe integer. Both byte limits count UTF-8 repair,
+padding and the final LF of each row. `maxChunkBytes` also applies to a single long row.
+The planner checks the final chunk sizes once it knows the widest row.
+An invalid or exceeded limit raises `RangeError`. Limits leave the chunk boundaries unchanged.
+
 ### 3.1 Formats
 
 `"csv"` and `"tsv"` differ only in the delimiter.

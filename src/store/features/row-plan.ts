@@ -17,6 +17,14 @@ export interface PlanRowAlignedChunksOptions {
    *   and not repaired
    */
   readonly from: TableSourceFormat;
+  /** Maximum number of rows in the file. */
+  readonly maxRows?: number;
+  /** Maximum number of cells in the widest row. */
+  readonly maxColumns?: number;
+  /** Maximum converted bytes in any chunk, including padding and oversized rows. */
+  readonly maxChunkBytes?: number;
+  /** Maximum converted bytes in the whole file, including padding. */
+  readonly maxTotalBytes?: number;
 }
 
 /** Row-aligned chunks for a table file. */
@@ -67,7 +75,14 @@ function updateFingerprint(hash: Fingerprint, bytes: Uint8Array, start: number, 
 }
 
 async function* blocksOf(source: TableSource): AsyncGenerator<Uint8Array> {
-  for await (const piece of source instanceof Uint8Array ? [source] : source) {
+  // A byte array from another window has a different Uint8Array constructor.
+  for await (const piece of ArrayBuffer.isView(source) ? [source] : source) {
+    if (
+      !ArrayBuffer.isView(piece) ||
+      Object.prototype.toString.call(piece) !== "[object Uint8Array]"
+    ) {
+      throw new TypeError("planRowAlignedChunks: expected Uint8Array pieces");
+    }
     for (let i = 0; i < piece.length; i += BLOCK_BYTES) yield piece.subarray(i, i + BLOCK_BYTES);
   }
 }
@@ -79,7 +94,8 @@ async function* blocksOf(source: TableSource): AsyncGenerator<Uint8Array> {
  * padded with empty cells. A longer row gets a chunk of its own. A byte order
  * mark at the start of a CSV or TSV file is left out.
  *
- * @throws RangeError when `targetChunkSize` is not a positive integer
+ * @throws RangeError when the target or a limit is not a positive safe integer,
+ * or when the converted table exceeds a limit
  * @throws TableFormatError when canonical text is not in the canonical form
  *
  * @example
@@ -99,12 +115,24 @@ async function* blocksOf(source: TableSource): AsyncGenerator<Uint8Array> {
 export async function planRowAlignedChunks(
   source: TableSource,
   targetChunkSize: number,
-  { from }: PlanRowAlignedChunksOptions,
+  {
+    from,
+    maxRows = Number.MAX_SAFE_INTEGER,
+    maxColumns = Number.MAX_SAFE_INTEGER,
+    maxChunkBytes = Number.MAX_SAFE_INTEGER,
+    maxTotalBytes = Number.MAX_SAFE_INTEGER,
+  }: PlanRowAlignedChunksOptions,
 ): Promise<RowAlignedPlan> {
-  if (!Number.isSafeInteger(targetChunkSize) || targetChunkSize <= 0) {
-    throw new RangeError(
-      `planRowAlignedChunks: targetChunkSize must be a positive integer: ${String(targetChunkSize)}`,
-    );
+  for (const [name, value] of Object.entries({
+    targetChunkSize,
+    maxRows,
+    maxColumns,
+    maxChunkBytes,
+    maxTotalBytes,
+  })) {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(`planRowAlignedChunks: ${name} must be a positive safe integer`);
+    }
   }
   if (from !== "csv" && from !== "tsv" && from !== "canonical") {
     throw new TypeError(`planRowAlignedChunks: unknown format ${JSON.stringify(from)}`);
@@ -125,6 +153,9 @@ export async function planRowAlignedChunks(
   };
   const sourceRanges: { start: number; end: number }[] = [];
   let columns = 0;
+  let totalRows = 0;
+  let valueBytes = 0;
+  let totalFileSize = 0;
   let invalidSequences = 0;
   // The chunk being filled.
   let start = 0;
@@ -140,6 +171,15 @@ export async function planRowAlignedChunks(
     length = rows = cells = 0;
   };
   const onRow = (sourceEnd: number, converted: number, rowCells: number, invalid: number) => {
+    totalRows++;
+    columns = Math.max(columns, rowCells);
+    if (totalRows > maxRows) throw new RangeError("Table exceeds maxRows");
+    if (columns > maxColumns) throw new RangeError("Table exceeds maxColumns");
+    // Each row has one byte per column for delimiters and the final LF. A
+    // wider row increases the padding of every previous row too.
+    valueBytes += converted - rowCells;
+    totalFileSize = valueBytes + totalRows * columns;
+    if (totalFileSize > maxTotalBytes) throw new RangeError("Table exceeds maxTotalBytes");
     if (rows > 0 && length + converted > targetChunkSize) closeChunk();
     hashThrough(sourceEnd);
     lastRow.a = hash.a;
@@ -149,7 +189,6 @@ export async function planRowAlignedChunks(
     length += converted;
     rows++;
     cells += rowCells;
-    columns = Math.max(columns, rowCells);
   };
 
   let converter = new RowConverter({ from, onRow });
@@ -183,16 +222,16 @@ export async function planRowAlignedChunks(
   if (rows > 0) closeChunk();
 
   // The width is known only now. Each cell a row lacks takes one delimiter.
-  const metadata = chunks.map((chunk, chunkIndex) =>
-    Object.freeze({
-      chunkIndex,
-      byteLength: chunk.byteLength + chunk.rows * columns - chunk.cells,
-      lineCount: chunk.rows,
-    }),
-  );
+  const metadata = chunks.map((chunk, chunkIndex) => {
+    const byteLength = chunk.byteLength - chunk.cells + chunk.rows * columns;
+    if (byteLength > maxChunkBytes) {
+      throw new RangeError(`Chunk ${chunkIndex} exceeds maxChunkBytes`);
+    }
+    return Object.freeze({ chunkIndex, byteLength, lineCount: chunk.rows });
+  });
   return Object.freeze({
     metadata: Object.freeze(metadata),
-    totalFileSize: metadata.reduce((sum, { byteLength }) => sum + byteLength, 0),
+    totalFileSize,
     columns,
     sourceRanges: Object.freeze(sourceRanges),
     invalidSequences,

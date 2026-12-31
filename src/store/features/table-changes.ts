@@ -221,7 +221,7 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
         delta -= end - start;
       }
     }
-    if (delta !== 0) deltas.unshift(Object.freeze([key, delta] as const));
+    if (delta !== 0) deltas.push(Object.freeze([key, delta] as const));
   }
   text = withAttentionsMoved(
     state,
@@ -232,7 +232,7 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
   for (const [block, segments] of toggled) toggleBlockIndex(state, result, block, segments);
   return {
     state: result,
-    keyDeltas: Object.freeze(deltas),
+    keyDeltas: Object.freeze(deltas.reverse()),
     keptBytes: Math.abs(hidden.kept),
   };
 }

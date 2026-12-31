@@ -245,9 +245,9 @@ export const query: QueryApi = {
   getRowRefAtFileRow,
   /** Where a row is, or was before it was deleted. @complexity O(log n) */
   findRow,
-  /** Where a column is, or was. @complexity O(1), or O(c) for a deleted column */
+  /** Where a column is, or was. @complexity O(1) for cached visible columns, O(c) on the first lookup or a miss */
   findColumn,
-  /** The rows and columns an operation inserted or deleted. @complexity O(1) */
+  /** The rows and columns an operation inserted or deleted. @complexity O(log k) for k recorded operations */
   getOperationTargets,
   // The functions below read text in the canonical form of a table, where each line
   // is a row. The first read of a row also scans it, in O(row length).

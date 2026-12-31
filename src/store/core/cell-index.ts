@@ -7,7 +7,12 @@
  */
 
 import type { DocumentState, LineIndexNode } from "../../types/state.js";
-import { byteOffset, type ByteOffset } from "../../types/branded.js";
+import {
+  byteOffset,
+  type ByteOffset,
+  type TableRowIndex,
+  type TableColumnIndex,
+} from "../../types/branded.js";
 import { lowerBound } from "./binary-search.js";
 import {
   canonicalFormProblem,
@@ -60,9 +65,9 @@ export interface CellTextOptions {
 
 /** The rows and columns to read. Only cells that exist are returned. */
 export interface CellViewportConfig extends CellTextOptions {
-  readonly startLine: number;
+  readonly startLine: TableRowIndex;
   readonly visibleLineCount: number;
-  readonly startCol: number;
+  readonly startCol: TableColumnIndex;
   readonly colCount: number;
 }
 

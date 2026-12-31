@@ -128,6 +128,9 @@ describe("public package entry point", () => {
     expect(store.DocumentActions.evictChunk(chunk).chunkIndex).toBe(0);
     expectTypeOf(doc.table.setCell).parameter(0).not.toMatchTypeOf<TableColumnIndex>();
     expectTypeOf(query.getCellText).parameter(2).not.toMatchTypeOf<ChunkIndex>();
+    const viewport = expectTypeOf(rendering.getVisibleCells).parameter(1);
+    viewport.toHaveProperty("startLine").toEqualTypeOf<TableRowIndex>();
+    viewport.toHaveProperty("startCol").toEqualTypeOf<TableColumnIndex>();
     expectTypeOf(store.DocumentActions.evictChunk).parameter(0).not.toMatchTypeOf<TableRowIndex>();
     expect(() => position.tableRowIndex(-1)).toThrow(RangeError);
     expect(() => position.tableColumnIndex(0.1)).toThrow(RangeError);
