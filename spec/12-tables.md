@@ -12,7 +12,7 @@ Reed can convert CSV and TSV files into a form where each line is a row, load th
 | Cell reads                    | `src/store/core/cell-index.ts`                                                                                                                                                                                  |
 | Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                                                                                                           |
 | Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                                                                                             |
-| Row and column operations     | `src/store/features/table-changes.ts` and `src/store/features/table-hidden.ts`                                                                                                                                  |
+| Structural edits              | `src/store/features/table-changes.ts` dispatches operations to `table-rows.ts` and `table-columns.ts`. Both use `table-operation.ts` and `table-hidden.ts`                                                      |
 | Table edits and undo          | `src/store/features/table-api.ts`, `src/store/features/table-edits.ts`, `src/store/features/table-text.ts` and `src/store/features/table-history.ts`                                                            |
 | Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                                                                                                 |
 | Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                                                                                                 |
@@ -72,7 +72,10 @@ const plan = await planRowAlignedChunks(source, 65_536, {
 
 Each limit is optional and accepts a positive safe integer. Both byte limits count UTF-8 repair,
 padding and the final LF of each row. `maxChunkBytes` also applies to a single long row.
-The planner checks the final chunk sizes once it knows the widest row.
+The planner checks unfinished rows after each input block of up to 64 KiB.
+It counts the final LF and padding to the widest row seen so far. It checks completed
+rows after UTF-8 repair and checks all chunk sizes again once it knows the final width.
+These limits measure converted data. The converter also uses scratch space for the current block.
 An invalid or exceeded limit raises `RangeError`. Limits leave the chunk boundaries unchanged.
 
 ### 3.1 Formats
@@ -112,7 +115,7 @@ The first read of a row scans it for delimiters. The result is kept in a `WeakMa
 Pass `table: {}` to a function that creates a store to edit the document as a table. The option is off by default, and stores without it work as before.
 
 - `content` must end with LF, or be empty. It cannot hold a CR. The first row sets the number of columns
-- With `chunked: true`, pass `totalFileSize`. Declare every chunk with its line count, and the number of columns, in one `DECLARE_CHUNK_METADATA` before the first load. `createStreamingDocumentLoader` does this when its config has `columns`
+- With `chunked: true`, pass `totalFileSize`. Declare every chunk with its line count, and the number of columns, in one `DECLARE_CHUNK_METADATA` before the first load. Each chunk needs at least `lineCount × columns` bytes for its delimiters and line endings, even if every cell is empty. The same check applies when restoring a checkpoint. `createStreamingDocumentLoader` does this when its config has `columns`
 - With `chunked: true` and a `totalFileSize` of 0, the table is an empty file. It has no chunks and no columns, and needs no declaration. `setViewport` of a loader still throws a `RangeError`, since there is no chunk to show
 - `normalizeInsertedLineEndings: true` is rejected
 - `table.validateOnLoad` defaults to `"lazy"`. Reading or setting a cell or deleting a row checks the row and throws `TableFormatError` if it is malformed. Column operations check edited rows too. When they rebuild an unedited chunk, they check only the number of cells in each row. Invalid UTF-8 or escapes can survive the rebuild, even in hidden columns. Use `"eager"` to check every row on load for input that did not come from `planRowAlignedChunks`
@@ -167,7 +170,7 @@ Values are plain text, and the functions encode them. Row numbers are resident l
 
 A `RangeError` means that a row, column or cell does not exist. A `TableFormatError` means that a loaded row is not in the canonical form. Nothing changes in either case. Setting a cell to the text it holds is not an edit.
 
-The functions dispatch `APPLY_TABLE_CHANGES`, which names rows and columns by reference. It is JSON-serializable like every other action. Its text has to be what `encodeCell` returns, and every operation in it needs a name of its own.
+The functions dispatch `APPLY_TABLE_CHANGES`, which names rows and columns by reference. An ordinary `cell-set` replaces the cell regardless of its previous value. Only undo and redo check the previous value. The action is JSON-serializable like every other action. Its text has to be what `encodeCell` returns, and every operation in it needs a name of its own.
 
 In a `row-insert` change, each row supplies one cell per entry in `columns`. Other columns use their initial values. With `columns: []`, pass an empty string for each row. Nonempty text then raises `RangeError` and the entire action fails.
 

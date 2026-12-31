@@ -275,6 +275,70 @@ describe("the plan", () => {
     },
   );
 
+  it.each([
+    ["csv", "maxChunkBytes", 4, '"abcd'],
+    ["tsv", "maxTotalBytes", 6, "a\nbcde"],
+    ["canonical", "maxChunkBytes", 4, "abcd"],
+    ["csv", "maxColumns", 2, "a,b,"],
+    ["tsv", "maxRows", 1, "a\rb"],
+    ["csv", "maxTotalBytes", 6, "a\nb\nc,"],
+  ] as const)(
+    "stops reading %s as soon as an unfinished row exceeds %s",
+    async (from, limit, value, text) => {
+      async function* source() {
+        for (const byte of encode(text)) yield Uint8Array.of(byte);
+        throw new Error("read beyond limit");
+      }
+      await expect(planRowAlignedChunks(source(), 8, { from, [limit]: value })).rejects.toThrow(
+        limit,
+      );
+    },
+  );
+
+  it("counts escaped output and the final LF without charging source quotes or CRLF twice", async () => {
+    const file = encode('"a\n"\r\n');
+    const plan = await planRowAlignedChunks(
+      Array.from(file, (byte) => Uint8Array.of(byte)),
+      4,
+      {
+        from: "csv",
+        maxRows: 1,
+        maxChunkBytes: 4,
+        maxTotalBytes: 4,
+      },
+    );
+    expect(convert(plan, file)).toEqual(["a\u0010n\n"]);
+  });
+
+  it("keeps a quoted value intact across the 64 KiB conversion boundary", async () => {
+    // The two halves of a doubled quote fall in different blocks.
+    const prefix = "x".repeat(65_534);
+    const file = encode('"' + prefix + '""y"\r\n');
+    const size = prefix.length + 3;
+    const plan = await planRowAlignedChunks(file, size, {
+      from: "csv",
+      maxChunkBytes: size,
+      maxTotalBytes: size,
+    });
+    expect(convert(plan, file)).toEqual([prefix + '"y\n']);
+  });
+
+  it("checks combined row sizes once their chunk boundary is known", async () => {
+    async function* source() {
+      yield encode("a\nb\n");
+      throw new Error("read beyond limit");
+    }
+    await expect(
+      planRowAlignedChunks(source(), 4, { from: "csv", maxChunkBytes: 3 }),
+    ).rejects.toThrow("maxChunkBytes");
+    const file = encode("a\nb\n");
+    const plan = await planRowAlignedChunks([file.subarray(0, 3), file.subarray(3)], 3, {
+      from: "csv",
+      maxChunkBytes: 3,
+    });
+    expect(convert(plan, file)).toEqual(["a\n", "b\n"]);
+  });
+
   it("checks the final width even when the widest row comes last", async () => {
     const file = encode("a\nb\nc,d,e\n");
     const limits = { maxRows: 3, maxColumns: 3, maxChunkBytes: 8, maxTotalBytes: 14 };

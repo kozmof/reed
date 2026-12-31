@@ -47,6 +47,8 @@ export interface RowConverterOptions {
   readonly columns?: number;
   /** Source offset of the first byte pushed, 0 by default. */
   readonly start?: number;
+  /** Check the minimum output size of a partial row at each block boundary, including LF. */
+  readonly onPartialRow?: (length: number, cells: number) => void;
   /** During planning, consume each repaired row immediately, before padding. */
   readonly onRow?: (sourceEnd: number, length: number, cells: number, invalid: number) => void;
 }
@@ -54,6 +56,7 @@ export interface RowConverterOptions {
 export class RowConverter {
   readonly #canonical: boolean;
   readonly #delimiter: number;
+  readonly #onPartialRow: RowConverterOptions["onPartialRow"];
   readonly #onRow: RowConverterOptions["onRow"];
   /** Cells in each row, or 0 while not known. */
   #columns: number;
@@ -69,13 +72,14 @@ export class RowConverter {
   /** The most bytes the rest of the block being pushed can write. */
   #pending = 0;
 
-  constructor({ from, columns = 0, start = 0, onRow }: RowConverterOptions) {
+  constructor({ from, columns = 0, start = 0, onRow, onPartialRow }: RowConverterOptions) {
     this.#canonical = from === "canonical";
     this.#delimiter = from === "csv" ? COMMA : TAB;
     this.#columns = columns;
     this.#offset = start;
     this.#rowStart = start;
     this.#onRow = onRow;
+    this.#onPartialRow = onPartialRow;
   }
 
   push(block: Uint8Array): void {
@@ -85,6 +89,9 @@ export class RowConverter {
     if (this.#canonical) this.#pushCanonical(block);
     else this.#pushDelimited(block);
     this.#pending = 0;
+    // Removing CSV quotes has already happened. UTF-8 repair can only
+    // increase this length, and even a pending CR needs one output LF.
+    if (this.#offset > this.#rowStart) this.#onPartialRow?.(this.#length + 1, this.#cells);
   }
 
   /** End the last row, which may lack a line break. Returns whether a quote is still open. */

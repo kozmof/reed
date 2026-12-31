@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
 import type { DocumentState } from "../../types/state.js";
 import { encodeCell, TableFormatError } from "../core/cell-format.js";
+import { PersistentMap } from "../core/persistent-map.js";
+import { unwrapReadonlyMap } from "../core/runtime-readonly.js";
 import { DocumentActions } from "./actions.js";
 import { planRowAlignedChunks } from "./row-plan.js";
 import { createDocumentStore } from "./store.js";
@@ -119,6 +121,28 @@ describe("exportTable", () => {
     expect(store.getSnapshot()).toBe(state);
     for (const chunk of [0, 2, 4]) load(chunk);
     expect(await write(store.getSnapshot(), "csv")).toBe(expected);
+  });
+
+  it("shares chunk layouts across export, loads and eviction after hiding a column", async () => {
+    const { store, loadChunk, load } = await openFile("a0,b0\na1,b1\na2,b2\na3,b3\n");
+    load(0);
+    load(1);
+    store.table.deleteColumn(0);
+    const snapshot = store.getSnapshot();
+    const before = snapshot.table!;
+    expect(unwrapReadonlyMap(before.chunkColumns)).toBeInstanceOf(PersistentMap);
+    expect(before.chunkColumns.size).toBe(2);
+    expect(before.hiddenChunkBytes).toBe(6);
+    load(2);
+    store.dispatch(DocumentActions.evictChunk(1));
+    const after = store.getSnapshot().table!;
+    expect(after.chunkColumns.get(0)).toBe(before.chunkColumns.get(0));
+    expect([...after.chunkColumns.keys()]).toEqual([0, 2]);
+    expect(after.hiddenChunkBytes).toBe(6);
+    expect([...before.chunkColumns.keys()]).toEqual([0, 1]);
+    loadChunk.mockClear();
+    expect(await write(snapshot, "csv", { loadChunk })).toBe("b0\nb1\nb2\nb3\n");
+    expect(loadChunk.mock.calls).toEqual([[2], [3]]);
   });
 
   it("writes the table of the state it was given", async () => {

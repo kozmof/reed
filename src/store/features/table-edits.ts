@@ -36,8 +36,8 @@ interface CellValue {
   readonly row: RowRef;
   readonly column: ColumnRef;
   readonly value: string;
-  /** Leave the cell alone unless it holds this. */
-  readonly expected?: string;
+  /** Only replay supplies a value. Ordinary assignments always pass undefined. */
+  readonly expected: string | undefined;
 }
 
 /**
@@ -137,7 +137,7 @@ export function applyTableEdits(
     if (edit.type === "cell-set") {
       // Cells in a row go in together, as a paste can set many.
       const batchStart = i;
-      const batch: CellSetChange[] = [];
+      const batch: CellValue[] = [];
       const seen = new Set<string>();
       for (let next: TableEdit | undefined = edit; next?.type === "cell-set"; next = edits[i]) {
         if (isRepeated(seen, next)) break;
@@ -148,7 +148,9 @@ export function applyTableEdits(
         if (columnNumber(tableOf(text).visibleColumns, next.column) < 0) {
           throw new RangeError(`column ${String(next.column)} is not in the table`);
         }
-        batch.push(next);
+        // Only history replay can condition a write on the old value. External
+        // actions can carry extra fields, including one named "expected".
+        batch.push({ row: next.row, column: next.column, value: next.value, expected: undefined });
         i++;
       }
       const set = setCells(text, batch);
@@ -158,7 +160,7 @@ export function applyTableEdits(
           applied ??= edits.slice(0, batchStart + index);
         } else {
           changes.push(change);
-          applied?.push(batch[index]!);
+          applied?.push(edits[batchStart + index]!);
         }
       }
       continue;

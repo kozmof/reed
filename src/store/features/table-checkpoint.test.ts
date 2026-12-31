@@ -694,6 +694,14 @@ describe("a checkpoint that was changed by hand", () => {
       },
       /number of rows/,
     ],
+    [
+      "impossible unloaded row width",
+      (d) => {
+        d.pieceTable.chunkMetadata[2][2] = 4;
+        d.lineIndex.unloadedLineCounts = [[2, 4]];
+      },
+      /chunk 2.*cannot fit/,
+    ],
     ["row count", (d) => (d.pieceTable.chunkMetadata[1][2] = 1), /has 2 rows, but 1/],
     ["history name", (d) => (d.history.undo[1].changes[0][1] = "z"), /operation z/],
     ["history cell", (d) => (d.history.undo[0].changes[0][1] = [9, 9]), /does not have/],

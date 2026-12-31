@@ -155,7 +155,6 @@ export async function planRowAlignedChunks(
   let columns = 0;
   let totalRows = 0;
   let valueBytes = 0;
-  let totalFileSize = 0;
   let invalidSequences = 0;
   // The chunk being filled.
   let start = 0;
@@ -170,16 +169,25 @@ export async function planRowAlignedChunks(
     start = end;
     length = rows = cells = 0;
   };
+  // An unfinished row may end up in a chunk of its own. Charge only its
+  // minimum padded size until we know where the chunk boundary falls.
+  const checkRow = (converted: number, rowCells: number) => {
+    if (totalRows >= maxRows) throw new RangeError("Table exceeds maxRows");
+    if (rowCells > maxColumns) throw new RangeError("Table exceeds maxColumns");
+    const width = Math.max(columns, rowCells);
+    const padded = converted + (width - rowCells);
+    if (padded > maxChunkBytes) throw new RangeError("Row exceeds maxChunkBytes");
+    if (valueBytes + totalRows * width + padded > maxTotalBytes) {
+      throw new RangeError("Table exceeds maxTotalBytes");
+    }
+  };
   const onRow = (sourceEnd: number, converted: number, rowCells: number, invalid: number) => {
+    checkRow(converted, rowCells);
     totalRows++;
     columns = Math.max(columns, rowCells);
-    if (totalRows > maxRows) throw new RangeError("Table exceeds maxRows");
-    if (columns > maxColumns) throw new RangeError("Table exceeds maxColumns");
-    // Each row has one byte per column for delimiters and the final LF. A
-    // wider row increases the padding of every previous row too.
+    // Exclude delimiters and LF here. Each row adds one byte per column
+    // at the final width, including padding.
     valueBytes += converted - rowCells;
-    totalFileSize = valueBytes + totalRows * columns;
-    if (totalFileSize > maxTotalBytes) throw new RangeError("Table exceeds maxTotalBytes");
     if (rows > 0 && length + converted > targetChunkSize) closeChunk();
     hashThrough(sourceEnd);
     lastRow.a = hash.a;
@@ -189,9 +197,13 @@ export async function planRowAlignedChunks(
     length += converted;
     rows++;
     cells += rowCells;
+    if (length - cells + rows * columns > maxChunkBytes) {
+      throw new RangeError(`Chunk ${chunks.length} exceeds maxChunkBytes`);
+    }
   };
 
-  let converter = new RowConverter({ from, onRow });
+  const options = { from, onRow, onPartialRow: checkRow };
+  let converter = new RowConverter(options);
   const push = (bytes: Uint8Array) => {
     currentBlock = bytes;
     blockStart = hashed;
@@ -204,7 +216,7 @@ export async function planRowAlignedChunks(
     if (head === null) return;
     if (head.length === BYTE_ORDER_MARK.length) {
       start = end = hashed = head.length;
-      converter = new RowConverter({ from, start, onRow });
+      converter = new RowConverter({ ...options, start });
     } else push(Uint8Array.from(head));
     head = null;
   };
@@ -231,7 +243,7 @@ export async function planRowAlignedChunks(
   });
   return Object.freeze({
     metadata: Object.freeze(metadata),
-    totalFileSize,
+    totalFileSize: valueBytes + totalRows * columns,
     columns,
     sourceRanges: Object.freeze(sourceRanges),
     invalidSequences,
@@ -265,7 +277,11 @@ function createTransform(
       throw new TableFormatError(`transform: chunk ${chunkIndex} is not the one that was planned`);
     }
     const chunk = new RowConverter({ from, columns, start: range.start });
-    chunk.push(bytes);
+    // Bound scratch space for source bytes even when quoting makes the
+    // source range much longer than the planned output.
+    for (let i = 0; i < bytes.length; i += BLOCK_BYTES) {
+      chunk.push(bytes.subarray(i, i + BLOCK_BYTES));
+    }
     chunk.end();
     const converted = chunk.take();
     if (converted.length !== metadata[chunkIndex]!.byteLength) {

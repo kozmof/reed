@@ -61,7 +61,9 @@ const PIECE_BYTES = 1 << 16;
  * const file = new Blob(pieces, { type: "text/csv" });
  * ```
  *
- * @complexity O(n) in the length of the table
+ * @complexity Linear in bytes read and written, plus tree lookups per run
+ * and piece and the cost of temporarily loading each missing chunk. Updating
+ * one chunk's column layout takes O(log k) for k resident layouts.
  */
 export async function* exportTable(
   state: DocumentState,

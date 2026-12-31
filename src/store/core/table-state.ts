@@ -27,6 +27,7 @@ import { LF, US } from "./cell-format.js";
 import { buildLoadedChunks, byteKey, keySpan, NO_CHUNK, type LoadedNode } from "./chunk-anchor.js";
 import { knownChunkCount } from "./chunk-layout.js";
 import { findLineAtPosition } from "./line-index-query.js";
+import { PersistentMap } from "./persistent-map.js";
 import { rebuiltLength, refKey, sameColumn, type Rows } from "./row-rebuild.js";
 import { asReadonlyMap, unwrapReadonlyUint8Array } from "./runtime-readonly.js";
 
@@ -600,20 +601,22 @@ export function withChunkColumns(
   built: ReadonlyMap<number, Rows>,
   evicted: Iterable<number>,
 ): Pick<TableState, "chunkColumns" | "hiddenChunkBytes"> {
-  const chunkColumns = new Map(table.chunkColumns);
+  // Export loads each missing chunk against the same snapshot. Share all
+  // unaffected layouts instead of enumerating every resident chunk per load.
+  let chunkColumns = PersistentMap.from(table.chunkColumns);
   let { hiddenChunkBytes } = table;
   for (const chunk of evicted) {
     hiddenChunkBytes -= hiddenBytes(chunkColumns.get(chunk));
-    chunkColumns.delete(chunk);
+    chunkColumns = chunkColumns.without(chunk);
   }
   for (const [chunk, { columns, hidden }] of built) {
     hiddenChunkBytes -= hiddenBytes(chunkColumns.get(chunk));
     if (isFileLayout(table, columns)) {
-      chunkColumns.delete(chunk);
+      chunkColumns = chunkColumns.without(chunk);
       continue;
     }
     const layout = Object.freeze({ columns, hidden: asReadonlyMap(new Map(hidden)) });
-    chunkColumns.set(chunk, layout);
+    chunkColumns = chunkColumns.with(chunk, layout);
     hiddenChunkBytes += hiddenBytes(layout);
   }
   return { chunkColumns: asReadonlyMap(chunkColumns), hiddenChunkBytes };

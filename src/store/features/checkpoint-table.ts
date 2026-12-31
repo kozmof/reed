@@ -332,8 +332,10 @@ export class TableReader {
   chunkBytes(metadata: ChunkMetadata | undefined, chunk: number, bytes: Uint8Array): Uint8Array {
     if (this.#fileColumns === null) fail("MALFORMED", "a table with chunks needs its columns");
     const problem =
-      tableDeclarationProblem([metadata ?? { chunkIndex: chunk }], this.#fileColumns) ??
-      rowCountProblem(chunk, bytes, metadata?.lineCount);
+      tableDeclarationProblem(
+        [metadata ?? { chunkIndex: chunk, byteLength: bytes.length }],
+        this.#fileColumns,
+      ) ?? rowCountProblem(chunk, bytes, metadata?.lineCount);
     if (problem !== null) fail("MALFORMED", problem);
     const columns = this.#layouts.get(chunk);
     if (columns === undefined) return bytes;

@@ -7,7 +7,7 @@
  */
 
 import type { LoadChunkAction, LoadChunksAction } from "../../types/actions.js";
-import type { DocumentState } from "../../types/state.js";
+import type { ChunkMetadata, DocumentState } from "../../types/state.js";
 import { byteOffset } from "../../types/branded.js";
 import {
   canonicalFormProblem,
@@ -77,16 +77,20 @@ export function assertCellEdit(
 
 /** Why `columns` and the line counts cannot declare the chunks of a table, or null. */
 export function tableDeclarationProblem(
-  entries: Iterable<{ readonly chunkIndex: number; readonly lineCount?: number }>,
+  entries: Iterable<ChunkMetadata>,
   columns: number | undefined,
 ): string | null {
   if (columns === undefined) return "a table needs its number of columns";
   if (!Number.isSafeInteger(columns) || columns < 1) {
     return `columns must be a positive integer: ${columns}`;
   }
-  for (const { chunkIndex, lineCount } of entries) {
+  for (const { chunkIndex, lineCount, byteLength } of entries) {
     if (lineCount === undefined || lineCount < 1) {
       return `chunk ${chunkIndex} of a table needs its number of rows`;
+    }
+    // Even an empty row needs one delimiter per gap and a final LF.
+    if (lineCount > Math.floor(byteLength / columns)) {
+      return `chunk ${chunkIndex} cannot fit ${lineCount} rows of ${columns} columns in ${byteLength} bytes`;
     }
   }
   return null;

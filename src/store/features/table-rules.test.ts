@@ -4,6 +4,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { store as storeApi } from "../../api/store.js";
 import { query } from "../../api/query.js";
 import { validateAction, type DocumentAction } from "../../types/actions.js";
 import { byteLength, byteOffset } from "../../types/branded.js";
@@ -155,6 +156,24 @@ describe("text edits of a table", () => {
   });
 });
 
+it("ignores history preconditions on ordinary cell assignments", () => {
+  const store = open("a|b\n");
+  const cell = {
+    type: "cell-set",
+    row: [0, 0],
+    column: 0,
+    value: "new",
+    expected: "stale",
+  } as const;
+  const action = DocumentActions.applyTableChanges([cell]);
+  storeApi.dispatchValidated(store, JSON.parse(JSON.stringify(action)));
+  expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("new");
+  store.dispatch(DocumentActions.undo());
+  expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("a");
+  store.dispatch(action);
+  expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("new");
+});
+
 describe("chunks of a table", () => {
   const chunks = ["a0|b0\n", "a1|b1\na2|b2\n", "a3|b3\n"];
 
@@ -162,6 +181,28 @@ describe("chunks of a table", () => {
     const { store } = openChunks(chunks);
     expect(query.getColumnCount(store.getSnapshot())).toBe(2);
     expect(query.getRowCount(store.getSnapshot())).toEqual({ resident: 0, total: 4 });
+  });
+
+  it("rejects impossible row widths before committing metadata and accepts the exact minimum", () => {
+    const warnings: string[] = [];
+    const store = createDocumentStore({
+      chunked: true,
+      table: {},
+      totalFileSize: 6,
+      logger: { warn: (message) => warnings.push(message), error: () => {} },
+    });
+    const before = store.getSnapshot();
+    const metadata = [{ chunkIndex: 0, byteLength: 6, lineCount: 2 }];
+    const source = { loadChunk: async () => encode(table("||\n||\n")) };
+    expect(() => createStreamingDocumentLoader(store, source, metadata, { columns: 4 })).toThrow(
+      /chunk 0.*cannot fit/,
+    );
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata, 4));
+    expect(warnings[0]).toMatch(/chunk 0.*cannot fit/);
+    expect(store.getSnapshot()).toBe(before);
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata, 3));
+    store.dispatch(DocumentActions.loadChunk(0, encode(table("||\n||\n"))));
+    expect(query.getRowCount(store.getSnapshot())).toEqual({ resident: 2, total: 2 });
   });
 
   it("needs a whole declaration first", () => {
