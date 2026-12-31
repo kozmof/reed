@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   attention,
   checkpoint,
@@ -12,11 +12,17 @@ import {
   store,
   type AttentionApi,
   type CheckpointApi,
+  type ChunkIndex,
+  type EvictChunksAction,
   type HistoryApi,
   type MarkSavedAction,
   type QueryApi,
   type RenderingApi,
   type ScanApi,
+  type StoreEvent,
+  type TableChangeEvent,
+  type TableColumnIndex,
+  type TableRowIndex,
 } from "./index.js";
 
 describe("public package entry point", () => {
@@ -95,7 +101,7 @@ describe("public package entry point", () => {
     expect(store.createDocumentStore).toBeTypeOf("function");
   });
 
-  it("exports contracts for every typed namespace and save action", () => {
+  it("exports namespace, save and eviction contracts", () => {
     const contracts: [AttentionApi, CheckpointApi, HistoryApi, QueryApi, RenderingApi, ScanApi] = [
       attention,
       checkpoint,
@@ -107,7 +113,26 @@ describe("public package entry point", () => {
     expect(contracts).toHaveLength(6);
 
     const savedAction: MarkSavedAction = store.DocumentActions.markSaved(1);
+    const eviction: EvictChunksAction = store.DocumentActions.evictChunks([0], 1);
+    expect(eviction.type).toBe("EVICT_CHUNKS");
     expect(savedAction.timestamp).toBe(1);
+  });
+
+  it("distinguishes opt-in table and chunk indices while accepting numbers", () => {
+    const doc = store.createDocumentStore({ table: {}, content: "a\n" });
+    const row: TableRowIndex = position.tableRowIndex(0);
+    const column: TableColumnIndex = position.tableColumnIndex(0);
+    const chunk: ChunkIndex = position.chunkIndex(0);
+    doc.table.setCell(row, column, "b");
+    expect(query.getCellText(doc.getSnapshot(), 0, 0)).toBe("b");
+    expect(store.DocumentActions.evictChunk(chunk).chunkIndex).toBe(0);
+    expectTypeOf(doc.table.setCell).parameter(0).not.toMatchTypeOf<TableColumnIndex>();
+    expectTypeOf(query.getCellText).parameter(2).not.toMatchTypeOf<ChunkIndex>();
+    expectTypeOf(store.DocumentActions.evictChunk).parameter(0).not.toMatchTypeOf<TableRowIndex>();
+    expect(() => position.tableRowIndex(-1)).toThrow(RangeError);
+    expect(() => position.tableColumnIndex(0.1)).toThrow(RangeError);
+    expect(() => position.chunkIndex(2 ** 53)).toThrow(RangeError);
+    doc.dispose();
   });
 
   it("preserves table and event methods on the transaction callback parameter", () => {
@@ -205,6 +230,29 @@ describe("public package entry point", () => {
     ).toThrow(/UTF-8 code-point boundary/);
     expect(documentStore.getSnapshot()).toBe(before);
     documentStore.dispose();
+  });
+
+  it("keeps validated table events stable until delivery and lazy reads", () => {
+    const doc = store.createDocumentStoreWithEvents({ table: {}, content: "a\n" });
+    const events: StoreEvent<TableChangeEvent>[] = [];
+    doc.addEventListener("table-change", (event) => events.push(event));
+    const cell = { type: "cell-set", row: [0, 0], column: 0, value: "b" };
+    const action = Object.freeze({ type: "APPLY_TABLE_CHANGES", changes: [cell] });
+    doc.beginTransaction();
+    store.dispatchValidated(doc, action);
+    cell.value = "wrong";
+    doc.commitTransaction();
+    cell.row[1] = 7;
+    const committed = { ...cell, row: [0, 0], value: "b" };
+    expect(events[0]!.changes).toEqual([committed]);
+    expect(events[0]!.origin.action).toStrictEqual({ ...action, changes: [committed] });
+    const insert = { type: "INSERT", start: 1, text: "x" };
+    store.dispatchValidated(doc, insert);
+    insert.text = "wrong";
+    expect(events[1]!.changes[0]).toMatchObject({ text: "x" });
+    expect(events[1]!.origin.action).toStrictEqual({ ...insert, text: "x" });
+    expect(query.getCellText(doc.getSnapshot(), 0, 0)).toBe("bx");
+    doc.dispose();
   });
 
   it("validates untrusted actions and replaces a live store value", () => {

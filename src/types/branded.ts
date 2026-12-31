@@ -156,6 +156,18 @@ export type LineNumber = Branded<number, "LineNumber">;
  */
 export type ColumnNumber = Branded<number, "ColumnNumber">;
 
+// These APIs also accept plain numbers. The optional brand catches swapped
+// coordinates when callers opt in, without changing existing numeric calls.
+declare const indexKind: unique symbol;
+type Index<K extends string> = number & { readonly [indexKind]?: K };
+
+/** Zero-based row among the rows currently in memory. */
+export type TableRowIndex = Index<"TableRow">;
+/** Zero-based column among the visible columns of a table. */
+export type TableColumnIndex = Index<"TableColumn">;
+/** Zero-based chunk in the source file. */
+export type ChunkIndex = Index<"Chunk">;
+
 // =============================================================================
 // Identity Types
 // =============================================================================
@@ -175,6 +187,21 @@ export type AttentionID = Branded<string, "AttentionID">;
 // =============================================================================
 // Constructor Functions
 // =============================================================================
+
+export function tableRowIndex(value: number): TableRowIndex {
+  if (!isValidOffset(value)) throw new RangeError(`tableRowIndex: invalid index ${value}`);
+  return value;
+}
+
+export function tableColumnIndex(value: number): TableColumnIndex {
+  if (!isValidOffset(value)) throw new RangeError(`tableColumnIndex: invalid index ${value}`);
+  return value;
+}
+
+export function chunkIndex(value: number): ChunkIndex {
+  if (!isValidOffset(value)) throw new RangeError(`chunkIndex: invalid index ${value}`);
+  return value;
+}
 
 /**
  * Create a ByteOffset from a number.

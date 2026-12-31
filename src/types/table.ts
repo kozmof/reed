@@ -14,10 +14,11 @@ export interface TableConfig {
   /**
    * When to check that loaded text is in the canonical form (default: `"lazy"`).
    *
-   * `"lazy"` checks a row when it is first read or changed by a table operation,
-   * which throws a `TableFormatError` for a bad row. Content without chunks has to
-   * end with LF and hold no CR in any case. `"eager"` checks everything
-   * on load, for text that did not come from `planRowAlignedChunks`.
+   * `"lazy"` checks a row on cell reads, cell assignments and row deletion.
+   * Column operations that rebuild an unedited chunk check row widths only.
+   * Invalid UTF-8 or escapes can therefore remain in visible or hidden cells.
+   * Use `"eager"` to check the entire input on load. Both modes require
+   * nonempty input to end with LF and contain no CR.
    */
   readonly validateOnLoad?: "lazy" | "eager";
 }
@@ -155,7 +156,7 @@ export interface RowInsertChange {
   readonly afterChunk: number;
   /** The columns `rows` has cells for. Other cells get what their column starts with. */
   readonly columns: readonly ColumnRef[];
-  /** The text of each row: its cells in the order of `columns`, joined with US. */
+  /** Cells in the order of `columns`, joined with US. Use "" for each row if `columns` is empty. */
   readonly rows: readonly string[];
 }
 

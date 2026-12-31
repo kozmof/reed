@@ -29,7 +29,14 @@ import type {
   PieceTableState,
   PieceNode,
 } from "../types/state.js";
-import type { ByteOffset, ByteLength, CharOffset, AttentionID } from "../types/branded.js";
+import type {
+  ByteOffset,
+  ByteLength,
+  CharOffset,
+  AttentionID,
+  TableRowIndex,
+  TableColumnIndex,
+} from "../types/branded.js";
 import type { LineLocation } from "../store/core/line-index.js";
 import type {
   PieceLocation,
@@ -152,21 +159,21 @@ export interface QueryApi {
   getLineCount(state: DocumentState): number;
   toFileLine(state: DocumentState, residentLine: number): FileLineRange | null;
   toResidentLine(state: DocumentState, fileLine: number): ResidentLine | null;
-  getRowRef(state: DocumentState, row: number): RowRef | null;
-  getColumnRef(state: DocumentState, col: number): ColumnRef | null;
+  getRowRef(state: DocumentState, row: TableRowIndex): RowRef | null;
+  getColumnRef(state: DocumentState, col: TableColumnIndex): ColumnRef | null;
   getRowRefAtFileRow(state: DocumentState, fileRow: number): RowRef | null;
   findRow(state: DocumentState, ref: RowRef): RowLocation | null;
   findColumn(state: DocumentState, ref: ColumnRef): ColumnLocation | null;
   getOperationTargets(state: DocumentState, id: string): OperationTargets | null;
   getRowCount(state: DocumentState): RowCount;
   getColumnCount(state: DocumentState): number;
-  getCellCount(state: DocumentState, row: number): CellCount | null;
-  getCellRange(state: DocumentState, row: number, col: number): CellRange | null;
+  getCellCount(state: DocumentState, row: TableRowIndex): CellCount | null;
+  getCellRange(state: DocumentState, row: TableRowIndex, col: TableColumnIndex): CellRange | null;
   findCellAtPosition(state: DocumentState, position: ByteOffset): CellLocation | null;
   getCellText(
     state: DocumentState,
-    row: number,
-    col: number,
+    row: TableRowIndex,
+    col: TableColumnIndex,
     options?: CellTextOptions,
   ): string | null;
   getCharStartOffset(state: DocumentState, lineNumber: number): CharOffset;

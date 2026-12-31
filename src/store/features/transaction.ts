@@ -4,7 +4,11 @@
 
 import type { DocumentState } from "../../types/state.js";
 import type { DocumentAction } from "../../types/actions.js";
-import type { TransactionControl } from "../../types/store.js";
+import type {
+  ReconcilableDocumentStore,
+  TransactionControl,
+  TransactionOptions,
+} from "../../types/store.js";
 
 /**
  * Result of a commit operation.
@@ -175,4 +179,72 @@ export function makeBatch(
     withTransactionBatch(txControl, actionDispatch, actions);
     return getSnapshot();
   };
+}
+
+/**
+ * Execute a callback within a transaction boundary on the given store.
+ *
+ * The callback must be synchronous. Promise and thenable results are rejected
+ * and synchronous changes are rolled back. Complete asynchronous work before
+ * entering the transaction. Already-started asynchronous work cannot be cancelled.
+ *
+ * Provides the same error-handling resilience as `batch`: the callback runs
+ * inside a beginTransaction / commitTransaction bracket. On any exception from
+ * the callback a rollback is attempted, falling back to `emergencyReset` if
+ * rollback itself throws.
+ *
+ * If commitTransaction throws (invariant violation), the store has already called
+ * emergencyReset internally, so no further rollback is attempted.
+ *
+ * If a transaction is already active, begin an inner transaction.
+ * Only completion of the outermost transaction notifies listeners.
+ *
+ * @param store - The store to transact against
+ * @param fn - Callback whose return value is forwarded to the caller
+ * @param options - Pass `groupHistory` to record the edits as one undo entry
+ * @returns The value returned by `fn`
+ *
+ * @example
+ * ```ts
+ * const newState = withTransaction(store, (s) => {
+ *   s.dispatch(DocumentActions.insert(byteOffset(0), 'Hello'));
+ *   s.dispatch(DocumentActions.insert(byteOffset(5), ' World'));
+ *   return s.getSnapshot();
+ * });
+ * ```
+ */
+export function withTransaction<T, S extends ReconcilableDocumentStore = ReconcilableDocumentStore>(
+  store: S,
+  fn: (
+    store: S,
+  ) => T & (Extract<T, { then: (...args: never[]) => unknown }> extends never ? unknown : never),
+  options?: TransactionOptions,
+): T {
+  if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
+    throw new TypeError("withTransaction requires a synchronous callback");
+  }
+  store.beginTransaction(options);
+  let result: T;
+  try {
+    result = fn(store);
+    if (
+      result !== null &&
+      (typeof result === "object" || typeof result === "function") &&
+      typeof (result as { then?: unknown }).then === "function"
+    ) {
+      // Observe rejection while rejecting this unsupported callback and rolling back.
+      void Promise.resolve(result).catch(() => {});
+      throw new TypeError("withTransaction requires a synchronous callback");
+    }
+  } catch (e) {
+    try {
+      store.rollbackTransaction();
+    } catch {
+      store.emergencyReset();
+    }
+    throw e;
+  }
+  // Commit after the callback succeeds. Commit handles failures with emergencyReset.
+  store.commitTransaction();
+  return result;
 }

@@ -117,6 +117,7 @@ export type {
   LoadChunksAction,
   ChunkLoad,
   EvictChunkAction,
+  EvictChunksAction,
   DeclareChunkMetadataAction,
   DocumentAction,
   DocumentActionType,
@@ -156,6 +157,9 @@ export type {
   CharOffset,
   LineNumber,
   ColumnNumber,
+  TableRowIndex,
+  TableColumnIndex,
+  ChunkIndex,
   ReadonlyUint8Array,
 } from "./branded.js";
 
@@ -165,6 +169,9 @@ export {
   charOffset,
   lineNumber,
   columnNumber,
+  tableRowIndex,
+  tableColumnIndex,
+  chunkIndex,
   isValidOffset,
   isValidLineNumber,
   addByteOffset,

@@ -79,14 +79,9 @@ import {
   selectionFromRanges,
   selectionRangesWithKeys,
 } from "./history-anchor.js";
-import {
-  coalescedTails,
-  insertedLength,
-  isTextChange,
-  lastHistoryChange,
-  removedLength,
-} from "./history-entry.js";
+import { insertedLength, removedLength } from "./history-entry.js";
 import { extendEntrySize, withUndoStack } from "./history-group.js";
+import { coalesceEntry } from "./history-coalesce.js";
 import { recordSelection } from "./table-selection.js";
 
 type RecordedSelection = HistorySelectionState | HistoryCellSelectionState;
@@ -305,105 +300,6 @@ export function rebuildLineIndexFromPieceTableState(state: DocumentState): Docum
 // History Operations
 // =============================================================================
 
-/**
- * Check if a new change can be coalesced with the last history entry.
- * Coalescing merges consecutive same-type changes within a timeout window
- * into a single undo entry (e.g., typing a word becomes one undo step).
- *
- * Coalescing targets the last change in the entry regardless of how many
- * changes it contains (e.g., the tail of a batched transaction). The earlier
- * changes are preserved in the merged entry by historyPush.
- *
- * Only changes with the same placement key merge, and two anchored positions
- * with the same key differ by exactly what their resident offsets differ by,
- * even when chunks loaded between the edits. So anchored positions compare
- * directly.
- */
-function canCoalesce(
-  lastEntry: HistoryEntry,
-  newChange: HistoryChange,
-  timeout: number,
-  now: number,
-): boolean {
-  if (timeout <= 0) return false;
-  // Typing after a group must not join it and be undone with it.
-  if (lastEntry.grouped === true) return false;
-  if (now - lastEntry.timestamp > timeout) return false;
-  const last = lastHistoryChange(lastEntry);
-  if (!last) return false;
-  if (last.type !== newChange.type || !isTextChange(last) || !isTextChange(newChange)) return false;
-  // A change with raw bytes restores exactly the bytes one edit removed. Keep
-  // it separate rather than merge decoded text with a neighbour.
-  if (last.bytes !== undefined || newChange.bytes !== undefined) return false;
-  // A merged change reinserts all its text with one placement key, so only
-  // changes with the same key merge (see `placementRuns`).
-  if (last.afterChunk !== newChange.afterChunk) return false;
-  const lastPosition = last.position;
-  const newPosition = newChange.position;
-
-  switch (newChange.type) {
-    case "insert":
-      // Coalesce typing when the new insert starts where the last insert ended.
-      return newPosition === lastPosition + last.byteLength;
-    case "delete": {
-      // Coalesce backspaces when the new delete ends where the last delete starts.
-      if (newPosition + newChange.byteLength === lastPosition) return true;
-      // Coalesce forward deletes at the same position.
-      if (newPosition === lastPosition) return true;
-      return false;
-    }
-    default:
-      return false;
-  }
-}
-
-/**
- * Merge two changes into a single coalesced change.
- * Assumes canCoalesce() returned true for these changes.
- */
-function coalesceChanges(existing: HistoryTextChange, incoming: HistoryTextChange): HistoryChange {
-  switch (incoming.type) {
-    case "insert": {
-      // Append the text and keep the earlier position.
-      return Object.freeze({
-        type: "insert" as const,
-        position: existing.position,
-        afterChunk: existing.afterChunk,
-        text: existing.text + incoming.text,
-        byteLength: byteLength(existing.byteLength + incoming.byteLength),
-      });
-    }
-    case "delete": {
-      // canCoalesce() checked that both changes share a placement key, so
-      // their anchored positions compare directly.
-      if (incoming.position + incoming.byteLength === existing.position) {
-        // Prepend backspaced text and use the earlier position.
-        return Object.freeze({
-          type: "delete" as const,
-          position: incoming.position,
-          afterChunk: incoming.afterChunk,
-          text: incoming.text + existing.text,
-          byteLength: byteLength(existing.byteLength + incoming.byteLength),
-        });
-      }
-      // Append forward-deleted text and keep the position.
-      return Object.freeze({
-        type: "delete" as const,
-        position: existing.position,
-        afterChunk: existing.afterChunk,
-        text: existing.text + incoming.text,
-        byteLength: byteLength(existing.byteLength + incoming.byteLength),
-      });
-    }
-    default:
-      // canCoalesce() only returns true for 'insert' and 'delete' changes, so
-      // 'replace' (the only remaining variant) should never reach here.
-      throw new Error(
-        `coalesceChanges called with uncoalesceable change type: ${(incoming as HistoryTextChange).type}`,
-      );
-  }
-}
-
 /** Deleted text of one placement run, with its bytes when the text is inexact. */
 interface DeletedRun {
   readonly text: string;
@@ -560,38 +456,12 @@ export function historyPush(
   // An entry the next keystroke replaces never needs it.
   const readSelectionAfter = onFirstRead(selectionAfter);
 
-  // Try to coalesce with the last entry
-  const change = changes[0];
   const lastEntry = pstackPeek(history.undoStack);
-  if (
-    !grouped &&
-    changes.length === 1 &&
-    lastEntry &&
-    canCoalesce(lastEntry, change, history.coalesceTimeout, now)
-  ) {
-    // canCoalesce returning true guarantees a non-empty changes list.
-    const lastChange = lastHistoryChange(lastEntry)!;
-    const merged = coalesceChanges(lastChange as HistoryTextChange, change as HistoryTextChange);
-    const base = coalescedTails.get(lastEntry)?.base ?? lastEntry.changes;
-    let materialized: readonly HistoryChange[] | undefined;
-    // Preserve the array API while keeping repeated tail updates constant-space.
-    const mergedEntry: HistoryEntry = Object.freeze({
-      get changes() {
-        if (materialized === undefined) {
-          // Copy by spread: slice() is slow on the frozen `base`.
-          const changes = [...base];
-          changes[changes.length - 1] = merged;
-          materialized = Object.freeze(changes);
-        }
-        return materialized;
-      },
-      selectionBefore: lastEntry.selectionBefore,
-      get selectionAfter() {
-        return readSelectionAfter();
-      },
-      timestamp: now,
-    });
-    coalescedTails.set(mergedEntry, { base, tail: merged });
+  const mergedEntry =
+    !grouped && changes.length === 1 && lastEntry
+      ? coalesceEntry(lastEntry, changes[0], history.coalesceTimeout, now, readSelectionAfter)
+      : null;
+  if (mergedEntry) {
     const [, restUndo] = pstackPop(history.undoStack!);
     return withState(state, {
       history: withUndoStack(history, pstackPush(restUndo, mergedEntry)),

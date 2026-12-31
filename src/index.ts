@@ -119,6 +119,7 @@ export type {
   LoadChunksAction,
   ChunkLoad,
   EvictChunkAction,
+  EvictChunksAction,
   DeclareChunkMetadataAction,
   DocumentAction,
   DocumentActionType,
@@ -149,6 +150,9 @@ export type {
   CharOffset,
   LineNumber,
   ColumnNumber,
+  TableRowIndex,
+  TableColumnIndex,
+  ChunkIndex,
 } from "./types/index.js";
 
 // Piece table types

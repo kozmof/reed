@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from "vitest";
 import { DocumentActions, serializeAction, deserializeAction } from "./actions.js";
+import { createDocumentStore } from "./store.js";
 import { byteOffset, attentionID } from "../../types/branded.js";
 import type { DocumentAction } from "../../types/actions.js";
 import type { SelectionRange } from "../../types/state.js";
@@ -43,6 +44,35 @@ describe("serializeAction / deserializeAction", () => {
       const deserialized = deserializeAction(serializeAction(action));
       expect(deserialized).toEqual(action);
       expect(deserialized.type).toBe(action.type);
+    });
+
+    it("preserves missing timestamps on all edit types", () => {
+      const start = byteOffset(0);
+      const end = byteOffset(1);
+      const actions: DocumentAction[] = [
+        { type: "INSERT", start, text: "x" },
+        { type: "DELETE", start, end },
+        { type: "REPLACE", start, end, text: "x" },
+        { type: "APPLY_EDITS", edits: [{ start, end, text: "x" }] },
+        {
+          type: "APPLY_TABLE_CHANGES",
+          changes: [{ type: "cell-set", row: [0, 0], column: 0, value: "x" }],
+        },
+      ];
+      for (const action of actions) {
+        const restored = deserializeAction(serializeAction(action));
+        expect(restored).toStrictEqual(action);
+        expect(Object.isFrozen(restored)).toBe(true);
+      }
+    });
+
+    it("uses revision time when replaying a timestamp-less edit after a timed edit", () => {
+      const doc = createDocumentStore({ undoGroupTimeout: 10 });
+      doc.dispatch(DocumentActions.insert(byteOffset(0), "a", undefined, 0));
+      const next = doc.dispatch(deserializeAction('{"type":"INSERT","start":1,"text":"b"}'));
+      expect(next.history.undoStack?.top.timestamp).toBe(1);
+      expect(doc.dispatch(DocumentActions.undo()).pieceTable.totalLength).toBe(0);
+      doc.dispose();
     });
 
     it("LOAD_CHUNK preserves Uint8Array data through base64 encoding", () => {

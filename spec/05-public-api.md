@@ -27,6 +27,8 @@ Additional flat runtime exports:
 
 A store created with the `table` option also has a `table` property, whose functions edit rows, columns and cells (see [tables](12-tables.md#6-table-operations)).
 
+Table and chunk APIs accept plain numbers. Use `position.tableRowIndex`, `position.tableColumnIndex` and `position.chunkIndex` to validate nonnegative safe integers and let TypeScript catch swapped indices. A table row index counts resident rows.
+
 Not present in current codebase:
 
 - `reed/read` subpath
@@ -141,10 +143,10 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 - `store.withTransaction(store, fn, options?)` — takes the options of `beginTransaction`
 - `store.applyEdits(store, edits)` — apply `{ start, end, text }` edits with one `APPLY_EDITS` action, as one undo entry, and return the new state. Offsets refer to the document before any edit. Throws `RangeError` and changes nothing when edits overlap, are out of order, or reach outside the document
 - `store.isDocumentStore(value)`
-- `store.dispatchValidated(store, value)`
+- `store.dispatchValidated(store, value)` — validate external actions and dispatch an immutable copy so subsequent changes to the input cannot affect events
 - `store.setValue(store, newContent, options?)`
 - `store.DocumentActions`
-- `store.serializeAction` / `store.deserializeAction`
+- `store.serializeAction` / `store.deserializeAction` — preserve explicit and omitted edit timestamps. For an omitted timestamp, history uses the revision before the edit
 - `store.unsafe.documentReducer`
 - `store.didEvict(prevState, nextState, chunkIndex)`
 - `store.unsafe.*` state factories, builders, and core mutation helpers
@@ -244,12 +246,13 @@ An action delivers its events in this order. Each fires only when the action
 causes it.
 
 1. `content-change`
-2. `selection-change`
-3. `history-drop`
-4. `history-change`
-5. `attention-change`
-6. `save`
-7. `dirty-change`
+2. `table-change`
+3. `selection-change`
+4. `history-drop`
+5. `history-change`
+6. `attention-change`
+7. `save`
+8. `dirty-change`
 
 The store fixes `types` before it delivers the first event. A handler can
 therefore check for events that arrive after its own, such as the
@@ -278,8 +281,9 @@ doc.addEventListener("selection-change", (e) => {
 });
 ```
 
-Check `origin.types` for what else the action did. Only `INSERT`, `DELETE`,
-`REPLACE`, `APPLY_EDITS`, and `APPLY_REMOTE` list `content-change`. An `UNDO` or `REDO` that
+Check `origin.types` for what else the action did. `INSERT`, `DELETE`,
+`REPLACE`, `APPLY_EDITS`, and `APPLY_REMOTE` list `content-change`, as does
+`APPLY_TABLE_CHANGES` when it changes loaded text. An `UNDO` or `REDO` that
 applies an entry changes the text but lists `history-change` instead. One whose
 entry no longer replays lists `history-drop`. In a store with `table`, one that
 passes over entries on the way to the one it applies lists both.
@@ -305,9 +309,9 @@ Semantics:
   holds the caller's chunk bytes, and the document stores its own copy. An
   event from `APPLY_REMOTE` holds the change set. When you keep events for a
   long time, copy out what you need, such as `origin.action.type`.
-- `origin.action` is the object passed to `dispatch`, not a copy. Actions from
-  `DocumentActions` are frozen. Do not change an action you built yourself
-  after dispatching it, or events that hold it report the change.
+- Direct `dispatch` retains the submitted object as `origin.action`. Actions from
+  `DocumentActions` are frozen. Keep hand-built actions immutable after dispatch
+  or use `store.dispatchValidated`, which gives events a frozen snapshot.
 - A `DocumentStoreWithEvents` types each event as `StoreEvent`, so `origin`
   is required. This applies to `addEventListener` and to the store's `events`
   emitter. That emitter is a `StoreEventEmitter`, and its `emit` takes only

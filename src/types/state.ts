@@ -3,7 +3,14 @@
  * All state structures are read-only and use structural sharing for efficiency.
  */
 
-import type { ByteOffset, ByteLength, CharOffset, PieceID, ReadonlyUint8Array } from "./branded.js";
+import type {
+  ByteOffset,
+  ByteLength,
+  CharOffset,
+  ChunkIndex,
+  PieceID,
+  ReadonlyUint8Array,
+} from "./branded.js";
 import type { AttentionLayerState } from "./attention.js";
 import type { GrowableBuffer } from "../store/core/growable-buffer.js";
 import type { LoadedNode } from "../store/core/chunk-anchor.js";
@@ -39,7 +46,7 @@ export type BufferType = "original" | "add" | "chunk";
  */
 export interface ChunkMetadata {
   /** Index of the chunk this metadata describes. */
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   /** Total byte length of this chunk. */
   readonly byteLength: number;
   /**

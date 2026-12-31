@@ -3,6 +3,7 @@
  */
 
 import type { DocumentState } from "./state.js";
+import type { TableRowIndex, TableColumnIndex } from "./branded.js";
 import type { DocumentAction } from "./actions.js";
 import type {
   EventHandler,
@@ -306,20 +307,28 @@ export interface InsertColumnOptions {
  * A row or column that is not there throws a RangeError, and nothing changes.
  */
 export interface TableApi {
-  setCell(row: number, col: number, value: string): void;
+  setCell(row: TableRowIndex, col: TableColumnIndex, value: string): void;
   /** Set cells from `row` and `col` on. Every one of them has to be there. */
-  pasteCells(row: number, col: number, cells: readonly (readonly string[])[]): void;
+  pasteCells(
+    row: TableRowIndex,
+    col: TableColumnIndex,
+    cells: readonly (readonly string[])[],
+  ): void;
   /** Insert a row. Missing values are empty. Pass 0 as `row` for a table without rows. */
-  insertRow(row: number, values?: readonly string[], options?: InsertRowOptions): void;
-  insertRows(row: number, rows: readonly (readonly string[])[], options?: InsertRowOptions): void;
-  deleteRow(row: number, count?: number): void;
+  insertRow(row: TableRowIndex, values?: readonly string[], options?: InsertRowOptions): void;
+  insertRows(
+    row: TableRowIndex,
+    rows: readonly (readonly string[])[],
+    options?: InsertRowOptions,
+  ): void;
+  deleteRow(row: TableRowIndex, count?: number): void;
   /**
    * Insert columns before column `col`, or at the end with the number of columns.
    * Chunks that are not loaded get them when they load.
    */
-  insertColumn(col: number, options?: InsertColumnOptions): void;
+  insertColumn(col: TableColumnIndex, options?: InsertColumnOptions): void;
   /** Delete columns from `col` on. A table keeps at least one. */
-  deleteColumn(col: number, count?: number): void;
+  deleteColumn(col: TableColumnIndex, count?: number): void;
 }
 
 /** What a store created with `table` has besides the functions of every store. */

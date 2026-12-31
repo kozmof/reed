@@ -13,6 +13,7 @@
  */
 
 import type { DocumentStore } from "../../types/store.js";
+import type { ChunkIndex } from "../../types/branded.js";
 import type { ChunkMetadata } from "../../types/state.js";
 import { isValidChunkMetadata } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
@@ -67,7 +68,7 @@ export interface StreamingDocumentLoader {
    *
    * Each setViewport call supersedes the previous call.
    */
-  setViewport(startChunkIndex: number, endChunkIndex: number): Promise<void>;
+  setViewport(startChunkIndex: ChunkIndex, endChunkIndex: ChunkIndex): Promise<void>;
 
   /**
    * Dispose all resources held by this loader.

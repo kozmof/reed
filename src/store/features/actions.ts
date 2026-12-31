@@ -4,7 +4,7 @@
  */
 
 import type { SelectionRange } from "../../types/state.js";
-import type { ByteOffset, ReadonlyUint8Array } from "../../types/branded.js";
+import type { ByteOffset, ChunkIndex, ReadonlyUint8Array } from "../../types/branded.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 import type {
   DocumentAction,
@@ -70,43 +70,43 @@ function frozenCopy<T>(value: T): T {
   ) as T;
 }
 
-function withOptionalTimestamp<
-  T extends
-    | InsertAction
-    | DeleteAction
-    | ReplaceAction
-    | ApplyEditsAction
-    | ApplyTableChangesAction,
->(action: T, timestamp: number | undefined): T {
-  return timestamp === undefined
-    ? action
-    : (Object.freeze({ ...action, timestamp }) as unknown as T);
+// Only new edits get wall-clock time. An absent timestamp on an existing
+// action tells the reducer to use the revision, including during replay.
+function editOptions(timestamp?: number, selection?: NonEmptyReadonlyArray<SelectionRange>) {
+  const ranges = freezeSelection(selection);
+  return {
+    ...(timestamp !== undefined && { timestamp }),
+    ...(ranges && { selection: ranges }),
+  };
 }
 
-function normalizeDeserializedAction(action: DocumentAction): DocumentAction {
+/** Own the payload of a validated external action, including for deferred events. */
+export function normalizeAction(action: DocumentAction): DocumentAction {
   switch (action.type) {
-    case "INSERT":
-      return withOptionalTimestamp(
-        DocumentActions.insert(action.start, action.text, action.selection),
-        action.timestamp,
-      );
-    case "DELETE":
-      return withOptionalTimestamp(
-        DocumentActions.delete(action.start, action.end, action.selection),
-        action.timestamp,
-      );
-    case "REPLACE":
-      return withOptionalTimestamp(
-        DocumentActions.replace(action.start, action.end, action.text, action.selection),
-        action.timestamp,
-      );
+    case "INSERT": {
+      const { type, start, text, timestamp, selection } = action;
+      return Object.freeze({ type, start, text, ...editOptions(timestamp, selection) });
+    }
+    case "DELETE": {
+      const { type, start, end, timestamp, selection } = action;
+      return Object.freeze({ type, start, end, ...editOptions(timestamp, selection) });
+    }
+    case "REPLACE": {
+      const { type, start, end, text, timestamp, selection } = action;
+      return Object.freeze({ type, start, end, text, ...editOptions(timestamp, selection) });
+    }
     case "APPLY_EDITS":
-      return withOptionalTimestamp(DocumentActions.applyEdits(action.edits), action.timestamp);
+      return Object.freeze({
+        type: action.type,
+        edits: freezeTextEdits(action.edits),
+        ...editOptions(action.timestamp),
+      });
     case "APPLY_TABLE_CHANGES":
-      return withOptionalTimestamp(
-        DocumentActions.applyTableChanges(action.changes),
-        action.timestamp,
-      );
+      return Object.freeze({
+        type: action.type,
+        changes: frozenCopy(action.changes),
+        ...editOptions(action.timestamp),
+      });
     case "SET_SELECTION":
       return DocumentActions.setSelection(action.ranges);
     case "UNDO":
@@ -347,7 +347,7 @@ export const DocumentActions = {
    * @param chunkIndex - Index of the chunk
    * @param data - Chunk data
    */
-  loadChunk(chunkIndex: number, data: ReadonlyUint8Array): LoadChunkAction {
+  loadChunk(chunkIndex: ChunkIndex, data: ReadonlyUint8Array): LoadChunkAction {
     return Object.freeze({
       type: "LOAD_CHUNK",
       chunkIndex,
@@ -383,7 +383,7 @@ export const DocumentActions = {
    *   policy, evict even when undo or redo history points inside the chunk,
    *   discarding that history. Without it such an eviction is refused.
    */
-  evictChunk(chunkIndex: number, overLimit?: boolean): EvictChunkAction {
+  evictChunk(chunkIndex: ChunkIndex, overLimit?: boolean): EvictChunkAction {
     return Object.freeze(
       overLimit === undefined
         ? { type: "EVICT_CHUNK", chunkIndex }
@@ -401,7 +401,7 @@ export const DocumentActions = {
    * @param maxLoadedBytes - Most bytes of loaded chunks to leave. Omit for no limit.
    */
   evictChunks(
-    chunkIndices: readonly number[],
+    chunkIndices: readonly ChunkIndex[],
     maxLoaded: number,
     maxLoadedBytes?: number,
   ): EvictChunksAction {
@@ -485,5 +485,5 @@ export function deserializeAction(json: string): DocumentAction {
   if (!isDocumentAction(decoded)) {
     throw new Error(`Invalid deserialized action: ${JSON.stringify(decoded)}`);
   }
-  return normalizeDeserializedAction(decoded);
+  return normalizeAction(decoded);
 }

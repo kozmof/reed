@@ -5,7 +5,13 @@
  */
 
 import type { SelectionRange, ChunkMetadata } from "./state.js";
-import type { ByteOffset, ByteLength, ReadonlyUint8Array, AttentionID } from "./branded.js";
+import type {
+  ByteOffset,
+  ByteLength,
+  ChunkIndex,
+  ReadonlyUint8Array,
+  AttentionID,
+} from "./branded.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
 import type { ColumnRef, RowRange, RowRef, TableEdit } from "./table.js";
 import { strEnum } from "./str-enum.js";
@@ -23,7 +29,7 @@ export interface InsertAction {
   readonly start: ByteOffset;
   /** Text to insert */
   readonly text: string;
-  /** Optional timestamp for deterministic history coalescing (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
   /**
    * Selection before the edit. Defaults to the current selection. The edit
@@ -42,7 +48,7 @@ export interface DeleteAction {
   readonly start: ByteOffset;
   /** End position of deletion (exclusive, byte offset) */
   readonly end: ByteOffset;
-  /** Optional timestamp for deterministic history coalescing (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
   /**
    * Selection before the edit. Defaults to the current selection. The edit
@@ -63,7 +69,7 @@ export interface ReplaceAction {
   readonly end: ByteOffset;
   /** New text to insert */
   readonly text: string;
-  /** Optional timestamp for deterministic history coalescing (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
   /**
    * Selection before the edit. Defaults to the current selection. The edit
@@ -91,7 +97,7 @@ export interface TextEdit {
 export interface ApplyTableChangesAction {
   readonly type: "APPLY_TABLE_CHANGES";
   readonly changes: readonly TableEdit[];
-  /** Optional timestamp for deterministic history (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
 }
 
@@ -108,7 +114,7 @@ export interface ApplyEditsAction {
    * where INSERT, DELETE, and REPLACE clamp them.
    */
   readonly edits: readonly TextEdit[];
-  /** Optional timestamp of the history entry (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
 }
 
@@ -232,14 +238,14 @@ export interface DeleteAttentionAction {
 export interface LoadChunkAction {
   readonly type: "LOAD_CHUNK";
   /** Index of the chunk */
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   /** Read-only chunk data. Do not mutate the buffer after dispatch. */
   readonly data: ReadonlyUint8Array;
 }
 
 /** One entry in a batched chunk load. */
 export interface ChunkLoad {
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   readonly data: ReadonlyUint8Array;
 }
 
@@ -285,7 +291,7 @@ export interface LoadChunksAction {
 export interface EvictChunkAction {
   readonly type: "EVICT_CHUNK";
   /** Index of the chunk to evict */
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   /**
    * True when the caller is over its limit of loaded chunks and has nothing
    * else to evict. Under the `"pin-bounded"` history eviction policy, history
@@ -315,7 +321,7 @@ export interface EvictChunkAction {
 export interface EvictChunksAction {
   readonly type: "EVICT_CHUNKS";
   /** Chunks that may be evicted, in the order to try them */
-  readonly chunkIndices: readonly number[];
+  readonly chunkIndices: readonly ChunkIndex[];
   /** Most chunks to leave loaded */
   readonly maxLoaded: number;
   /**
@@ -442,7 +448,7 @@ function isColumnRef(value: unknown): value is ColumnRef {
   return isNonNegativeInteger(value) || (isRowRef(value) && typeof value[0] === "string");
 }
 
-function isListOf(value: unknown, is: (item: unknown) => boolean): boolean {
+function isListOf(value: unknown, is: (item: unknown) => boolean): value is readonly unknown[] {
   if (!Array.isArray(value)) return false;
   // Array.every skips holes, but the reducer reads each index.
   for (let i = 0; i < value.length; i++) if (!is(value[i])) return false;
@@ -463,7 +469,7 @@ function isTableEdit(value: unknown): value is TableEdit {
         (change.side === "before" || change.side === "after") &&
         isInteger(change.afterChunk) &&
         isListOf(change.columns, isColumnRef) &&
-        isListOf(change.rows, isString)
+        isListOf(change.rows, change.columns.length === 0 ? (text) => text === "" : isString)
       );
     case "row-delete":
       return (

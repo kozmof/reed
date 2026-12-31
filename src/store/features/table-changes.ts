@@ -16,9 +16,6 @@ import type {
   ColumnDeleteChange,
   ColumnInsertChange,
   ColumnRef,
-  HiddenCell,
-  HiddenRow,
-  HiddenValues,
   HistoryTableOperation,
   KeyDeltas,
   RowDeleteChange,
@@ -42,7 +39,7 @@ import {
 } from "../core/cell-format.js";
 import { loadedSumAtOrBelow } from "../core/chunk-anchor.js";
 import { PersistentMap } from "../core/persistent-map.js";
-import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
+import { contentDecoder, textEncoder } from "../core/encoding.js";
 import { getBytes } from "../core/piece-table.js";
 import {
   columnNumber,
@@ -60,7 +57,6 @@ import {
   baseChunkLengths,
   blockOfRow,
   carryBlockIndex,
-  cellKey,
   fileRowsOfBlock,
   findRowPlace,
   firstLineOfBlock,
@@ -71,9 +67,7 @@ import {
   lastBlock,
   linesOfBlock,
   lineStart,
-  NO_HIDDEN_VALUES,
   rowAfter,
-  rowKey,
   rowsOfBlock,
   segmentPlace,
   segmentsOfRows,
@@ -85,6 +79,7 @@ import { replaceChunkBytes, uneditedRange } from "./chunk-actions.js";
 import { StaleHistoryChangeError } from "./edit.js";
 import { collectOperations, countOperations } from "./history-anchor.js";
 import { assertCellText } from "./table-rules.js";
+import { HiddenEditor } from "./table-hidden.js";
 import {
   type CellTextEdit,
   NO_BYTES,
@@ -105,88 +100,6 @@ const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
 };
 const withTable = (state: DocumentState, table: Partial<TableState>): TableDocument =>
   withState(state, { table: Object.freeze({ ...tableOf(state), ...table }) }) as TableDocument;
-
-// =============================================================================
-// Hidden values
-// =============================================================================
-
-/** Changes the hidden values of a table, copying the blocks it changes. */
-class HiddenEditor {
-  readonly #blocks: Map<number, HiddenValues>;
-  readonly #open = new Map<
-    number,
-    { readonly rows: Map<string, HiddenRow>; readonly cells: Map<string, HiddenCell> }
-  >();
-  /** Bytes of the values that were hidden, less those that came back. */
-  kept = 0;
-  /** How many values came back. They can be empty. */
-  taken = 0;
-
-  constructor({ hidden }: TableState) {
-    this.#blocks = new Map(hidden);
-  }
-
-  #edit(block: number) {
-    let open = this.#open.get(block);
-    if (open === undefined) {
-      const { rows, cells } = this.#blocks.get(block) ?? NO_HIDDEN_VALUES;
-      open = { rows: new Map(rows), cells: new Map(cells) };
-      this.#open.set(block, open);
-    }
-    return open;
-  }
-
-  hideRow(block: number, row: HiddenRow): void {
-    this.#edit(block).rows.set(rowKey(row.row), Object.freeze(row));
-    this.kept += utf8ByteLength(row.text);
-  }
-
-  hideCell(block: number, cell: HiddenCell): void {
-    this.#edit(block).cells.set(cellKey(cell.row, cell.column), Object.freeze(cell));
-    this.kept += utf8ByteLength(cell.text);
-  }
-
-  has(block: number): boolean {
-    return this.#open.has(block) || this.#blocks.has(block);
-  }
-
-  takeRow(block: number, row: RowRef): HiddenRow | undefined {
-    if (!this.has(block)) return undefined;
-    const key = rowKey(row);
-    const { rows } = this.#edit(block);
-    const found = rows.get(key);
-    if (found !== undefined) {
-      rows.delete(key);
-      this.taken++;
-      this.kept -= utf8ByteLength(found.text);
-    }
-    return found;
-  }
-
-  takeCell(block: number, row: RowRef, column: ColumnRef): string | undefined {
-    if (!this.has(block)) return undefined;
-    const key = cellKey(row, column);
-    const { cells } = this.#edit(block);
-    const found = cells.get(key);
-    if (found !== undefined) {
-      cells.delete(key);
-      this.taken++;
-      this.kept -= utf8ByteLength(found.text);
-    }
-    return found?.text;
-  }
-
-  finish(): TableState["hidden"] {
-    for (const [block, { rows, cells }] of this.#open) {
-      if (rows.size === 0 && cells.size === 0) this.#blocks.delete(block);
-      else {
-        const values = { rows: asReadonlyMap(rows), cells: asReadonlyMap(cells) };
-        this.#blocks.set(block, Object.freeze(values));
-      }
-    }
-    return asReadonlyMap(this.#blocks);
-  }
-}
 
 /** What the cells of a row started as. `rows` holds the block's rows of the file. */
 function startCells(rows: Rows | null, row: RowRef, columns: readonly TableColumn[]): Uint8Array {
@@ -308,7 +221,7 @@ function toggleRows(state: DocumentState, next: TableState, operation: TableOper
         delta -= end - start;
       }
     }
-    if (delta !== 0) deltas.unshift([key, delta]);
+    if (delta !== 0) deltas.unshift(Object.freeze([key, delta] as const));
   }
   text = withAttentionsMoved(
     state,
@@ -409,7 +322,7 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
   }
   const next: TableState = { ...record, visibleColumns: after };
   if (sameColumns(before, after)) {
-    return { state: withTable(state, next), keyDeltas: [], keptBytes: 0 };
+    return { state: withTable(state, next), keyDeltas: Object.freeze([]), keptBytes: 0 };
   }
 
   const { pieceTable } = state;
@@ -490,7 +403,10 @@ function toggleColumns(state: DocumentState, record: TableState): Step {
   return {
     state: text,
     keyDeltas: Object.freeze(
-      [...deltas].filter(([, bytes]) => bytes !== 0).sort(([a], [b]) => a - b),
+      [...deltas]
+        .filter(([, bytes]) => bytes !== 0)
+        .sort(([a], [b]) => a - b)
+        .map((pair) => Object.freeze(pair)),
     ),
     keptBytes: Math.abs(hidden.kept),
   };
@@ -587,7 +503,14 @@ function addOperation(
   if (operations.has(id)) throw new RangeError(`operation ${id} exists already`);
   const next = withTable(state, {
     ...table,
-    operations: withOperation(tableOf(state), { ...operation, reverted: true }),
+    // Queries share these targets with undo. Copy caller-owned ranges once.
+    // Column refs have already been resolved to immutable refs from the table.
+    operations: withOperation(tableOf(state), {
+      ...operation,
+      rows: Object.freeze(operation.rows.map(copyRange)),
+      columns: Object.freeze(operation.columns),
+      reverted: true,
+    }),
   });
   for (const block of blocks) carryBlockIndex(state, next, block);
   return next;
@@ -676,25 +599,32 @@ function insertRows(state: DocumentState, change: RowInsertChange): TableDocumen
   const all =
     given.length === table.visibleColumns.length && given.every((column, i) => column === i);
   rows.forEach((text, i) => {
-    const cells = given.length === 0 ? [] : text.split(CELL_DELIMITER);
+    if (given.length === 0) {
+      if (text !== "") throw new RangeError(`row ${i} has text but no columns`);
+      return;
+    }
+    const cells = text.split(CELL_DELIMITER);
     if (cells.length !== given.length) {
       throw new RangeError(`row ${i} has ${cells.length} cells for ${given.length} columns`);
     }
     cells.forEach(assertCellText);
-    if (given.length === 0) return;
     const values = all
       ? text
       : table.visibleColumns
           .map(({ value }, column) => cells[given.indexOf(column)] ?? value)
           .join(CELL_DELIMITER);
-    hidden.hideRow(block, { row: [id, i], columns: table.visibleColumns, text: values });
+    hidden.hideRow(block, {
+      row: rowAfter(inserted.first, i),
+      columns: table.visibleColumns,
+      text: values,
+    });
   });
   return addOperation(
     state,
     {
       id,
       block,
-      rows: Object.freeze([{ first: [id, 0] as const, count: rows.length }]),
+      rows: [{ first: [id, 0], count: rows.length }],
       columns: [],
     },
     { ...withBlock(table, block, segments), hidden: hidden.finish() },
@@ -766,7 +696,7 @@ function deleteRows(state: DocumentState, { id, rows }: RowDeleteChange): TableD
   }
   return addOperation(
     state,
-    { id, block: 0, rows: Object.freeze(rows.map(copyRange)), columns: [] },
+    { id, block: 0, rows, columns: [] },
     { blocks: asReadonlyMap(blocks) },
     byBlock.keys(),
   );
@@ -795,7 +725,7 @@ function insertColumns(state: DocumentState, change: ColumnInsertChange): TableD
   );
   return addOperation(
     state,
-    { id, block: 0, rows: [], columns: Object.freeze(added.map(({ ref }) => ref)) },
+    { id, block: 0, rows: [], columns: added.map(({ ref }) => ref) },
     {
       columns: Object.freeze([...table.columns.slice(0, at), ...added, ...table.columns.slice(at)]),
     },
@@ -819,7 +749,7 @@ function deleteColumns(state: DocumentState, { id, columns }: ColumnDeleteChange
       block: 0,
       rows: [],
       // The caller can change its own references later.
-      columns: Object.freeze(Array.from(deleted, (column) => table.visibleColumns[column]!.ref)),
+      columns: Array.from(deleted, (column) => table.visibleColumns[column]!.ref),
     },
     {
       columns: Object.freeze(
@@ -864,7 +794,7 @@ export function operationChange(
   const keyDeltas =
     direction > 0
       ? step.keyDeltas
-      : Object.freeze(step.keyDeltas.map(([key, bytes]) => [key, -bytes] as const));
+      : Object.freeze(step.keyDeltas.map(([key, bytes]) => Object.freeze([key, -bytes] as const)));
   const keptBytes = Math.max(counted, step.keptBytes);
   return Object.freeze({ type: "operation", id, keyDeltas, keptBytes });
 }

@@ -12,7 +12,7 @@
  * Apply all state transitions through store.dispatch(DocumentActions.*).
  */
 
-import type { ReadonlyUint8Array } from "../../types/branded.js";
+import type { ChunkIndex, ReadonlyUint8Array } from "../../types/branded.js";
 import type { DocumentState, ReedLogger } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore, Unsubscribe } from "../../types/store.js";
 import { knownChunkCount } from "../core/chunk-layout.js";
@@ -45,7 +45,7 @@ export interface ChunkLoader {
    * Do not mutate it afterward.
    * Return an empty Uint8Array or throw to signal a load failure.
    */
-  loadChunk(chunkIndex: number, signal?: AbortSignal): Promise<Uint8Array>;
+  loadChunk(chunkIndex: ChunkIndex, signal?: AbortSignal): Promise<Uint8Array>;
 
   /**
    * Optional: total number of chunks in the file.
@@ -126,7 +126,7 @@ export interface ChunkManager {
    * Concurrent calls for the same index share a single in-flight fetch.
    * Rejects if the store is not configured for chunked mode.
    */
-  ensureLoaded(chunkIndex: number): Promise<void>;
+  ensureLoaded(chunkIndex: ChunkIndex): Promise<void>;
 
   /**
    * Ensure several chunks are loaded with bounded concurrency. Completions in
@@ -145,13 +145,13 @@ export interface ChunkManager {
    * maxLoadedChunks, the chunks stay loaded as the call resolves, and the
    * cache returns toward the limit after.
    */
-  ensureLoadedMany(chunkIndices: readonly number[]): Promise<void>;
+  ensureLoadedMany(chunkIndices: readonly ChunkIndex[]): Promise<void>;
 
   /**
    * Start a background load for `chunkIndex` without waiting.
    * Do nothing if the chunk is already loaded or a fetch is in progress.
    */
-  prefetch(chunkIndex: number): void;
+  prefetch(chunkIndex: ChunkIndex): void;
 
   /**
    * Pin chunks that are currently in active use.
@@ -163,7 +163,7 @@ export interface ChunkManager {
    * wrapper's dispatch of EVICT_CHUNKS, so the error goes to the logger's
    * `error` instead of to the caller.
    */
-  setActiveChunks(chunkIndices: readonly number[]): void;
+  setActiveChunks(chunkIndices: readonly ChunkIndex[]): void;
 
   /**
    * Cancel pending loads for chunks outside `chunkIndices`.
@@ -171,7 +171,7 @@ export interface ChunkManager {
    * Canceled requests settle without dispatching `LOAD_CHUNK`. This is useful
    * when a newer viewport makes older fetches unnecessary.
    */
-  cancelPendingOutside(chunkIndices: readonly number[]): void;
+  cancelPendingOutside(chunkIndices: readonly ChunkIndex[]): void;
 
   /**
    * Dispose this manager.

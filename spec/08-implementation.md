@@ -30,8 +30,10 @@ Implemented in:
 
 - `src/store/features/reducer.ts`
 - `src/store/features/store.ts`
+- `src/store/features/store-listeners.ts`
 - `src/store/features/transaction.ts`
 - `src/store/features/history.ts`
+- `src/store/features/history-coalesce.ts`
 - `src/store/features/reconciliation-scheduler.ts`
 
 Includes immutable reducer transitions, undo/redo, nested transactions, batching, snapshot-gated reconciliation, `whenReconciled`, background maintenance scheduling, and emergency reset paths.
@@ -43,6 +45,7 @@ Local and remote text changes share one untracked structural edit path for piece
 Implemented in:
 
 - `src/store/features/checkpoint.ts`
+- `src/store/features/checkpoint-lines.ts`
 - `src/types/checkpoint.ts`
 - `src/api/checkpoint.ts`
 - `src/store/core/base64.ts`

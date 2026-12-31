@@ -17,10 +17,8 @@ import type {
   DocumentStore,
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
-  StoreListener,
   TableStore,
   TransactionOptions,
-  Unsubscribe,
 } from "../../types/store.js";
 import {
   assertValidDocumentStoreRuntimeConfig,
@@ -37,12 +35,12 @@ import { reconcileFull, reconcileViewport } from "../core/line-index.js";
 import { createTransactionManager, makeBatch, type CommitResult } from "./transaction.js";
 import {
   evictionWarnSinkFor,
-  MAX_OBSERVER_REENTRANT_STEPS,
   reportCaughtError,
   warnSafely,
   type WarnSink,
 } from "./diagnostics.js";
 import { withEvents } from "./event-store.js";
+import { createStoreListeners } from "./store-listeners.js";
 import { createTableApi } from "./table-api.js";
 import { openRestoredState } from "./table-restore.js";
 import { chunkFormatProblem } from "./table-rules.js";
@@ -139,15 +137,7 @@ function createStoreOverState(
   const logger = config.logger;
   const validateOnLoad = config.table?.validateOnLoad === "eager";
   let disposed = false;
-  // Clone the listeners array when it changes during notification so the active
-  // iteration keeps its snapshot. Otherwise, mutate it in place. Adding a listener
-  // takes O(1), and removing one takes O(n) for n listeners.
-  let listeners: StoreListener[] = [];
-  let notifying = false;
-  // A dispatch from inside a listener cannot recurse through the listener list,
-  // but its notification must not be lost. The active notification drains this
-  // flag in a follow-up pass after its current listener snapshot completes.
-  let notificationPending = false;
+  const { subscribe, notifyListeners, disposeListeners } = createStoreListeners(logger);
   const transaction = createTransactionManager();
   // Warnings of history lost to evictions committed inside a transaction
   // (see `evictionWarning`), each with the depth that holds it. The outermost
@@ -198,82 +188,6 @@ function createStoreOverState(
     typeof config.scheduler === "function"
       ? config.scheduler(schedulerOptions)
       : (config.scheduler ?? createReconciliationScheduler(reconcileMode, schedulerOptions));
-
-  /**
-   * Notify all listeners of state change.
-   * Only called when not in a transaction.
-   *
-   * Re-entrant notifications are coalesced into a follow-up pass. This avoids
-   * recursive listener execution while ensuring subscribers that ran before a
-   * nested dispatch are notified of the resulting state.
-   *
-   * Subscriptions added or removed during notification clone the listeners
-   * array first. The active iteration keeps its original snapshot.
-   */
-  function notifyListeners(): void {
-    if (notifying) {
-      notificationPending = true;
-      return;
-    }
-    notifying = true;
-    let deliveryPasses = 0;
-    try {
-      do {
-        notificationPending = false;
-        for (const listener of listeners) {
-          try {
-            listener();
-          } catch (error) {
-            // Don't let one listener's error affect others
-            reportCaughtError(logger, "Store listener threw an error", error);
-          }
-        }
-        deliveryPasses++;
-        if (notificationPending && deliveryPasses >= MAX_OBSERVER_REENTRANT_STEPS) {
-          notificationPending = false;
-          reportCaughtError(
-            logger,
-            "Store listener notification cycle exceeded the re-entrancy limit",
-            new Error(
-              `A listener requested more than ${MAX_OBSERVER_REENTRANT_STEPS} synchronous notification passes`,
-            ),
-          );
-        }
-      } while (notificationPending);
-    } finally {
-      notifying = false;
-    }
-  }
-
-  /**
-   * Subscribe to state changes.
-   * @param listener - Function to call when state changes
-   * @returns Unsubscribe function
-   */
-  function subscribe(listener: StoreListener): Unsubscribe {
-    if (disposed) return () => {};
-    // Preserve the active notification snapshot by cloning before adding a
-    // listener. Outside notification, append in place in O(1).
-    if (notifying) {
-      listeners = [...listeners, listener];
-    } else {
-      listeners.push(listener);
-    }
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      const idx = listeners.indexOf(listener);
-      if (idx === -1) return;
-      if (notifying) {
-        // Preserve the active iteration snapshot while removing only this
-        // subscription when the same callback was registered more than once.
-        listeners = [...listeners.slice(0, idx), ...listeners.slice(idx + 1)];
-      } else {
-        listeners.splice(idx, 1);
-      }
-    };
-  }
 
   /**
    * Get current immutable state snapshot.
@@ -510,7 +424,7 @@ function createStoreOverState(
     if (disposed) return;
     disposed = true;
     maintenance.reset();
-    listeners = [];
+    disposeListeners();
     deferredWarnings = [];
     rejectWhenReconciledWaiters(
       new Error("DocumentStore was disposed before reconciliation completed"),
@@ -827,73 +741,7 @@ export function createDocumentStoreWithEventsFromCheckpoint(
   return withTableApi(withEvents(store, commit, config.logger));
 }
 
-/**
- * Execute a callback within a transaction boundary on the given store.
- *
- * The callback must be synchronous. Promise and thenable results are rejected
- * and synchronous changes are rolled back. Complete asynchronous work before
- * entering the transaction. Already-started asynchronous work cannot be cancelled.
- *
- * Provides the same error-handling resilience as `batch`: the callback runs
- * inside a beginTransaction / commitTransaction bracket. On any exception from
- * the callback a rollback is attempted, falling back to `emergencyReset` if
- * rollback itself throws.
- *
- * If commitTransaction throws (invariant violation), the store has already called
- * emergencyReset internally, so no further rollback is attempted.
- *
- * If a transaction is already active, begin an inner transaction.
- * Only completion of the outermost transaction notifies listeners.
- *
- * @param store - The store to transact against
- * @param fn - Callback whose return value is forwarded to the caller
- * @param options - Pass `groupHistory` to record the edits as one undo entry
- * @returns The value returned by `fn`
- *
- * @example
- * ```ts
- * const newState = withTransaction(store, (s) => {
- *   s.dispatch(DocumentActions.insert(byteOffset(0), 'Hello'));
- *   s.dispatch(DocumentActions.insert(byteOffset(5), ' World'));
- *   return s.getSnapshot();
- * });
- * ```
- */
-export function withTransaction<T, S extends ReconcilableDocumentStore = ReconcilableDocumentStore>(
-  store: S,
-  fn: (
-    store: S,
-  ) => T & (Extract<T, { then: (...args: never[]) => unknown }> extends never ? unknown : never),
-  options?: TransactionOptions,
-): T {
-  if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
-    throw new TypeError("withTransaction requires a synchronous callback");
-  }
-  store.beginTransaction(options);
-  let result: T;
-  try {
-    result = fn(store);
-    if (
-      result !== null &&
-      (typeof result === "object" || typeof result === "function") &&
-      typeof (result as { then?: unknown }).then === "function"
-    ) {
-      // Observe rejection while rejecting this unsupported callback and rolling back.
-      void Promise.resolve(result).catch(() => {});
-      throw new TypeError("withTransaction requires a synchronous callback");
-    }
-  } catch (e) {
-    try {
-      store.rollbackTransaction();
-    } catch {
-      store.emergencyReset();
-    }
-    throw e;
-  }
-  // Commit after the callback succeeds. Commit handles failures with emergencyReset.
-  store.commitTransaction();
-  return result;
-}
+export { withTransaction } from "./transaction.js";
 
 /**
  * Check if a value is a DocumentStore.

@@ -15,7 +15,12 @@ import {
   withTransaction,
 } from "../store/features/store.js";
 import { applyEdits } from "../store/features/apply-edits.js";
-import { DocumentActions, serializeAction, deserializeAction } from "../store/features/actions.js";
+import {
+  DocumentActions,
+  serializeAction,
+  deserializeAction,
+  normalizeAction,
+} from "../store/features/actions.js";
 import {
   createInitialState,
   createEmptyPieceTableState,
@@ -145,7 +150,7 @@ export const store = Object.freeze({
 } as const);
 
 /**
- * Validate unknown JSON, plugin, worker, or network input before dispatch.
+ * Validate and copy unknown JSON, plugin, worker, or network input before dispatch.
  * Direct `dispatch` remains the zero-overhead trusted TypeScript boundary.
  */
 function dispatchValidated(documentStore: DocumentStore, value: unknown): DocumentState {
@@ -153,7 +158,7 @@ function dispatchValidated(documentStore: DocumentStore, value: unknown): Docume
   if (!validation.valid) {
     throw new TypeError(`Invalid document action: ${validation.errors.join("; ")}`);
   }
-  return documentStore.dispatch(value as DocumentAction);
+  return documentStore.dispatch(normalizeAction(value as DocumentAction));
 }
 
 /**

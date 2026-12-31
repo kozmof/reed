@@ -599,6 +599,7 @@ describe("APPLY_TABLE_CHANGES", () => {
     ["a wrong placement key", [{ ...insert, afterChunk: 0 }]],
     ["an unknown anchor", [{ ...insert, anchor: ["gone", 0] }]],
     ["a row with too few cells", [{ ...insert, rows: ["x"] }]],
+    ["row text without columns", [{ ...insert, columns: [], rows: ["", "lost"] }]],
     ["a column given twice", [{ ...insert, columns: [1, 1] }]],
     ["values for an unknown column", [{ ...insert, columns: [0, 7] }]],
     ["no rows to insert", [{ ...insert, rows: [] }]],
@@ -621,6 +622,42 @@ describe("APPLY_TABLE_CHANGES", () => {
     const before = store.getSnapshot();
     expect(() => store.dispatch(DocumentActions.applyTableChanges(changes))).toThrow(RangeError);
     expect(store.getSnapshot()).toBe(before);
+  });
+
+  it("protects operation targets across snapshots, undo and restore", () => {
+    const { store } = wholeTable(parse("a|b"));
+    const inserted = store.dispatch(DocumentActions.applyTableChanges([insert]));
+    const targets = query.getOperationTargets(inserted, insert.id)!;
+    expect(() => Object.assign(targets.rows[0]!, { count: 9 })).toThrow(TypeError);
+    expect(() => Object.assign(targets.rows[0]!.first, { 0: "other" })).toThrow(TypeError);
+    expect(() => Object.assign(targets.columns, { 0: 1 })).toThrow(TypeError);
+    const restored = reopened(store);
+    for (const doc of [store, restored]) {
+      const before = doc.getSnapshot();
+      expect(query.getOperationTargets(before, insert.id)).toEqual(targets);
+      expect(show(textOf(doc.dispatch(DocumentActions.undo())))).toBe("a|b\n");
+      expect(show(textOf(doc.dispatch(DocumentActions.redo())))).toBe("a|b\nx|y\n");
+      expect(show(textOf(before))).toBe("a|b\nx|y\n");
+      doc.dispose();
+    }
+  });
+
+  it("freezes byte deltas and unused targets for both axes on undo and redo", () => {
+    const { store, table } = wholeTable(parse("a|b"));
+    table.insertColumn(0, { value: "new" });
+    table.deleteRow(0);
+    for (const action of ["undo", "undo", "redo", "redo"] as const) {
+      const state = store.dispatch(DocumentActions[action]());
+      const stack = action === "undo" ? state.history.redoStack : state.history.undoStack;
+      const change = stack!.top.changes[0]!;
+      if (change.type !== "operation") throw new Error("expected a table operation");
+      expect(change.keyDeltas.length).toBeGreaterThan(0);
+      expect(Object.isFrozen(change.keyDeltas[0])).toBe(true);
+      const targets = query.getOperationTargets(state, change.id)!;
+      expect(Object.isFrozen(targets.rows)).toBe(true);
+      expect(Object.isFrozen(targets.columns)).toBe(true);
+    }
+    store.dispose();
   });
 
   it("gives cells that are not named the value of their column", () => {
@@ -711,11 +748,14 @@ describe("APPLY_TABLE_CHANGES", () => {
   it("survives being written as JSON", () => {
     const action = DocumentActions.applyTableChanges([insert, cell(0, 0, "x")], 5);
     expect(deserializeAction(serializeAction(action))).toEqual(action);
+    const defaults = DocumentActions.applyTableChanges([{ ...insert, columns: [], rows: [""] }]);
+    expect(deserializeAction(serializeAction(defaults))).toEqual(defaults);
     for (const change of [
       null,
       { type: "other" },
       { ...insert, side: "left" },
       { ...insert, anchor: 3 },
+      { ...insert, columns: [], rows: ["lost"] },
       { type: "row-delete", id: "op", rows: [null] },
       { type: "column-insert", id: "op", before: null, count: 0 },
       { type: "column-delete", id: "op", columns: ["a"] },
