@@ -43,6 +43,7 @@ import type {
 } from "../../types/table.js";
 import {
   attentionEndsTouched,
+  keyOfPointAt,
   placeAttentionEnds,
   type AttentionEnds,
   type PlacedEnds,
@@ -284,7 +285,13 @@ function leaveRows(next: DocumentState, ends: MovedEnds): PlacedEnds {
   const end = endLeavesRow ? ends.end! - 1 : ends.end;
   const isRowStart = (offset: number) =>
     offset === 0 || getRawByte(pieceTable, byteOffset(offset - 1)) === LF;
-  const holdsGap = start !== null && start === end && isGap(startKey, endKey);
+  // An end that no edit touched can be where the other one is now. Its key is not in
+  // `ends`, but that of the piece it is on.
+  const { attentions } = next.attention;
+  const startSide = start === null ? keyOfPointAt(root, attentions.get(id)!.start, end) : startKey;
+  const endSide = end === null ? keyOfPointAt(root, attentions.get(id)!.end, start) : endKey;
+  const meet = start === null || end === null || start === end;
+  const holdsGap = meet && startSide !== null && endSide !== null && isGap(startSide, endSide);
   if (
     (startLeavesRow || endLeavesRow) &&
     !holdsGap &&

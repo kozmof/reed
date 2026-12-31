@@ -814,19 +814,32 @@ export function attentionEndsTouched(
   });
 }
 
-/** Whether `point` resolves to `offset`. O(log n), without an identity index. */
-function isPointAt(root: PieceNode, point: AttentionPoint, offset: number): boolean {
+/**
+ * Placement key of the piece that `point` is on when it resolves to `offset`, or null
+ * when it does not. O(log n), without an identity index.
+ */
+export function keyOfPointAt(
+  root: PieceNode | null,
+  point: AttentionPoint,
+  offset: number | null,
+): number | null {
+  if (offset === null) return null;
   // The point is on the piece that starts at the offset or on the one before it.
-  return [offset, offset - 1].some((position) => {
-    if (position < 0) return false;
-    const location = findPieceAtPosition(root, byteOffset(position));
-    return (
+  for (const position of [offset, offset - 1]) {
+    const location = position < 0 ? null : findPieceAtPosition(root, byteOffset(position));
+    if (
       location !== null &&
       location.node.id === point.pieceID &&
       location.pieceStartOffset + point.boundary === offset
-    );
-  });
+    ) {
+      return pieceKey(location.node);
+    }
+  }
+  return null;
 }
+
+const isPointAt = (root: PieceNode, point: AttentionPoint, offset: number): boolean =>
+  keyOfPointAt(root, point, offset) !== null;
 
 /** Where the ends of an attention go, and whether each stays with the text after it. */
 export interface PlacedEnds extends AttentionEnds {

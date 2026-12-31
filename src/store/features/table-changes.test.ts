@@ -11,7 +11,8 @@ import {
   type Cells,
   type TableSubject,
 } from "../../../test-utils/table-fuzz.js";
-import { byteLength, byteOffset } from "../../types/branded.js";
+import type { Attention } from "../../types/attention.js";
+import { byteLength, byteOffset, type AttentionID } from "../../types/branded.js";
 import { pstackFromArray, pstackToArray } from "../../types/state.js";
 import type {
   DocumentState,
@@ -1763,6 +1764,48 @@ describe("attention", () => {
       subject.load(1);
       expect(marksOf(store)).toEqual([expected]);
     }
+  });
+
+  it.each<[string, (table: Store["table"]) => void]>([
+    ["a cell after it changes", (table) => table.setCell(2, 0, "Q")],
+    ["a cell before it changes", (table) => table.setCell(0, 0, "Q")],
+    ["a row comes after it", (table) => table.insertRow(2, ["Q"], { side: "after" })],
+    ["a row comes before it", (table) => table.insertRow(0, ["Q"])],
+    ["a row after it goes", (table) => table.deleteRow(2)],
+  ])("stays on a missing chunk when %s", (_, step) => {
+    const { store, subject, table } = chunkedTable([parse("a b"), parse("m"), parse("x y z")]);
+    subject.load(0);
+    subject.load(2);
+    // From `b` to `x`. Without these rows, only the missing chunk is left.
+    store.dispatch(DocumentActions.createAttention(byteOffset(2), byteOffset(5)));
+    table.deleteRow(2);
+    table.deleteRow(1);
+    step(table);
+    for (const action of [null, DocumentActions.undo(), DocumentActions.redo()]) {
+      if (action !== null) store.dispatch(action);
+      const load = DocumentActions.loadChunk(1, encode("m\n"));
+      const { pieceTable, attention } = documentReducer(store.getSnapshot(), load);
+      const [mark] = [...resolveAllAttentions(pieceTable.root, attention).values()];
+      expect(getText(pieceTable, mark!.startOffset, mark!.endOffset)).toBe("m\n");
+    }
+  });
+
+  it("is left alone when it points at nothing", () => {
+    const { store } = wholeTable(parse("a b c"));
+    store.dispatch(DocumentActions.createAttention(byteOffset(0), byteOffset(1)));
+    const state = store.getSnapshot();
+    const [[id, mark]] = [...state.attention.attentions] as [[AttentionID, Attention]];
+    const nowhere = { ...mark.start, boundary: 99 };
+    const attentions = new Map([[id, { ...mark, start: nowhere, end: nowhere }]]);
+    const next = documentReducer(
+      withState(state, { attention: { ...state.attention, attentions } }),
+      DocumentActions.applyTableChanges([
+        { type: "cell-set", row: [0, 1], column: 0, value: "x" },
+        { type: "row-delete", id: "gone", rows: [{ first: [0, 0], count: 1 }] },
+      ]),
+    );
+    expect(textOf(next)).toBe("x\nc\n");
+    expect(next.attention.attentions.get(id)!.start).toEqual(nowhere);
   });
 
   it("does not take in what comes next to it after cells at its ends went", () => {
