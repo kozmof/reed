@@ -484,6 +484,25 @@ describe("EventOrigin on store events", () => {
 });
 
 describe("EventOrigin.transactionId", () => {
+  it("commits large nested event buffers in order", () => {
+    const store = createDocumentStoreWithEvents();
+    let delivered = 0;
+    let ordered = true;
+    store.addEventListener("save", ({ state }) => {
+      if (state.metadata.lastSaved !== ++delivered) ordered = false;
+    });
+    store.beginTransaction();
+    store.dispatch(DocumentActions.markSaved(1));
+    store.beginTransaction();
+    for (let i = 2; i <= 150_001; i++) store.dispatch(DocumentActions.markSaved(i));
+    store.commitTransaction();
+    expect(delivered).toBe(0);
+    store.dispatch(DocumentActions.markSaved(150_002));
+    store.commitTransaction();
+    expect(delivered).toBe(150_002);
+    expect(ordered).toBe(true);
+  }, 20_000);
+
   it("is shared by every action in one batch, with a separate origin per action", () => {
     const store = createDocumentStoreWithEvents({ content: "hello" });
     const events = record(store);

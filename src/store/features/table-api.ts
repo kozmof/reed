@@ -16,6 +16,7 @@ import {
   findRowPlace,
   keyOfBlock,
   lastBlock,
+  rowAfter,
   rowsFromLine,
   rowsOfBlock,
   tableOf,
@@ -50,7 +51,7 @@ function assertCount(count: number, available: number, what: string): void {
 function rowRefs(state: DocumentState, row: number, count: number): RowRef[] {
   const refs: RowRef[] = [];
   for (const { first, count: found } of rowsFromLine(state, row, count)) {
-    for (let i = 0; i < found; i++) refs.push([first[0], first[1] + i] as unknown as RowRef);
+    for (let i = 0; i < found; i++) refs.push(rowAfter(first, i));
   }
   return refs;
 }

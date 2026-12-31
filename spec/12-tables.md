@@ -12,7 +12,8 @@ Reed can convert CSV and TSV files into a form where each line is a row, load th
 | Cell reads                    | `src/store/core/cell-index.ts`                                                                                                                                                                                  |
 | Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                                                                                                           |
 | Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                                                                                             |
-| Operations and their undo     | `src/store/features/table-changes.ts`, `src/store/features/table-api.ts`                                                                                                                                        |
+| Row and column operations     | `src/store/features/table-changes.ts`                                                                                                                                                                           |
+| Table edits and undo          | `src/store/features/table-api.ts`, `src/store/features/table-edits.ts`, `src/store/features/table-text.ts` and `src/store/features/table-history.ts`                                                            |
 | Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                                                                                                 |
 | Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                                                                                                 |
 | Events                        | `src/store/features/table-events.ts`                                                                                                                                                                            |
@@ -50,11 +51,11 @@ A value that holds one of these characters has it escaped with DLE (`0x10`, `CEL
 - `totalFileSize` — size of the converted chunks together, for the store option of the same name. It differs from the size of the file
 - `columns` — the most cells any row has
 - `sourceRanges` — where each chunk lies in the file
-- `transform(chunkIndex, bytes)` — converts the bytes of that range to the bytes to load
+- `transform(chunkIndex, bytes)` — checks a rolling fingerprint of the source bytes before converting the range. A mismatch throws `TableFormatError`. The fingerprint detects accidental changes and offers no authentication guarantee
 - `invalidSequences` — number of invalid UTF-8 sequences replaced with U+FFFD
 - `unclosedQuote` — whether the file ends inside quotes. The rest of the file is then one cell
 
-A chunk holds as many rows as fit in `targetChunkSize` converted bytes, before padding. A longer row gets a chunk of its own.
+A chunk holds as many rows as fit in `targetChunkSize` converted bytes, after UTF-8 repair and before padding. A longer row gets a chunk of its own.
 
 ### 3.1 Formats
 

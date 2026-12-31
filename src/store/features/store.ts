@@ -973,10 +973,10 @@ export function createDocumentStoreWithEventsFromCheckpoint(
  * });
  * ```
  */
-export function withTransaction<T>(
-  store: ReconcilableDocumentStore,
+export function withTransaction<T, S extends ReconcilableDocumentStore = ReconcilableDocumentStore>(
+  store: S,
   fn: (
-    store: ReconcilableDocumentStore,
+    store: S,
   ) => T & (Extract<T, { then: (...args: never[]) => unknown }> extends never ? unknown : never),
   options?: TransactionOptions,
 ): T {

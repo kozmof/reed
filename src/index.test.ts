@@ -47,6 +47,38 @@ describe("public package entry point", () => {
     expect(savedAction.timestamp).toBe(1);
   });
 
+  it("preserves table and event methods on the transaction callback parameter", () => {
+    const document = store.createDocumentStoreWithEvents({ content: "a\n", table: {} });
+    const value: string | null = store.withTransaction(document, (tx) => {
+      tx.addEventListener("table-change", () => {});
+      tx.table.setCell(0, 0, "b");
+      return query.getCellText(tx.getSnapshot(), 0, 0);
+    });
+    expect(value).toBe("b");
+    expect(store.withTransaction<number>(document, () => 42)).toBe(42);
+  });
+
+  it("rejects sparse arrays and out-of-bounds batches before dispatch", () => {
+    const document = store.createDocumentStore({ content: "a\n", table: {} });
+    const before = document.getSnapshot();
+    const sparse: unknown[] = [];
+    sparse.length = 1;
+    for (const action of [
+      { type: "APPLY_TABLE_CHANGES", changes: sparse },
+      {
+        type: "APPLY_TABLE_CHANGES",
+        changes: [{ type: "row-delete", id: "op", rows: sparse }],
+      },
+      { type: "SET_SELECTION", ranges: sparse },
+      { type: "INSERT", start: 0, text: "x", selection: sparse },
+      { type: "APPLY_EDITS", edits: [{ start: 0, end: 3, text: "" }] },
+    ]) {
+      expect(store.validateAction(action, 2).valid).toBe(false);
+      expect(() => store.dispatchValidated(document, action)).toThrow("Invalid document action");
+      expect(document.getSnapshot()).toBe(before);
+    }
+  });
+
   it("round-trips a store through the checkpoint namespace", () => {
     const documentStore = store.createDocumentStore({
       content: "checkpoint me",

@@ -120,8 +120,8 @@ export function withEvents(
   let delivering = false;
   let deliveringDepth = 0;
 
-  function reserveSlot(): DeliverySlot {
-    const slot: DeliverySlot = { depth: delivering ? deliveringDepth + 1 : 0, events: [] };
+  function reserveSlot(events: Array<() => void> = []): DeliverySlot {
+    const slot: DeliverySlot = { depth: delivering ? deliveringDepth + 1 : 0, events };
     deliveryQueue.push(slot);
     return slot;
   }
@@ -386,7 +386,7 @@ export function withEvents(
   function withLevelsDetached(call: () => void): void {
     const open = pendingEventLevels.splice(0);
     call();
-    pendingEventLevels.push(...open);
+    for (const level of open) pendingEventLevels.push(level);
   }
 
   /**
@@ -422,19 +422,24 @@ export function withEvents(
     const { events } = pendingEventLevels.pop()!;
     if (pendingEventLevels.length > 0) {
       withLevelsDetached(() => baseStore.commitTransaction());
-      pendingEventLevels[pendingEventLevels.length - 1]!.events.push(...events);
+      // A transaction may hold more events than a call can take as arguments.
+      const parent = pendingEventLevels[pendingEventLevels.length - 1]!;
+      for (const emit of events) parent.events.push(emit);
       return;
     }
 
-    const slot = reserveSlot();
+    // Transfer the buffer without copying it. A failed commit must emit nothing.
+    reserveSlot(events);
     try {
       committing++;
       try {
         baseStore.commitTransaction();
+      } catch (error) {
+        events.length = 0;
+        throw error;
       } finally {
         committing--;
       }
-      slot.events.push(...events);
     } finally {
       deliver();
     }

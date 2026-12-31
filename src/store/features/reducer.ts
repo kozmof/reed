@@ -34,7 +34,8 @@ import {
   selectionRangesWithKeys,
 } from "./history-anchor.js";
 import { createPoint, createAttention, deleteAttention } from "../core/attention.js";
-import { applyTableEdits, discardHiddenValues } from "./table-changes.js";
+import { discardHiddenValues } from "./table-changes.js";
+import { applyTableEdits } from "./table-edits.js";
 import { assertCellEdit } from "./table-rules.js";
 import {
   chunkDeclarationRejection,

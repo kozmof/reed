@@ -20,7 +20,7 @@ import {
   replayCellText,
   replayTableEntry,
   type ReplayedEntry,
-} from "./table-changes.js";
+} from "./table-history.js";
 import { restoreSelection } from "./table-selection.js";
 
 /**

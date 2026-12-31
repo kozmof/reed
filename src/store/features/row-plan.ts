@@ -40,7 +40,7 @@ export interface RowAlignedPlan {
    * Convert the bytes of `sourceRanges[chunkIndex]` to the bytes to load.
    *
    * @throws RangeError when there is no such chunk or `bytes` has another length
-   * @throws TableFormatError when the bytes are not the ones that were planned
+   * @throws TableFormatError when the source fingerprint or converted size differs from the plan
    */
   transform(chunkIndex: number, bytes: Uint8Array): Uint8Array;
 }
@@ -48,6 +48,23 @@ export interface RowAlignedPlan {
 /** The most bytes to convert at once, so that a whole file in one piece needs no large buffer. */
 const BLOCK_BYTES = 1 << 16;
 const BYTE_ORDER_MARK = [0xef, 0xbb, 0xbf];
+
+// Two rolling 32-bit checksums detect accidental changes to the raw source,
+// including changes that disappear during conversion. Keep the prefix at
+// each boundary so a loader can verify any one range independently.
+type Fingerprint = { a: number; b: number };
+const INITIAL: Fingerprint = { a: 0x811c9dc5, b: 5381 };
+
+function updateFingerprint(hash: Fingerprint, bytes: Uint8Array, start: number, end: number): void {
+  let { a, b } = hash;
+  for (let i = start; i < end; i++) {
+    const byte = bytes[i]!;
+    a = Math.imul(a ^ byte, 0x01000193);
+    b = (Math.imul(b, 33) + byte) | 0;
+  }
+  hash.a = a;
+  hash.b = b;
+}
 
 async function* blocksOf(source: TableSource): AsyncGenerator<Uint8Array> {
   for await (const piece of source instanceof Uint8Array ? [source] : source) {
@@ -58,7 +75,7 @@ async function* blocksOf(source: TableSource): AsyncGenerator<Uint8Array> {
 /**
  * Read a table file once and cut it into chunks that hold whole rows.
  *
- * A chunk holds up to `targetChunkSize` converted bytes, before short rows are
+ * A chunk holds up to `targetChunkSize` converted bytes after UTF-8 repair, before short rows are
  * padded with empty cells. A longer row gets a chunk of its own. A byte order
  * mark at the start of a CSV or TSV file is left out.
  *
@@ -77,7 +94,7 @@ async function* blocksOf(source: TableSource): AsyncGenerator<Uint8Array> {
  * };
  * ```
  *
- * @complexity O(n) in the length of the source, holding one chunk in memory
+ * @complexity O(n) in the length of the source, holding one row plus the plan in memory
  */
 export async function planRowAlignedChunks(
   source: TableSource,
@@ -94,6 +111,18 @@ export async function planRowAlignedChunks(
   }
 
   const chunks: { byteLength: number; rows: number; cells: number }[] = [];
+  const fingerprints: Fingerprint[] = [INITIAL];
+  const hash = { ...INITIAL };
+  // The next row determines whether the previous row ended a chunk. Save
+  // the fingerprint at the last whole row, even if a block cuts the next.
+  const lastRow = { ...INITIAL };
+  let currentBlock: Uint8Array = new Uint8Array();
+  let blockStart = 0;
+  let hashed = 0;
+  const hashThrough = (offset: number) => {
+    updateFingerprint(hash, currentBlock, hashed - blockStart, offset - blockStart);
+    hashed = offset;
+  };
   const sourceRanges: { start: number; end: number }[] = [];
   let columns = 0;
   let invalidSequences = 0;
@@ -104,34 +133,40 @@ export async function planRowAlignedChunks(
   let rows = 0;
   let cells = 0;
   const closeChunk = () => {
-    const taken = converter.take(length);
-    invalidSequences += taken.invalidSequences;
-    chunks.push({ byteLength: taken.bytes.length, rows, cells });
+    chunks.push({ byteLength: length, rows, cells });
+    fingerprints.push({ ...lastRow });
     sourceRanges.push(Object.freeze({ start, end }));
     start = end;
     length = rows = cells = 0;
   };
-  const onRow = (sourceEnd: number, converted: number, rowCells: number) => {
-    if (rows > 0 && converted > targetChunkSize) {
-      converted -= length;
-      closeChunk();
-    }
+  const onRow = (sourceEnd: number, converted: number, rowCells: number, invalid: number) => {
+    if (rows > 0 && length + converted > targetChunkSize) closeChunk();
+    hashThrough(sourceEnd);
+    lastRow.a = hash.a;
+    lastRow.b = hash.b;
+    invalidSequences += invalid;
     end = sourceEnd;
-    length = converted;
+    length += converted;
     rows++;
     cells += rowCells;
     columns = Math.max(columns, rowCells);
   };
 
   let converter = new RowConverter({ from, onRow });
+  const push = (bytes: Uint8Array) => {
+    currentBlock = bytes;
+    blockStart = hashed;
+    converter.push(bytes);
+    hashThrough(blockStart + bytes.length);
+  };
   // Bytes held back while they may be the start of a byte order mark.
   let head: number[] | null = from === "canonical" ? null : [];
   const pushHead = () => {
     if (head === null) return;
     if (head.length === BYTE_ORDER_MARK.length) {
-      start = end = head.length;
+      start = end = hashed = head.length;
       converter = new RowConverter({ from, start, onRow });
-    } else converter.push(Uint8Array.from(head));
+    } else push(Uint8Array.from(head));
     head = null;
   };
   for await (const block of blocksOf(source)) {
@@ -141,7 +176,7 @@ export async function planRowAlignedChunks(
       else pushHead();
       if (head?.length === BYTE_ORDER_MARK.length) pushHead();
     }
-    converter.push(block.subarray(i));
+    push(block.subarray(i));
   }
   pushHead();
   const unclosedQuote = converter.end();
@@ -162,25 +197,41 @@ export async function planRowAlignedChunks(
     sourceRanges: Object.freeze(sourceRanges),
     invalidSequences,
     unclosedQuote,
-    transform(chunkIndex: number, bytes: Uint8Array): Uint8Array {
-      const range = sourceRanges[chunkIndex];
-      if (range === undefined) throw new RangeError(`transform: there is no chunk ${chunkIndex}`);
-      if (bytes.length !== range.end - range.start) {
-        throw new RangeError(
-          `transform: chunk ${chunkIndex} has ${range.end - range.start} bytes in the file; ` +
-            `got ${bytes.length}`,
-        );
-      }
-      const chunk = new RowConverter({ from, columns, start: range.start });
-      chunk.push(bytes);
-      chunk.end();
-      const converted = chunk.take().bytes;
-      if (converted.length !== metadata[chunkIndex]!.byteLength) {
-        throw new TableFormatError(
-          `transform: chunk ${chunkIndex} is not the one that was planned`,
-        );
-      }
-      return converted;
-    },
+    transform: createTransform(from, columns, sourceRanges, metadata, fingerprints),
   });
+}
+
+// Capture only the finished plan. A view of even the last source block could
+// otherwise keep the entire file and the converter's scratch buffer alive.
+function createTransform(
+  from: TableSourceFormat,
+  columns: number,
+  sourceRanges: RowAlignedPlan["sourceRanges"],
+  metadata: RowAlignedPlan["metadata"],
+  fingerprints: readonly Fingerprint[],
+): RowAlignedPlan["transform"] {
+  return (chunkIndex, bytes) => {
+    const range = sourceRanges[chunkIndex];
+    if (range === undefined) throw new RangeError(`transform: there is no chunk ${chunkIndex}`);
+    if (bytes.length !== range.end - range.start) {
+      throw new RangeError(
+        `transform: chunk ${chunkIndex} has ${range.end - range.start} bytes in the file; ` +
+          `got ${bytes.length}`,
+      );
+    }
+    const actual = { ...fingerprints[chunkIndex]! };
+    updateFingerprint(actual, bytes, 0, bytes.length);
+    const expected = fingerprints[chunkIndex + 1]!;
+    if (actual.a !== expected.a || actual.b !== expected.b) {
+      throw new TableFormatError(`transform: chunk ${chunkIndex} is not the one that was planned`);
+    }
+    const chunk = new RowConverter({ from, columns, start: range.start });
+    chunk.push(bytes);
+    chunk.end();
+    const converted = chunk.take();
+    if (converted.length !== metadata[chunkIndex]!.byteLength) {
+      throw new TableFormatError(`transform: chunk ${chunkIndex} is not the one that was planned`);
+    }
+    return converted;
+  };
 }

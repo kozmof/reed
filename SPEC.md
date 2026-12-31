@@ -35,6 +35,7 @@ Reed stores and edits text for editor applications. This specification describes
 | [spec/09-piece-table-internals.md](spec/09-piece-table-internals.md) | Internals     | Add-buffer, chunk-buffer, and piece-table lifecycle details       |
 | [spec/10-attention.md](spec/10-attention.md)                         | References    | Piece-anchored attention layer: points, spans, and edit migration |
 | [spec/11-checkpoint.md](spec/11-checkpoint.md)                       | Persistence   | Checkpoint wire format, capture modes, and restore validation     |
+| [spec/12-tables.md](spec/12-tables.md)                               | Tables        | CSV and TSV import, row-aligned chunks, edits and export          |
 
 ## Current API Snapshot
 

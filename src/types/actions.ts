@@ -442,8 +442,12 @@ function isColumnRef(value: unknown): value is ColumnRef {
   return isNonNegativeInteger(value) || (isRowRef(value) && typeof value[0] === "string");
 }
 
-const isListOf = (value: unknown, is: (item: unknown) => boolean): boolean =>
-  Array.isArray(value) && value.every(is);
+function isListOf(value: unknown, is: (item: unknown) => boolean): boolean {
+  if (!Array.isArray(value)) return false;
+  // Array.every skips holes, but the reducer reads each index.
+  for (let i = 0; i < value.length; i++) if (!is(value[i])) return false;
+  return true;
+}
 const isString = (value: unknown): boolean => typeof value === "string";
 const isPositiveInteger = (value: unknown): boolean => isNonNegativeInteger(value) && value > 0;
 
@@ -520,7 +524,7 @@ function isSelectionRange(value: unknown): value is SelectionRange {
 }
 
 function isSelectionRangeArray(value: unknown): value is readonly SelectionRange[] {
-  return Array.isArray(value) && value.length > 0 && value.every(isSelectionRange);
+  return Array.isArray(value) && value.length > 0 && isListOf(value, isSelectionRange);
 }
 
 function isOptionalSelection(value: unknown): value is readonly SelectionRange[] | undefined {
@@ -627,7 +631,8 @@ export interface ActionValidationResult {
  * Validate an action with detailed error messages.
  * Validates action shape and invariants that the reducer does not normalize away.
  *
- * The reducer clamps numeric edit positions to document bounds. The validator
+ * APPLY_EDITS must fit the supplied document length. For individual edits,
+ * the reducer clamps numeric positions to document bounds. The validator
  * accepts out-of-bounds positions but rejects non-integral, NaN, and infinite
  * values because those cannot be safely converted to branded offsets.
  *
@@ -742,7 +747,7 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
 
     case "APPLY_EDITS": {
       const editsAction = action as Partial<ApplyEditsAction>;
-      const error = textEditsError(editsAction.edits);
+      const error = textEditsError(editsAction.edits, documentLength);
       if (error !== null) errors.push(`APPLY_EDITS ${error.message}`);
       if (!isValidTimestamp(editsAction.timestamp)) {
         errors.push('APPLY_EDITS action "timestamp" must be a finite number when provided');
@@ -755,11 +760,11 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
       if (!Array.isArray(tableAction.changes)) {
         errors.push('APPLY_TABLE_CHANGES action requires an array "changes" property');
       } else {
-        tableAction.changes.forEach((change: unknown, i) => {
-          if (!isTableEdit(change)) {
+        for (let i = 0; i < tableAction.changes.length; i++) {
+          if (!isTableEdit(tableAction.changes[i])) {
             errors.push(`APPLY_TABLE_CHANGES changes[${i}] is not a change to a table`);
           }
-        });
+        }
       }
       if (!isValidTimestamp(tableAction.timestamp)) {
         errors.push('APPLY_TABLE_CHANGES action "timestamp" must be a finite number when provided');

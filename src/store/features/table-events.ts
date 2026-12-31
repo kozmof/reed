@@ -25,7 +25,7 @@ import { validateRange } from "./edit.js";
 import { residentOffset } from "./history-anchor.js";
 import { isTextChange, removedLength } from "./history-entry.js";
 import { documentReducer } from "./reducer.js";
-import { replayTableEntry } from "./table-changes.js";
+import { replayTableEntry } from "./table-history.js";
 import { cellPositionAt } from "./table-selection.js";
 
 /**

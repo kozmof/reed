@@ -266,6 +266,32 @@ describe("the plan", () => {
     ]);
   });
 
+  it.each(["csv", "tsv", "canonical"] as const)(
+    "rejects swapped %s ranges of equal length",
+    async (from) => {
+      const plan = await planRowAlignedChunks(encode("aa\nbb\n"), 3, { from });
+      expect(() => plan.transform(0, encode("bb\n"))).toThrow(TableFormatError);
+      expect(() => plan.transform(1, encode("aa\n"))).toThrow(TableFormatError);
+      expect(plan.transform(1, encode("bb\n"))).toEqual(encode("bb\n"));
+    },
+  );
+
+  it("checks the source even when two inputs convert to identical rows", async () => {
+    const plan = await planRowAlignedChunks(encode("a\r"), 2, { from: "csv" });
+    expect(() => plan.transform(0, encode("a\n"))).toThrow(TableFormatError);
+  });
+
+  it("counts repaired UTF-8 before deciding which rows fit", async () => {
+    const file = Uint8Array.of(97, 10, 0xff, 10, 98, 10);
+    for (const target of [4, 5, 6]) {
+      const plan = await planRowAlignedChunks([file.slice(0, 3), file.slice(3)], target, {
+        from: "csv",
+      });
+      expect(plan.invalidSequences).toBe(1);
+      expect(convert(plan, file)).toEqual(target === 6 ? ["a\n�\n", "b\n"] : ["a\n", "�\n", "b\n"]);
+    }
+  });
+
   it("refuses to convert bytes that are not the planned chunk", async () => {
     const plan = await planRowAlignedChunks(encode("a,b\nc,d\n"), 4, { from: "csv" });
     expect(() => plan.transform(2, encode(""))).toThrow("there is no chunk 2");

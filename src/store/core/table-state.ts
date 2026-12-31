@@ -461,7 +461,7 @@ export function lineOfRow(state: DocumentState, row: RowRef): number | null {
 
 /** The name of a row, from the name of an earlier row of its segment. */
 export const rowAfter = (first: RowRef, offset: number): RowRef =>
-  Object.freeze([first[0], first[1] + offset]) as unknown as RowRef;
+  Object.freeze([first[0], first[1] + offset] as const) as RowRef;
 
 /** Rows with lines next to each other, from `line` on. */
 export interface LineRun {

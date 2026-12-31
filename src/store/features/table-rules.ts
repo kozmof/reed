@@ -16,11 +16,18 @@ import {
   CR,
   DLE,
   isCellText,
+  isEncodedCell,
   LF,
   US,
 } from "../core/cell-format.js";
 import { getBytes, getRawByte } from "../core/piece-table.js";
 import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
+
+export function assertCellText(text: string): void {
+  if (!isEncodedCell(text)) {
+    throw new RangeError(`not the text of a cell: ${JSON.stringify(text)}. Encode the value first`);
+  }
+}
 
 /** Whether an escape pair starts right before `offset`, so `offset` splits it. */
 function splitsEscape({ pieceTable }: DocumentState, offset: number): boolean {
