@@ -1278,6 +1278,15 @@ describe("the size of history", () => {
     );
   const long = "x".repeat(100_000);
 
+  it("charges an operation for each chunk delta when enforcing the byte limit", () => {
+    const file = Array.from({ length: 16 }, () => parse("a|b"));
+    const { store, subject, table } = chunkedTable(file, { historyMaxBytes: 1000 });
+    file.forEach((_, i) => subject.load(i));
+    table.deleteRow(0, file.length);
+    expect(query.getRowCount(store.getSnapshot()).resident).toBe(0);
+    expect(getUndoCount(store.getSnapshot())).toBe(0);
+  });
+
   it("counts the values of an inserted row from the start", () => {
     const { store, table } = wholeTable(parse("a|b"), { historyMaxBytes: 200_000 });
     table.insertRow(0, [long]);

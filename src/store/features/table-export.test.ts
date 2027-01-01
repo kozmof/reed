@@ -183,6 +183,19 @@ describe("exportTable", () => {
     expect(text).toBe('"a0,",",","b0,"\n"a1,","x\ny,","b1,"\n');
   });
 
+  it.each(["csv", "tsv"] as const)("bounds %s pieces by formatted UTF-8 bytes", async (format) => {
+    const { getSnapshot } = open([["a"], ["b"], ["c"], ["d"]]);
+    const expanded = "界".repeat(12_000);
+    const oversized = "é".repeat(40_000);
+    const pieces: string[] = [];
+    for await (const piece of exportTable(getSnapshot(), format, {
+      formatCell: (value) => (value === "c" ? oversized : expanded),
+    })) {
+      pieces.push(new TextDecoder().decode(piece));
+    }
+    expect(pieces).toEqual([expanded, expanded, oversized, expanded].map((v) => v + "\n"));
+  });
+
   it("cuts a long table into pieces of whole rows", async () => {
     const long = "x".repeat(100_000);
     const { getSnapshot } = open([

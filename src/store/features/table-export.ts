@@ -9,7 +9,7 @@ import {
   decodeCell,
   TableFormatError,
 } from "../core/cell-format.js";
-import { contentDecoder, textEncoder } from "../core/encoding.js";
+import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
 import { findLineAtPosition } from "../core/line-index-query.js";
 import { getBytes, isChunkByteLengthValid } from "../core/piece-table.js";
 import {
@@ -118,10 +118,24 @@ export async function* exportTable(
       }
       const lines = contentDecoder.decode(bytes).split("\n");
       let piece = "";
+      let size = 0;
       for (let i = 0; done < until; i++, done++) {
-        piece += writeRow(lines[i]!, rowAfter(first, done));
+        // Quoting and formatCell can expand even a short input row.
+        const row = writeRow(lines[i]!, rowAfter(first, done));
+        const length = utf8ByteLength(row);
+        if (size > 0 && size + length > PIECE_BYTES) {
+          yield textEncoder.encode(piece);
+          piece = "";
+          size = 0;
+        }
+        if (length >= PIECE_BYTES) {
+          yield textEncoder.encode(row);
+        } else {
+          piece += row;
+          size += length;
+        }
       }
-      yield textEncoder.encode(piece);
+      if (size > 0) yield textEncoder.encode(piece);
     }
   }
 

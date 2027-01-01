@@ -87,6 +87,61 @@ function failure(run: () => unknown): { code: CheckpointErrorCode; message: stri
   throw new Error("nothing was thrown");
 }
 
+describe("inserted column defaults", () => {
+  it("drops defaults immediately without history and preserves other columns from the same insert", () => {
+    const store = wholeTable("a|b", { historyLimit: 0 });
+    store.table.insertColumn(1, { count: 2, value: "default" });
+    store.table.deleteColumn(1);
+    const restored = restoreTable(save(store));
+    expect(restored.getSnapshot().table!.columns.map((column) => column.value)).toEqual([
+      "",
+      "",
+      "default",
+      "",
+    ]);
+    expect(show(restored)).toBe("a|default|b");
+  });
+
+  it("forgets a deleted default while preserving the reference and older snapshots", () => {
+    const store = wholeTable("a|b");
+    const value = "unused default";
+    store.table.insertColumn(1, { value });
+    const before = store.getSnapshot();
+    const ref = query.getColumnRef(before, 1)!;
+    store.table.deleteColumn(1);
+    const undoable = restoreTable(save(store));
+    undoable.dispatch(DocumentActions.undo());
+    expect(show(undoable)).toBe("a|unused default|b");
+    store.dispatch(DocumentActions.historyClear());
+    expect(before.table!.columns[1]!.value).toBe(value);
+    expect(store.getSnapshot().table!.columns[1]!.value).toBe("");
+    const saved = save(store);
+    expect(JSON.stringify(saved.table)).not.toContain(value);
+    const restored = restoreTable(saved);
+    expect(query.findColumn(restored.getSnapshot(), ref)?.status).toBe("deleted");
+    expect(show(restored)).toBe("a|b");
+  });
+
+  it("forgets a reverted insertion when a new edit discards redo", () => {
+    const store = wholeTable("a|b");
+    store.table.insertColumn(1, { value: "default" });
+    store.dispatch(DocumentActions.undo());
+    expect(store.getSnapshot().table!.columns[1]!.value).toBe("default");
+    store.table.setCell(0, 0, "changed");
+    expect(store.getSnapshot().table!.columns[1]!.value).toBe("");
+  });
+
+  it("keeps a default needed to reconstruct the backing bytes of an edited chunk", () => {
+    const store = chunkedTable();
+    store.table.insertColumn(1, { value: "default" });
+    load(store, 1);
+    store.table.setCell(0, 0, "changed");
+    store.table.deleteColumn(1);
+    store.dispatch(DocumentActions.historyClear());
+    expect(show(restoreTable(save(store)))).toBe("changed|b1 a2|b2");
+  });
+});
+
 describe("a restored table", () => {
   it("has its table functions and can undo", () => {
     const store = wholeTable("a|b c|d");

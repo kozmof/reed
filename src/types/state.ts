@@ -944,8 +944,8 @@ export interface DocumentStoreConfigBase {
   historyLimit?: number;
   /**
    * Maximum estimated size of the undo history in bytes (default: no limit).
-   * Counts the UTF-8 text of each change plus a fixed amount per change and per
-   * entry.
+   * Counts UTF-8 text plus estimated overhead per change, entry and placement
+   * delta in a row or column operation.
    *
    * An edit that takes history past the limit discards the oldest entries
    * whole, including its own entry when that alone is too large. A store with

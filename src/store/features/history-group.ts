@@ -47,6 +47,8 @@ export const HISTORY_CHANGE_OVERHEAD = 72;
 export const HISTORY_ENTRY_OVERHEAD = 570;
 /** Bytes counted for a replaced cell besides its values: the names of its row and column. */
 export const HISTORY_CELL_OVERHEAD = 256;
+/** Estimated bytes for a frozen pair of numbers and its slot in keyDeltas. */
+const KEY_DELTA_BYTES = 64;
 
 const entrySizes = new WeakMap<HistoryEntry, number>();
 // Stack nodes are shared between successive stacks, so a push measures only
@@ -54,7 +56,9 @@ const entrySizes = new WeakMap<HistoryEntry, number>();
 const stackSizes = new WeakMap<NonNullable<UndoStack>, number>();
 
 function changeSize(change: HistoryChange): number {
-  if (change.type === "operation") return HISTORY_CHANGE_OVERHEAD + change.keptBytes;
+  if (change.type === "operation") {
+    return HISTORY_CHANGE_OVERHEAD + change.keptBytes + KEY_DELTA_BYTES * change.keyDeltas.length;
+  }
   if (change.type === "cell-set") {
     return HISTORY_CELL_OVERHEAD + utf8ByteLength(change.before) + utf8ByteLength(change.after);
   }

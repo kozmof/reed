@@ -15,6 +15,7 @@ import type {
 import type { NonEmptyReadonlyArray } from "./utils.js";
 import type { ColumnRef, RowRange, RowRef, TableEdit } from "./table.js";
 import { strEnum } from "./str-enum.js";
+import { isUint8Array } from "../store/core/runtime-readonly.js";
 
 // =============================================================================
 // Text Editing Actions
@@ -859,7 +860,7 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
       if (!isNonNegativeInteger(loadAction.chunkIndex)) {
         errors.push('LOAD_CHUNK action requires a non-negative integer "chunkIndex" property');
       }
-      if (!(loadAction.data instanceof Uint8Array)) {
+      if (!isUint8Array(loadAction.data)) {
         errors.push('LOAD_CHUNK action requires a Uint8Array "data" property');
       }
       break;
@@ -879,7 +880,7 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
           if (!isNonNegativeInteger(chunk.chunkIndex)) {
             errors.push("LOAD_CHUNKS chunks[" + i + "].chunkIndex must be a non-negative integer");
           }
-          if (!(chunk.data instanceof Uint8Array)) {
+          if (!isUint8Array(chunk.data)) {
             errors.push("LOAD_CHUNKS chunks[" + i + "].data must be a Uint8Array");
           }
         }

@@ -4,17 +4,34 @@
  * actions whose serialization was previously untested.
  */
 
+import { runInNewContext } from "node:vm";
 import { describe, it, expect } from "vitest";
+import { validateAction, type DocumentAction } from "../../types/actions.js";
 import { DocumentActions, serializeAction, deserializeAction } from "./actions.js";
 import { createDocumentStore } from "./store.js";
 import { byteOffset, attentionID } from "../../types/branded.js";
-import type { DocumentAction } from "../../types/actions.js";
 import type { SelectionRange } from "../../types/state.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 
-// =============================================================================
-// Round-trip tests
-// =============================================================================
+describe("chunk byte validation", () => {
+  it("accepts foreign bytes and Reed's read-only views for single and batch loads", () => {
+    const bytes: Uint8Array = runInNewContext("Uint8Array.of(97, 98)");
+    for (const data of [bytes, DocumentActions.loadChunk(0, bytes).data]) {
+      const chunk = { chunkIndex: 0, data };
+      expect(validateAction({ type: "LOAD_CHUNK", ...chunk }).valid).toBe(true);
+      expect(validateAction({ type: "LOAD_CHUNKS", chunks: [chunk] }).valid).toBe(true);
+    }
+  });
+
+  it("rejects other views even with a misleading tag", () => {
+    const data = Object.defineProperty(new Uint16Array(2), Symbol.toStringTag, {
+      value: "Uint8Array",
+    });
+    const chunk = { chunkIndex: 0, data };
+    expect(validateAction({ type: "LOAD_CHUNK", ...chunk }).valid).toBe(false);
+    expect(validateAction({ type: "LOAD_CHUNKS", chunks: [chunk] }).valid).toBe(false);
+  });
+});
 
 describe("serializeAction / deserializeAction", () => {
   describe("round-trips", () => {

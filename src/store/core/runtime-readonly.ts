@@ -29,6 +29,14 @@ const UINT8_ARRAY_CALLBACKS = new Set([
 const rawBytesByReadonly = new WeakMap<ReadonlyUint8Array, Uint8Array>();
 const readonlyBytesByRaw = new WeakMap<Uint8Array, ReadonlyUint8Array>();
 
+// Read the intrinsic typed-array tag across realms, ignoring any tag supplied
+// by a caller. Reed's proxies have no typed-array slots of their own.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+export function isUint8Array(value: unknown): value is ReadonlyUint8Array {
+  const raw = rawBytesByReadonly.get(value as ReadonlyUint8Array) ?? value;
+  return Reflect.get(typedArrayPrototype, Symbol.toStringTag, raw) === "Uint8Array";
+}
+
 const rawMapByReadonly = new WeakMap<ReadonlyMap<object, unknown>, Map<object, unknown>>();
 const readonlyMapByRaw = new WeakMap<Map<object, unknown>, ReadonlyMap<object, unknown>>();
 

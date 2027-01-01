@@ -255,6 +255,15 @@ describe("the plan", () => {
     }
   });
 
+  it("accepts Reed's read-only bytes as a source or a piece", async () => {
+    const file = DocumentActions.loadChunk(0, encode("a,b\n")).data;
+    for (const source of [file, [file]]) {
+      const plan = await planRowAlignedChunks(source, 4, { from: "csv" });
+      expect(plan.columns).toBe(2);
+      expect(decoder.decode(plan.transform(0, file))).toBe("a\u001fb\n");
+    }
+  });
+
   it("rejects non-byte pieces instead of skipping them", async () => {
     for (const source of [[1], new Uint16Array([1]), [new DataView(new ArrayBuffer(1))]]) {
       await expect(

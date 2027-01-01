@@ -1,11 +1,16 @@
 /** Plans row-aligned chunks for a table file, and converts each chunk as it loads. */
 
+import type { ReadonlyUint8Array } from "../../types/branded.js";
 import type { ChunkMetadata } from "../../types/state.js";
+import { isUint8Array, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { TableFormatError } from "../core/cell-format.js";
 import { RowConverter, type TableSourceFormat } from "./row-converter.js";
 
 /** The bytes of a file, whole or in pieces cut anywhere. */
-export type TableSource = Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+export type TableSource =
+  | ReadonlyUint8Array
+  | Iterable<ReadonlyUint8Array>
+  | AsyncIterable<ReadonlyUint8Array>;
 
 export interface PlanRowAlignedChunksOptions {
   /**
@@ -50,7 +55,7 @@ export interface RowAlignedPlan {
    * @throws RangeError when there is no such chunk or `bytes` has another length
    * @throws TableFormatError when the source fingerprint or converted size differs from the plan
    */
-  transform(chunkIndex: number, bytes: Uint8Array): Uint8Array;
+  transform(chunkIndex: number, bytes: ReadonlyUint8Array): Uint8Array;
 }
 
 /** The most bytes to convert at once, so that a whole file in one piece needs no large buffer. */
@@ -75,15 +80,14 @@ function updateFingerprint(hash: Fingerprint, bytes: Uint8Array, start: number, 
 }
 
 async function* blocksOf(source: TableSource): AsyncGenerator<Uint8Array> {
-  // A byte array from another window has a different Uint8Array constructor.
-  for await (const piece of ArrayBuffer.isView(source) ? [source] : source) {
-    if (
-      !ArrayBuffer.isView(piece) ||
-      Object.prototype.toString.call(piece) !== "[object Uint8Array]"
-    ) {
+  // Treat even an empty non-byte view as one invalid piece.
+  const pieces = ArrayBuffer.isView(source) || isUint8Array(source) ? [source] : source;
+  for await (const piece of pieces) {
+    if (!isUint8Array(piece)) {
       throw new TypeError("planRowAlignedChunks: expected Uint8Array pieces");
     }
-    for (let i = 0; i < piece.length; i += BLOCK_BYTES) yield piece.subarray(i, i + BLOCK_BYTES);
+    const bytes = unwrapReadonlyUint8Array(piece);
+    for (let i = 0; i < bytes.length; i += BLOCK_BYTES) yield bytes.subarray(i, i + BLOCK_BYTES);
   }
 }
 
@@ -261,7 +265,8 @@ function createTransform(
   metadata: RowAlignedPlan["metadata"],
   fingerprints: readonly Fingerprint[],
 ): RowAlignedPlan["transform"] {
-  return (chunkIndex, bytes) => {
+  return (chunkIndex, source) => {
+    const bytes = unwrapReadonlyUint8Array(source);
     const range = sourceRanges[chunkIndex];
     if (range === undefined) throw new RangeError(`transform: there is no chunk ${chunkIndex}`);
     if (bytes.length !== range.end - range.start) {

@@ -15,8 +15,10 @@ import type {
   ColumnRef,
   HistoryTableOperation,
   RowRef,
+  TableColumn,
   TableEdit,
 } from "../../types/table.js";
+import { refKey } from "../core/row-rebuild.js";
 import { findRowPlace, rowsOfBlock, tableOf } from "../core/table-state.js";
 import { collectOperations, countOperations } from "./history-anchor.js";
 import { HiddenEditor } from "./table-hidden.js";
@@ -89,7 +91,8 @@ export function discardHiddenValues(
   added: number,
 ): DocumentState {
   const { table, history } = next;
-  if (table === undefined || table.hidden.size === 0) return next;
+  if (table === undefined) return next;
+  if (table.hidden.size === 0 && table.columns.length === table.visibleColumns.length) return next;
   if (before === history && added === 0) return next;
   if (countOperations(history) >= countOperations(before) + added) return next;
   const known = new Set<string>();
@@ -107,11 +110,26 @@ export function discardHiddenValues(
     }
     return deletedBy.some((id) => !known.has(id) && !table.operations.get(id)!.reverted);
   };
-  const goneColumns = new Set(
-    table.columns
-      .filter(({ ref, deletedBy }) => isGone(ref, deletedBy))
-      .map(({ ref }) => String(ref)),
-  );
+  const goneColumns = new Set<string>();
+  const defaults = new Map<string, number>();
+  table.columns.forEach(({ ref, deletedBy, value }, i) => {
+    if (!isGone(ref, deletedBy)) return;
+    const key = refKey(ref);
+    goneColumns.add(key);
+    if (value !== "") defaults.set(key, i);
+  });
+  // An edited chunk can still be backed by an older layout. Restore rebuilds
+  // its bytes from the file and the defaults of that layout before applying
+  // piece offsets. Visit shared layouts only once.
+  if (defaults.size > 0) {
+    const seen = new Set<readonly TableColumn[]>();
+    for (const { columns } of table.chunkColumns.values()) {
+      if (seen.has(columns)) continue;
+      seen.add(columns);
+      for (const { ref } of columns) defaults.delete(refKey(ref));
+      if (defaults.size === 0) break;
+    }
+  }
   const hidden = new HiddenEditor(table);
   for (const [block, { rows, cells }] of table.hidden) {
     const segments = rowsOfBlock(next, block);
@@ -123,8 +141,15 @@ export function discardHiddenValues(
     };
     for (const { row } of rows.values()) if (rowIsGone(row)) hidden.takeRow(block, row);
     for (const { row, column } of cells.values()) {
-      if (goneColumns.has(String(column)) || rowIsGone(row)) hidden.takeCell(block, row, column);
+      if (goneColumns.has(refKey(column)) || rowIsGone(row)) hidden.takeCell(block, row, column);
     }
   }
-  return hidden.taken === 0 ? next : withTable(next, { hidden: hidden.finish() });
+  if (defaults.size === 0 && hidden.taken === 0) return next;
+  let columns = table.columns;
+  if (defaults.size > 0) {
+    const copy = columns.slice();
+    for (const i of defaults.values()) copy[i] = Object.freeze({ ...copy[i]!, value: "" });
+    columns = Object.freeze(copy);
+  }
+  return withTable(next, { columns, hidden: hidden.finish() });
 }

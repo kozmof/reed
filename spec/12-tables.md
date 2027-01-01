@@ -188,6 +188,7 @@ History names the operation or the cell instead of the text it changed.
 - With `validateOnLoad: "lazy"`, a chunk can load with a row that is not valid. An undo or redo that has to read or change that row drops its entry and those that depend on it, and `history-drop` reports them with the reason `"stale"`. The text stays as it is
 - `APPLY_REMOTE` discards the text changes in history and keeps the operations and replaced cells
 - Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them. It counts the values of an inserted row from the start, as undo keeps them for redo
+- When history can no longer bring back an inserted column, Reed clears its default value but keeps its reference. An edited chunk can still need the default to reconstruct its backing bytes on restore. Reed retains those defaults.
 - The selection in history names cells. When its cell is gone, a caret goes to the next column or row that is there. The ends of a range move to the nearest cells inside it that stay, and a range that has none left becomes a caret. A selection where a chunk is missing is recorded as the start of that chunk, so it is still there when the chunk loads
 
 ### 6.3 Names of rows and columns
@@ -236,6 +237,8 @@ Typing follows the [rules for text](10-attention.md#5-migration-across-edits).
 
 - `loadChunk(chunkIndex)` returns the bytes of a chunk that is not loaded, as a loader for `createStreamingDocumentLoader` does. Chunks are read one at a time, get the current columns and are not kept. Without it, a missing chunk is an error
 - `formatCell(value, { row, column })` returns what to write for a value
+
+Each piece holds whole rows and at most 64 KiB of UTF-8 after formatting and quoting. A larger row gets a piece of its own.
 
 A row that is not in the canonical form, such as one that is not valid UTF-8, makes the export throw a `TableFormatError`. This holds for rows from `loadChunk` too, whatever `validateOnLoad` says.
 
