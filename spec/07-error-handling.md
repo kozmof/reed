@@ -51,7 +51,7 @@ Reed validates actions and isolates failures at store boundaries. This document 
 
 ### 1.5 Runtime configuration validation
 
-- Store creation rejects unsupported reconciliation modes and malformed scheduler objects.
+- Store creation and checkpoint restore reject unsupported reconciliation modes and malformed scheduler objects, including objects returned by custom factories.
 - Store creation rejects invalid runtime content and line-ending normalization values.
 - `createChunkManager` rejects unsupported fetch strategies.
 - `createReconciliationScheduler` rejects unsupported modes when called directly.

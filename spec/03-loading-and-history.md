@@ -35,6 +35,7 @@ Fully implemented:
   - declares all chunk metadata on construction
   - loads visible viewport chunks
   - pins and prefetches a surrounding chunk window
+  - honors the latest viewport even when an eviction listener or an abort handler calls `setViewport` during a viewport change
 
 ### 1.3 Chunk lengths
 

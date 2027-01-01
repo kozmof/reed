@@ -110,6 +110,32 @@ describe("ReconciliationScheduler", () => {
     expect(cancelCount).toBe(0);
   });
 
+  it("bounds exhausted idle deadlines and resets the deferral count on cancel", () => {
+    const callbacks: IdleRequestCallback[] = [];
+    g.requestIdleCallback = (callback) => callbacks.push(callback);
+    g.cancelIdleCallback = () => {
+      callbacks.length = 0;
+    };
+    const exhausted = { didTimeout: false, timeRemaining: () => 0 };
+    const performWork = vi.fn((shouldYield?: () => boolean) => {
+      expect(shouldYield?.()).toBe(true);
+    });
+    const scheduler = createReconciliationScheduler("idle", {
+      hasPendingWork: () => true,
+      shouldDefer: () => false,
+      performWork,
+    });
+    scheduler.schedule();
+    for (let i = 0; i < 3; i++) callbacks.shift()!(exhausted);
+    scheduler.cancel();
+    scheduler.schedule();
+    for (let i = 0; i < 3; i++) callbacks.shift()!(exhausted);
+    expect(performWork).not.toHaveBeenCalled();
+    callbacks.shift()!(exhausted);
+    expect(performWork).toHaveBeenCalledTimes(1);
+    expect(callbacks).toHaveLength(0);
+  });
+
   it("mode 'idle' runs work when the idle callback times out", () => {
     const callbacks: IdleRequestCallback[] = [];
     let workCount = 0;

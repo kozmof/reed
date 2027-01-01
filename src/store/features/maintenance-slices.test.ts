@@ -26,6 +26,23 @@ function flush(callbacks: Array<IdleRequestCallback>): void {
   }
 }
 describe("transactional reconciliation", () => {
+  it("finishes reconciliation even when every idle callback has a short deadline", async () => {
+    const callbacks = idleQueue();
+    const store = createDocumentStore({ content: "one\ntwo\nthree" });
+    store.dispatch(DocumentActions.insert(byteOffset(0), "prefix\n"));
+    expect(store.getSnapshot().lineIndex.rebuildPending).toBe(true);
+    const pending = store.whenReconciled();
+    const short = { didTimeout: false, timeRemaining: () => 2 };
+    store.beginTransaction();
+    for (let i = 0; i < 10; i++) callbacks.shift()!(short);
+    expect(store.getSnapshot().lineIndex.rebuildPending).toBe(true);
+    store.commitTransaction();
+    for (let i = 0; i < 20 && callbacks.length; i++) callbacks.shift()!(short);
+    expect(callbacks).toHaveLength(0);
+    expect((await pending).lineIndex.rebuildPending).toBe(false);
+    store.dispose();
+  });
+
   it.each(["rollbackTransaction", "emergencyReset"] as const)(
     "resumes idle work after %s and never exposes discarded edits",
     async (restore) => {

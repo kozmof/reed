@@ -222,8 +222,12 @@ export function createStreamingDocumentLoader(
     for (let i = windowStart; i <= windowEnd; i++) windowChunks.push(i);
     latestWindowChunks = windowChunks;
     manager.setActiveChunks(windowChunks);
+    // Eviction listeners and abort handlers can synchronously choose another
+    // viewport. Only the latest request may cancel or start more loads.
+    if (disposed || requestId !== latestViewportRequestId) return;
     // Stop work owned only by older viewport requests.
     manager.cancelPendingOutside(windowChunks);
+    if (disposed || requestId !== latestViewportRequestId) return;
 
     // Wait for viewport chunks to load before returning.
     const viewportChunks: number[] = [];

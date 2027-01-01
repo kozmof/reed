@@ -2673,7 +2673,7 @@ describe("ChunkManager eviction after another path evicted a chunk", () => {
 
 describe("ChunkManager bytes identity of resident chunks", () => {
   // Managers tell the chunks they own by the bytes object the store holds for
-  // each (see `chunkOwners` in chunk-manager.ts). These tests pin the store
+  // each (see `chunkOwners` in chunk-ownership.ts). These tests pin the store
   // behavior that relies on: if one fails, managers silently stop evicting
   // the chunks they loaded, or evict chunks the app loaded.
   const four = { 0: "aaaaaaa\n", 1: "bbbbbbb\n", 2: "ccccccc\n", 3: "ddddddd\n" };

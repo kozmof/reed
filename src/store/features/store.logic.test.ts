@@ -234,6 +234,18 @@ describe("State Factories", () => {
       ).toThrow("reconcileMode must be one of 'idle', 'sync', or 'none'");
     });
 
+    it.each([null, undefined, { schedule() {} }, () => {}])(
+      "rejects an invalid scheduler factory result at construction (%s)",
+      (result) => {
+        const scheduler = () => result;
+        expect(() =>
+          createDocumentStore({
+            scheduler: scheduler as unknown as NonNullable<DocumentStoreConfig["scheduler"]>,
+          }),
+        ).toThrow(/scheduler/i);
+      },
+    );
+
     it("throws for an invalid scheduler object", () => {
       expect(() =>
         createInitialState({

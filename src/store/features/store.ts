@@ -3,6 +3,7 @@
  * Factory function that creates a DocumentStore with encapsulated state.
  */
 
+import { assertValidReconcileOptions, validateScheduler } from "../../types/reconciliation.js";
 import { createStoreMaintenance } from "./store-maintenance.js";
 import type {
   DocumentState,
@@ -21,7 +22,6 @@ import type {
   TransactionOptions,
 } from "../../types/store.js";
 import {
-  assertValidDocumentStoreRuntimeConfig,
   assertValidHistoryEvictionPolicy,
   assertValidHistoryMaxBytes,
   assertValidTableConfig,
@@ -165,7 +165,7 @@ function createStoreOverState(
   const { schedulerOptions } = maintenance;
   const scheduler =
     typeof config.scheduler === "function"
-      ? config.scheduler(schedulerOptions)
+      ? validateScheduler(config.scheduler(schedulerOptions))
       : (config.scheduler ?? createReconciliationScheduler(reconcileMode, schedulerOptions));
 
   /**
@@ -665,7 +665,7 @@ function restoreStoreCore(
   config: DocumentStoreRestoreConfig,
   restoreOptions: CheckpointRestoreOptions,
 ): StoreCore {
-  assertValidDocumentStoreRuntimeConfig(config);
+  assertValidReconcileOptions(config);
   assertValidHistoryEvictionPolicy(config.historyEvictionPolicy);
   assertValidHistoryMaxBytes(config.historyMaxBytes);
   assertValidTableConfig(config.table);

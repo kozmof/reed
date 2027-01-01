@@ -16,10 +16,8 @@ import type { GrowableBuffer } from "../store/core/growable-buffer.js";
 import type { LoadedNode } from "../store/core/chunk-anchor.js";
 import type { HistoryCellRange, LogicalHistoryChange, TableConfig, TableState } from "./table.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
-import type {
-  ReconciliationScheduler,
-  ReconciliationSchedulerFactory,
-} from "../store/features/reconciliation-scheduler.js";
+import type { ReconcileOptions } from "./reconciliation.js";
+export type { ReconcileOptions } from "./reconciliation.js";
 export type { NonEmptyReadonlyArray } from "./utils.js";
 export type { ReadTextFn, DeleteBoundaryContext } from "./operations.js";
 
@@ -894,17 +892,6 @@ export interface DocumentState<M extends EvaluationMode = EvaluationMode> {
 // =============================================================================
 // Configuration Types
 // =============================================================================
-
-/**
- * Choose either a preset `reconcileMode` or a custom `scheduler` factory or instance.
- * The two options are mutually exclusive.
- */
-type ReconcileModeConfig = { reconcileMode?: "idle" | "sync" | "none"; scheduler?: never };
-type CustomSchedulerConfig = {
-  scheduler: ReconciliationScheduler | ReconciliationSchedulerFactory;
-  reconcileMode?: never;
-};
-export type ReconcileOptions = ReconcileModeConfig | CustomSchedulerConfig;
 
 /**
  * Runtime settings for diagnostics and reconciliation scheduling.

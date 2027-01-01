@@ -112,7 +112,10 @@ maintenance on the committed or restored snapshot.
 
 `store.createDocumentStoreWithEvents()` wraps the base store with typed event emission.
 
-Each idle callback has a cooperative budget of 5 ms. It can run several batches
+Each idle callback has a cooperative budget of 5 ms. With at most 1 ms left,
+the scheduler defers work up to three consecutive times. The next callback
+starts one work unit even if the budget is exhausted. Open transactions
+still defer all maintenance. A callback can run several batches
 of up to 1,024 work units each while time remains. Compaction copies at most
 64 KiB per copy step. Native buffer allocation and garbage collection can exceed
 the time budget. The store publishes completed work only while the source index

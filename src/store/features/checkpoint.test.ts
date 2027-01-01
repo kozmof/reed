@@ -686,6 +686,11 @@ describe("restoring into a live store", () => {
         reconcileMode: "later" as unknown as "idle",
       }),
     ).toThrow("reconcileMode must be one of 'idle', 'sync', or 'none'");
+    expect(() =>
+      createDocumentStoreWithEventsFromCheckpoint(checkpoint, {
+        scheduler: () => null as never,
+      }),
+    ).toThrow(/scheduler/i);
   });
 
   it("refuses state-bearing configuration instead of ignoring it", () => {

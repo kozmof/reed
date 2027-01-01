@@ -5,6 +5,56 @@ import { getValue } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
 
 describe("StreamingDocumentLoader", () => {
+  it("keeps a viewport opened by an eviction listener while changing the active window", async () => {
+    const store = createDocumentStore({ chunked: true });
+    const loadChunk = vi.fn(async (index: number) => new Uint8Array([65 + index]));
+    const loader = createStreamingDocumentLoader(
+      store,
+      { loadChunk },
+      Array.from({ length: 4 }, (_, chunkIndex) => ({ chunkIndex, byteLength: 1 })),
+      { prefetchWindowSize: 0, chunkManagerConfig: { maxLoadedChunks: 1 } },
+    );
+    await loader.setViewport(0, 1);
+    let latest: Promise<void> | undefined;
+    const unsubscribe = store.subscribe(() => {
+      unsubscribe();
+      latest = loader.setViewport(3, 3);
+    });
+    const superseded = loader.setViewport(2, 2);
+    expect(latest).toBeDefined();
+    await Promise.all([superseded, latest]);
+    expect([...store.getSnapshot().pieceTable.chunkMap.keys()]).toEqual([3]);
+    expect(loadChunk.mock.calls.map(([index]) => index)).toEqual([0, 1, 3]);
+    loader.dispose();
+    store.dispose();
+  });
+
+  it("skips obsolete loads when an abort handler chooses a new viewport", async () => {
+    const store = createDocumentStore({ chunked: true });
+    let latest: Promise<void> | undefined;
+    const loadChunk = vi.fn(async (index: number, signal?: AbortSignal) => {
+      if (index === 0)
+        signal?.addEventListener("abort", () => {
+          latest = loader.setViewport(2, 2);
+        });
+      return new Uint8Array([65 + index]);
+    });
+    const loader = createStreamingDocumentLoader(
+      store,
+      { loadChunk },
+      Array.from({ length: 3 }, (_, chunkIndex) => ({ chunkIndex, byteLength: 1 })),
+      { prefetchWindowSize: 0 },
+    );
+    const first = loader.setViewport(0, 0);
+    const superseded = loader.setViewport(1, 1);
+    expect(latest).toBeDefined();
+    await Promise.all([first, superseded, latest]);
+    expect(loadChunk.mock.calls.map(([index]) => index)).toEqual([0, 2]);
+    expect([...store.getSnapshot().pieceTable.chunkMap.keys()]).toEqual([2]);
+    loader.dispose();
+    store.dispose();
+  });
+
   it("rejects conflicting declarations before creating a manager and accepts identical ones", () => {
     const store = createDocumentStore({ chunked: true, totalFileSize: 4, table: {} });
     const metadata = [{ chunkIndex: 0, byteLength: 4, lineCount: 1 }];

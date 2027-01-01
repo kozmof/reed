@@ -1,14 +1,14 @@
-import { prepareBufferMetrics } from "./utf8-metrics.js";
 /**
  * State factory functions for the Reed document editor.
  * Creates initial immutable state structures.
  */
 
+import { assertValidReconcileOptions } from "../../types/reconciliation.js";
+import { prepareBufferMetrics } from "./utf8-metrics.js";
 import type {
   DocumentState,
   DocumentStoreConfig,
   DocumentStoreConfigBase,
-  DocumentStoreRuntimeConfig,
   PieceTableState,
   PieceNode,
   OriginalPieceNode,
@@ -82,38 +82,6 @@ export function assertValidHistoryMaxBytes(maxBytes: unknown): void {
   }
 }
 
-export function assertValidDocumentStoreRuntimeConfig(config: DocumentStoreRuntimeConfig): void {
-  if (config.scheduler !== undefined && config.reconcileMode !== undefined) {
-    throw new Error(
-      "DocumentStoreConfig cannot include both 'scheduler' and 'reconcileMode' at the same time",
-    );
-  }
-  if (
-    config.reconcileMode !== undefined &&
-    config.reconcileMode !== "idle" &&
-    config.reconcileMode !== "sync" &&
-    config.reconcileMode !== "none"
-  ) {
-    throw new Error(
-      `reconcileMode must be one of 'idle', 'sync', or 'none': ${String(config.reconcileMode)}`,
-    );
-  }
-  if (
-    config.scheduler !== undefined &&
-    typeof config.scheduler !== "function" &&
-    (typeof config.scheduler !== "object" ||
-      config.scheduler === null ||
-      typeof config.scheduler.schedule !== "function" ||
-      typeof config.scheduler.cancel !== "function" ||
-      typeof config.scheduler.runNow !== "function" ||
-      typeof config.scheduler.isRunning !== "boolean")
-  ) {
-    throw new TypeError(
-      "scheduler must be a factory function or an object with schedule, cancel, and runNow methods plus boolean isRunning",
-    );
-  }
-}
-
 /** Check the `table` option, which a restored store takes too. */
 export function assertValidTableConfig(table: unknown): void {
   if (table === undefined) return;
@@ -127,7 +95,7 @@ export function assertValidTableConfig(table: unknown): void {
 }
 
 function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
-  assertValidDocumentStoreRuntimeConfig(config);
+  assertValidReconcileOptions(config);
   assertValidTableConfig(config.table);
   if (config.table !== undefined) {
     if (config.normalizeInsertedLineEndings === true) {

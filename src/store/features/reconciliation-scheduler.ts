@@ -6,68 +6,21 @@
  * DocumentStoreConfig.scheduler to control scheduling in applications or tests.
  */
 
-// =============================================================================
-// Public interface
-// =============================================================================
-
-/**
- * Options passed to createReconciliationScheduler.
- * Callbacks read the latest store state when invoked.
- */
-export interface ReconciliationSchedulerOptions {
-  /** Return true when there is pending work (reconciliation or compaction). */
-  hasPendingWork(): boolean;
-  /**
-   * Return true when work should be skipped this tick (e.g. a transaction is
-   * active and state mutations should not be flushed yet).
-   */
-  shouldDefer(): boolean;
-  /** Run maintenance until the yield predicate requests a pause. Return true if work remains. */
-  performWork(shouldYield?: () => boolean): boolean | void;
-}
+import type {
+  ReconciliationScheduler,
+  ReconciliationSchedulerOptions,
+} from "../../types/reconciliation.js";
+export type {
+  ReconciliationScheduler,
+  ReconciliationSchedulerFactory,
+  ReconciliationSchedulerOptions,
+} from "../../types/reconciliation.js";
 
 /** Maximum synchronous passes before a re-entrant drain yields to the event loop. */
 export const MAX_SYNC_RECONCILIATION_STEPS = 100;
 
-/**
- * Factory for a custom reconciliation scheduler.
- *
- * Use a factory to receive the store's live maintenance callbacks. This lets
- * the scheduler request work without capturing the store during construction.
- */
-export type ReconciliationSchedulerFactory = (
-  options: ReconciliationSchedulerOptions,
-) => ReconciliationScheduler;
-
-/**
- * Coordinates when background maintenance fires.
- * Implementations differ by mode but share the same surface area.
- */
-export interface ReconciliationScheduler {
-  /**
-   * Request that maintenance runs soon.
-   * - `none`  — no-op.
-   * - `sync`  — runs immediately unless `shouldDefer()` is true.
-   * - `idle`  — registers a requestIdleCallback / setTimeout if not already
-   *             scheduled and `hasPendingWork()` is true.
-   */
-  schedule(): void;
-
-  /**
-   * Cancel any pending idle callback or bounded-drain continuation.
-   * Safe to call when nothing is scheduled.
-   */
-  cancel(): void;
-
-  /**
-   * Run maintenance synchronously right now, bypassing the idle queue.
-   * Also cancels any previously scheduled callback to avoid double-execution.
-   */
-  runNow(): void;
-
-  /** True while performWork() is executing, preventing re-entrant scheduling. */
-  readonly isRunning: boolean;
-}
+/** A fresh idle request resets the browser's timeout, so bound short-budget retries. */
+const MAX_IDLE_DEFERRALS = 3;
 
 // =============================================================================
 // Factory
@@ -91,6 +44,7 @@ export function createReconciliationScheduler(
   const { hasPendingWork, shouldDefer, performWork } = options;
 
   let idleCallbackId: number | null = null;
+  let idleDeferrals = 0;
   let running = false;
 
   function runWork(shouldYield?: () => boolean): boolean | void {
@@ -103,6 +57,7 @@ export function createReconciliationScheduler(
   }
 
   function cancel(): void {
+    idleDeferrals = 0;
     if (idleCallbackId === null) return;
     if (typeof cancelIdleCallback !== "undefined") {
       cancelIdleCallback(idleCallbackId);
@@ -202,13 +157,23 @@ export function createReconciliationScheduler(
         return;
       }
 
-      const hasTime = !deadline || deadline.didTimeout || deadline.timeRemaining() > 5;
-      if (!hasTime) {
+      if (!hasPendingWork()) {
+        idleDeferrals = 0;
+        return;
+      }
+      // Use short idle periods too. After repeated exhausted deadlines, let
+      // advanceMaintenance run one unit before it checks the yield predicate.
+      if (
+        deadline &&
+        !deadline.didTimeout &&
+        deadline.timeRemaining() <= 1 &&
+        idleDeferrals < MAX_IDLE_DEFERRALS
+      ) {
+        idleDeferrals++;
         scheduleIdle();
         return;
       }
-
-      if (!hasPendingWork()) return;
+      idleDeferrals = 0;
       const stopAt = performance.now() + 5;
       const remaining = runWork(
         () =>
