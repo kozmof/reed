@@ -108,15 +108,19 @@ export interface ContentChangeEvent extends DocumentEvent {
   /** Document state after the change */
   readonly nextState: DocumentState;
   /**
-   * Disjoint byte ranges affected by this change, each as [start, end).
-   * For INSERT / DELETE / REPLACE, this is always a single-element array.
+   * Affected byte ranges, each as [start, end). INSERT and REPLACE report
+   * the inserted span in nextState. DELETE reports the removed span in prevState.
    * For APPLY_EDITS, each edit's text after the change is listed in ascending
    * order, as an empty range where an edit only deleted.
    * For APPLY_TABLE_CHANGES, each cell or run of rows is listed where it is after
    * the change, as an empty range for deleted rows. A change to the columns is one
    * range for the whole text.
-   * For APPLY_REMOTE with non-contiguous changes, each changed sub-range is
-   * listed separately so consumers can skip unaffected regions.
+   * APPLY_REMOTE lists one range per effective change in action order.
+   * Each range starts as the inserted span after that change or the removed
+   * span before it. Later changes in the batch adjust both endpoints.
+   * Ranges can overlap, and a deletion can extend beyond nextState.
+   * Use these ranges for invalidation. Check bounds and UTF-8 boundaries
+   * before using them to read text.
    */
   readonly affectedRanges: readonly (readonly [ByteOffset, ByteOffset])[];
 }
@@ -858,14 +862,10 @@ function insertedTextForState(actionText: string, state: DocumentState): string 
 /**
  * Determine the affected byte ranges for a document action.
  *
- * Returns one range per independently changed region so consumers can avoid
- * re-rendering unaffected regions. For INSERT / DELETE / REPLACE the result is
- * always a single-element array. For APPLY_EDITS each edit contributes the
- * range its text has after every edit, in ascending order, so an edit that only
- * deletes contributes an empty range. For APPLY_TABLE_CHANGES, which needs
- * `nextState`, pass `prevState` too to omit unchanged cell assignments.
- * See `ContentChangeEvent.affectedRanges`. For APPLY_REMOTE with non-contiguous
- * changes, each change contributes its own [start, end) range.
+ * See `ContentChangeEvent.affectedRanges` for the coordinates of each action.
+ * Pass `prevState` to account for clamping and line-ending normalization.
+ * APPLY_TABLE_CHANGES needs `nextState` and uses `prevState` to omit unchanged
+ * cell assignments. Returns [[0, 0]] when no range is available.
  */
 export function getAffectedRanges(
   action: DocumentAction,

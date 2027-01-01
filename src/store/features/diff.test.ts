@@ -352,6 +352,22 @@ describe("Diff Algorithm", () => {
   });
 
   describe("surrogate-pair boundary in computeSetValueActionsOptimized", () => {
+    it("replaces the entire emoji when its low surrogate becomes unpaired", () => {
+      const state = createInitialState({ content: "A😀B" });
+      const next = setValueWithDiff(state, "A\uDE00B");
+      expect(getValue(next.pieceTable)).toBe("A\uFFFDB");
+    });
+
+    it.each([
+      ["A\uD83DB", "A😀B", 4],
+      ["A\uDE00B", "A😀B", 4],
+      ["A😀B", "A\uDE00B", 5],
+    ] as const)("keeps shared halves inside the replacement for %j to %j", (old, target, end) => {
+      expect(computeSetValueActionsOptimized(old, target)).toMatchObject([
+        { type: "REPLACE", start: 1, end, text: target.slice(1, -1) },
+      ]);
+    });
+
     it("should not split a surrogate pair when the suffix scan lands on the high surrogate", () => {
       // U+10000 (𐀀) and U+10400 (𐐀) share a low surrogate but have different high surrogates.
       const oldContent = "A𐀀B";

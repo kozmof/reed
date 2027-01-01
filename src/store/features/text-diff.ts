@@ -10,7 +10,12 @@
 import type { DocumentAction } from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { DocumentActions } from "./actions.js";
-import { normalizeLineEndings, splitsCRLF, utf8ByteLength } from "../core/encoding.js";
+import {
+  isSurrogatePairAt,
+  normalizeLineEndings,
+  splitsCRLF,
+  utf8ByteLength,
+} from "../core/encoding.js";
 import { charToByteOffset } from "../core/piece-table-offset-convert.js";
 import { $beginCost, $proveCtx, type LinearCost, type QuadCost } from "../../types/cost-doc.js";
 
@@ -515,24 +520,10 @@ function stringIndexToByteIndex(str: string, index: number): number {
   return charToByteOffset(str, index);
 }
 
-/**
- * Check if a character code is a low surrogate (second half of surrogate pair).
- */
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/**
- * Check if a character code is a high surrogate (first half of surrogate pair).
- */
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
 function containsSurrogateCodeUnit(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
-    if (isHighSurrogate(code) || isLowSurrogate(code)) return true;
+    if (code >= 0xd800 && code <= 0xdfff) return true;
   }
   return false;
 }
@@ -567,13 +558,10 @@ function singleReplacement(
     start++;
   }
 
-  // Keep surrogate pairs intact. If the boundary falls on a paired low surrogate, back
-  // up. A lone low surrogate is already a character on its own, and backing up over it could land
-  // inside the pair that precedes it.
+  // The last shared code unit can be paired in only one of the two strings.
   if (
     start > 0 &&
-    isLowSurrogate(oldContent.charCodeAt(start)) &&
-    isHighSurrogate(oldContent.charCodeAt(start - 1))
+    (isSurrogatePairAt(oldContent, start - 1) || isSurrogatePairAt(newContent, start - 1))
   ) {
     start--;
   }
@@ -585,21 +573,13 @@ function singleReplacement(
     newEnd--;
   }
 
-  // Don't split surrogate pairs at the end either. Extend only when the high surrogate we
-  // stopped after is paired with the code unit at the end index. Treat a lone
-  // high surrogate as its own character to avoid extending into the next pair.
+  // Shorten the shared suffix on both sides together. Otherwise a low
+  // surrogate paired on just one side can be dropped or duplicated.
   if (
-    oldEnd < oldContent.length &&
-    isHighSurrogate(oldContent.charCodeAt(oldEnd - 1)) &&
-    isLowSurrogate(oldContent.charCodeAt(oldEnd))
+    (oldEnd > 0 && isSurrogatePairAt(oldContent, oldEnd - 1)) ||
+    (newEnd > 0 && isSurrogatePairAt(newContent, newEnd - 1))
   ) {
     oldEnd++;
-  }
-  if (
-    newEnd < newContent.length &&
-    isHighSurrogate(newContent.charCodeAt(newEnd - 1)) &&
-    isLowSurrogate(newContent.charCodeAt(newEnd))
-  ) {
     newEnd++;
   }
 

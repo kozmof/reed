@@ -1148,24 +1148,46 @@ export function createChunkManager(
     return failures ?? NO_FAILURES;
   }
 
-  function doFetch(chunkIndex: number): Promise<void> {
-    const abortController = new AbortController();
-    abortControllers.set(chunkIndex, abortController);
+  // A loader can synchronously request the same chunk. Register the promise
+  // and controller together before invoking it, including for a single fetch.
+  function registerLoad(chunkIndex: number) {
+    const controller = new AbortController();
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    inFlight.set(chunkIndex, promise);
+    abortControllers.set(chunkIndex, controller);
+    return { controller, promise, resolve, reject };
+  }
 
-    const { signal } = abortController;
-    const promise = fetchChunk(chunkIndex, signal)
-      .then((data) => {
-        if (data === null || disposed || signal.aborted) return;
-        const failures = commitLoads([{ chunkIndex, data }], false, new Set([chunkIndex]));
-        if (failures.has(chunkIndex)) throw failures.get(chunkIndex);
-      })
-      .finally(() => {
-        if (inFlight.get(chunkIndex) === promise) inFlight.delete(chunkIndex);
-        if (abortControllers.get(chunkIndex) === abortController) {
-          abortControllers.delete(chunkIndex);
+  type PendingLoad = ReturnType<typeof registerLoad>;
+
+  async function doFetch(
+    chunkIndex: number,
+    load: PendingLoad,
+    enqueue?: (chunkIndex: number, data: Uint8Array) => Promise<void>,
+  ): Promise<void> {
+    const { signal } = load.controller;
+    try {
+      const data = await fetchChunk(chunkIndex, signal);
+      if (data !== null && !disposed && !signal.aborted) {
+        if (enqueue) await enqueue(chunkIndex, data);
+        else {
+          const failures = commitLoads([{ chunkIndex, data }], false, new Set([chunkIndex]));
+          if (failures.has(chunkIndex)) throw failures.get(chunkIndex);
         }
-      });
-    return promise;
+      }
+      load.resolve();
+    } catch (error) {
+      load.reject(error);
+    } finally {
+      // Cancellation can already have installed a replacement request.
+      if (inFlight.get(chunkIndex) === load.promise) inFlight.delete(chunkIndex);
+      if (abortControllers.get(chunkIndex) === load.controller) abortControllers.delete(chunkIndex);
+    }
   }
 
   // ── Public API ────────────────────────────────────────────────────────────
@@ -1198,9 +1220,9 @@ export function createChunkManager(
     const existing = inFlight.get(chunkIndex);
     if (existing !== undefined) return existing;
 
-    const promise = doFetch(chunkIndex);
-    inFlight.set(chunkIndex, promise);
-    return promise;
+    const load = registerLoad(chunkIndex);
+    void doFetch(chunkIndex, load);
+    return load.promise;
   }
 
   function ensureLoadedMany(chunkIndices: readonly number[]): Promise<void> {
@@ -1260,11 +1282,15 @@ export function createChunkManager(
       });
     if (fresh.length === 0) return settle(pending);
 
-    const controllers = new Map<number, AbortController>();
+    // Register every chunk before the first worker calls the loader.
+    const loads = new Map<number, PendingLoad>();
     for (const chunkIndex of fresh) {
-      const controller = new AbortController();
-      controllers.set(chunkIndex, controller);
-      abortControllers.set(chunkIndex, controller);
+      const load = registerLoad(chunkIndex);
+      loads.set(chunkIndex, load);
+      pending.push(load.promise);
+      // Settle a canceled chunk even when all workers are busy and none
+      // has reached this chunk yet.
+      load.controller.signal.addEventListener("abort", () => load.resolve(), { once: true });
     }
 
     // Coalesce completions without waiting for a slow sibling. Workers bound
@@ -1277,7 +1303,9 @@ export function createChunkManager(
     function enqueue(chunkIndex: number, data: Uint8Array): Promise<void> {
       ready.push({ chunkIndex, data });
       commit ??= Promise.resolve().then((): ReadonlyMap<number, unknown> => {
-        const chunks = ready.filter((chunk) => !controllers.get(chunk.chunkIndex)!.signal.aborted);
+        const chunks = ready.filter(
+          (chunk) => !loads.get(chunk.chunkIndex)!.controller.signal.aborted,
+        );
         ready = [];
         commit = undefined;
         if (disposed || chunks.length === 0) return NO_FAILURES;
@@ -1288,50 +1316,12 @@ export function createChunkManager(
       });
     }
 
-    // Each chunk settles on its own, so a caller waiting on one, and the
-    // first failure, never wait on a slow sibling.
-    const loads = new Map<
-      number,
-      { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void }
-    >();
-    for (const chunkIndex of fresh) {
-      let resolve!: () => void;
-      let reject!: (error: unknown) => void;
-      const promise = new Promise<void>((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      loads.set(chunkIndex, { promise, resolve, reject });
-      inFlight.set(chunkIndex, promise);
-      pending.push(promise);
-      // A canceled chunk settles at once, as a canceled fetch does, even
-      // before a worker reaches it: workers can be held up by a loader that
-      // ignores its signal, and callers deduped onto this chunk wait on it.
-      // The worker that reaches it later makes no loader call.
-      controllers.get(chunkIndex)!.signal.addEventListener("abort", () => resolve(), {
-        once: true,
-      });
-    }
-
     let cursor = 0;
     for (let worker = 0; worker < Math.min(maxConcurrentFetches, fresh.length); worker++) {
       void (async () => {
         while (cursor < fresh.length) {
           const chunkIndex = fresh[cursor++]!;
-          const load = loads.get(chunkIndex)!;
-          const controller = controllers.get(chunkIndex)!;
-          try {
-            const data = await fetchChunk(chunkIndex, controller.signal);
-            if (data !== null) await enqueue(chunkIndex, data);
-            load.resolve();
-          } catch (error) {
-            load.reject(error);
-          } finally {
-            if (inFlight.get(chunkIndex) === load.promise) inFlight.delete(chunkIndex);
-            if (abortControllers.get(chunkIndex) === controller) {
-              abortControllers.delete(chunkIndex);
-            }
-          }
+          await doFetch(chunkIndex, loads.get(chunkIndex)!, enqueue);
         }
       })();
     }

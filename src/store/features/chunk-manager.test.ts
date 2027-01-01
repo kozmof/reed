@@ -136,6 +136,23 @@ describe("ChunkManager.ensureLoaded", () => {
     manager.dispose();
   });
 
+  it("shares a request when the loader synchronously requests the same chunk", async () => {
+    const store = makeStore();
+    let nested: Promise<void> | undefined;
+    const loadChunk = vi.fn(async (): Promise<Uint8Array> => {
+      if (loadChunk.mock.calls.length === 1) nested = manager.ensureLoaded(0);
+      return makeBytes("aaaabbbb");
+    });
+    const manager = createChunkManager(store, { loadChunk });
+    const first = manager.ensureLoaded(0);
+    await Promise.all([first, nested]);
+    expect(loadChunk).toHaveBeenCalledTimes(1);
+    expect(nested).toBe(first);
+    expect(getValue(store.getSnapshot().pieceTable)).toBe("aaaabbbb");
+    manager.dispose();
+    store.dispose();
+  });
+
   it("loads chunks out-of-order (random access)", async () => {
     const store = makeStore();
     const loader = makeLoader({ 0: "aaaabbbb", 2: "ccccdddd" });

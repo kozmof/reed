@@ -410,6 +410,19 @@ describe("getAffectedRanges", () => {
     ]);
   });
 
+  it("keeps overlapping remote ranges in action order after later edits", () => {
+    const action = DocumentActions.applyRemote([
+      { type: "insert", start: byteOffset(1), text: "ab" },
+      { type: "insert", start: byteOffset(2), text: "X" },
+      { type: "insert", start: byteOffset(0), text: "Y" },
+    ]);
+    expect(getAffectedRanges(action, createInitialState({ content: "z" }))).toEqual([
+      [2, 5],
+      [3, 4],
+      [0, 1],
+    ]);
+  });
+
   it("should clamp DELETE range to document bounds when prevState is provided", () => {
     const prevState = createInitialState({ content: "hello world" }); // 11 bytes
     const action = DocumentActions.delete(byteOffset(5), byteOffset(999));
