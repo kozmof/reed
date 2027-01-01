@@ -29,7 +29,8 @@ import { TableFormatError } from "../core/cell-format.js";
 import { keySpan, loadedLengthAtOrBelow } from "../core/chunk-anchor.js";
 import { collectLines } from "../core/line-index-query.js";
 import { getText } from "../core/piece-table.js";
-import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
+import { PersistentMap } from "../core/persistent-map.js";
+import { unwrapReadonlyMap, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { withState } from "../core/state.js";
 import { validateAction } from "../../types/actions.js";
 import { deserializeAction, DocumentActions, serializeAction } from "./actions.js";
@@ -788,6 +789,32 @@ describe("chunks that are not loaded", () => {
   const loadAll = ({ subject }: ReturnType<typeof chunkedTable>) => {
     for (let chunk = 0; chunk < 3; chunk++) subject.load(chunk);
   };
+
+  it("shares unchanged blocks and hidden values across row edits", () => {
+    const opened = chunkedTable(file);
+    loadAll(opened);
+    const { store, table, text } = opened;
+    table.setCell(0, 0, "edited");
+    table.deleteRow(0);
+    const before = store.getSnapshot().table!;
+    table.insertRow(1, ["new"]);
+    const inserted = store.getSnapshot().table!;
+    expect(unwrapReadonlyMap(inserted.blocks)).toBeInstanceOf(PersistentMap);
+    expect(inserted.blocks.get(0)).toBe(before.blocks.get(0));
+    expect(before.blocks.has(1)).toBe(false);
+    expect(unwrapReadonlyMap(inserted.hidden)).toBeInstanceOf(PersistentMap);
+    expect(inserted.hidden.get(0)).toBe(before.hidden.get(0));
+
+    table.deleteRow(1, 3);
+    const deleted = store.getSnapshot().table!;
+    expect(unwrapReadonlyMap(deleted.blocks)).toBeInstanceOf(PersistentMap);
+    expect(deleted.blocks.get(0)).toBe(before.blocks.get(0));
+    expect(inserted.blocks.has(2)).toBe(false);
+    expect(text()).toBe("a1|b1\n");
+    for (let i = 0; i < 3; i++) store.dispatch(DocumentActions.undo());
+    expect(text()).toBe("edited|b0\na1|b1\na2|b2\na3|b3\n");
+    store.dispose();
+  });
 
   it("keeps row deletion deltas in ascending key order across chunks", () => {
     const opened = chunkedTable(file);

@@ -3,7 +3,13 @@
  * them, and the record of both that the state of a store with `table` holds.
  */
 
-import type { ReadonlyUint8Array } from "./branded.js";
+import type {
+  ChunkIndex,
+  ReadonlyUint8Array,
+  TableColumnIndex,
+  TableFileRowIndex,
+  TableRowIndex,
+} from "./branded.js";
 
 // =============================================================================
 // Configuration
@@ -274,16 +280,20 @@ export interface HistoryCellRange {
 
 /** Where a row is. File rows count every row of the file that is not deleted. */
 export type RowLocation =
-  | { readonly status: "visible"; readonly row: number; readonly fileRow: number }
-  | { readonly status: "unloaded"; readonly chunkIndex: number; readonly fileRow: number }
+  | { readonly status: "visible"; readonly row: TableRowIndex; readonly fileRow: TableFileRowIndex }
+  | {
+      readonly status: "unloaded";
+      readonly chunkIndex: ChunkIndex;
+      readonly fileRow: TableFileRowIndex;
+    }
   /** `fileRow` is the row that follows. */
-  | { readonly status: "deleted"; readonly fileRow: number };
+  | { readonly status: "deleted"; readonly fileRow: TableFileRowIndex };
 
 /** Where a column is. */
 export type ColumnLocation =
-  | { readonly status: "visible"; readonly column: number }
+  | { readonly status: "visible"; readonly column: TableColumnIndex }
   /** `column` is the visible column that follows. */
-  | { readonly status: "deleted"; readonly column: number };
+  | { readonly status: "deleted"; readonly column: TableColumnIndex };
 
 /** The rows and columns that an operation inserted or deleted, hidden ones included. */
 export interface OperationTargets {

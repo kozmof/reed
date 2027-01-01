@@ -35,6 +35,7 @@ import type {
   CharOffset,
   AttentionID,
   TableRowIndex,
+  TableFileRowIndex,
   TableColumnIndex,
 } from "../types/branded.js";
 import type { LineLocation } from "../store/core/line-index.js";
@@ -161,7 +162,7 @@ export interface QueryApi {
   toResidentLine(state: DocumentState, fileLine: number): ResidentLine | null;
   getRowRef(state: DocumentState, row: TableRowIndex): RowRef | null;
   getColumnRef(state: DocumentState, col: TableColumnIndex): ColumnRef | null;
-  getRowRefAtFileRow(state: DocumentState, fileRow: number): RowRef | null;
+  getRowRefAtFileRow(state: DocumentState, fileRow: TableFileRowIndex): RowRef | null;
   findRow(state: DocumentState, ref: RowRef): RowLocation | null;
   findColumn(state: DocumentState, ref: ColumnRef): ColumnLocation | null;
   getOperationTargets(state: DocumentState, id: string): OperationTargets | null;

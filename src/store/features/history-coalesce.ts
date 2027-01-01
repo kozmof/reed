@@ -27,7 +27,9 @@ export function coalesceEntry(
   now: number,
   readSelectionAfter: () => HistoryEntry["selectionAfter"],
 ): HistoryEntry | null {
-  if (entry.grouped || now - entry.timestamp > timeout) return null;
+  // An edit can switch from wall-clock time to a revision or arrive out of order.
+  const elapsed = now - entry.timestamp;
+  if (entry.grouped || elapsed < 0 || elapsed > timeout) return null;
   const last = lastHistoryChange(entry);
   if (!last || !isTextChange(last) || !isTextChange(incoming)) return null;
   if (last.type !== incoming.type || incoming.type === "replace") return null;

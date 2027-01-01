@@ -1,18 +1,12 @@
-import type {
-  ColumnRef,
-  HiddenCell,
-  HiddenRow,
-  HiddenValues,
-  RowRef,
-  TableState,
-} from "../../types/table.js";
+import type { ColumnRef, HiddenCell, HiddenRow, RowRef, TableState } from "../../types/table.js";
 import { utf8ByteLength } from "../core/encoding.js";
+import { PersistentMap } from "../core/persistent-map.js";
 import { asReadonlyMap } from "../core/runtime-readonly.js";
 import { cellKey, NO_HIDDEN_VALUES, rowKey } from "../core/table-state.js";
 
 /** Changes the hidden values of a table, copying the blocks it changes. */
 export class HiddenEditor {
-  readonly #blocks: Map<number, HiddenValues>;
+  readonly #blocks: TableState["hidden"];
   readonly #open = new Map<
     number,
     { readonly rows: Map<string, HiddenRow>; readonly cells: Map<string, HiddenCell> }
@@ -23,7 +17,7 @@ export class HiddenEditor {
   taken = 0;
 
   constructor({ hidden }: TableState) {
-    this.#blocks = new Map(hidden);
+    this.#blocks = hidden;
   }
 
   #edit(block: number) {
@@ -77,13 +71,15 @@ export class HiddenEditor {
   }
 
   finish(): TableState["hidden"] {
+    if (this.#open.size === 0) return this.#blocks;
+    let blocks = PersistentMap.from(this.#blocks);
     for (const [block, { rows, cells }] of this.#open) {
-      if (rows.size === 0 && cells.size === 0) this.#blocks.delete(block);
+      if (rows.size === 0 && cells.size === 0) blocks = blocks.without(block);
       else {
         const values = { rows: asReadonlyMap(rows), cells: asReadonlyMap(cells) };
-        this.#blocks.set(block, Object.freeze(values));
+        blocks = blocks.with(block, Object.freeze(values));
       }
     }
-    return asReadonlyMap(this.#blocks);
+    return asReadonlyMap(blocks);
   }
 }

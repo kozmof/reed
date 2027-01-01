@@ -23,6 +23,7 @@ import {
   sameColumns,
   type Rows,
 } from "../core/row-rebuild.js";
+import { PersistentMap } from "../core/persistent-map.js";
 import { asReadonlyMap } from "../core/runtime-readonly.js";
 import { withState } from "../core/state.js";
 import {
@@ -206,8 +207,7 @@ function shownRow(
 
 /** `state` with the rows of `block` in `segments`, which are frozen. */
 function withBlock({ blocks }: TableState, block: number, segments: readonly RowSegment[]) {
-  const next = new Map(blocks);
-  next.set(block, Object.freeze(segments));
+  const next = PersistentMap.from(blocks).with(block, Object.freeze(segments));
   return { blocks: asReadonlyMap(next) };
 }
 
@@ -331,7 +331,7 @@ export function deleteRows(state: DocumentState, { id, rows }: RowDeleteChange):
     if (ranges === undefined) bySource.set(source, [range]);
     else ranges.push(range);
   }
-  const blocks = new Map(table.blocks);
+  let blocks = PersistentMap.from(table.blocks);
   for (const [block, bySource] of byBlock) {
     for (const ranges of bySource.values()) {
       ranges.sort((a, b) => a.first[1] - b.first[1]);
@@ -374,7 +374,7 @@ export function deleteRows(state: DocumentState, { id, rows }: RowDeleteChange):
       const left = ranges[next.get(source) ?? 0];
       if (left !== undefined) reject(left.first);
     }
-    blocks.set(block, Object.freeze(segments.map((segment) => Object.freeze(segment))));
+    blocks = blocks.with(block, Object.freeze(segments.map((segment) => Object.freeze(segment))));
   }
   return addOperation(
     state,

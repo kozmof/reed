@@ -57,8 +57,8 @@ export interface CellRange {
 
 /** The cell that holds a position. */
 export interface CellLocation {
-  readonly row: number;
-  readonly col: number;
+  readonly row: TableRowIndex;
+  readonly col: TableColumnIndex;
   /** Bytes from the start of the cell. */
   readonly offsetInCell: number;
 }
@@ -77,14 +77,14 @@ export interface CellViewportConfig extends CellTextOptions {
 }
 
 export interface VisibleCell {
-  readonly col: number;
+  readonly col: TableColumnIndex;
   readonly text: string;
   readonly start: ByteOffset;
   readonly end: ByteOffset;
 }
 
 export interface VisibleRow {
-  readonly row: number;
+  readonly row: TableRowIndex;
   readonly cells: readonly VisibleCell[];
   /** Whether the row is known to be a whole line of the file. */
   readonly complete: boolean;
@@ -92,7 +92,7 @@ export interface VisibleRow {
 
 /** A row and where its text lies, without the LF. */
 export interface TableRow {
-  readonly row: number;
+  readonly row: TableRowIndex;
   readonly start: number;
   readonly end: number;
   /** Where the line ends, past the LF. */

@@ -151,6 +151,7 @@ export type {
   LineNumber,
   ColumnNumber,
   TableRowIndex,
+  TableFileRowIndex,
   TableColumnIndex,
   ChunkIndex,
 } from "./types/index.js";

@@ -23,6 +23,7 @@ import {
   type TableChangeEvent,
   type TableColumnIndex,
   type TableRowIndex,
+  type TableFileRowIndex,
 } from "./index.js";
 
 describe("public package entry point", () => {
@@ -149,11 +150,37 @@ describe("public package entry point", () => {
   it("distinguishes opt-in table and chunk indices while accepting numbers", () => {
     const doc = store.createDocumentStore({ table: {}, content: "a\n" });
     const row: TableRowIndex = position.tableRowIndex(0);
+    const fileRow: TableFileRowIndex = position.tableFileRowIndex(0);
     const column: TableColumnIndex = position.tableColumnIndex(0);
     const chunk: ChunkIndex = position.chunkIndex(0);
     doc.table.setCell(row, column, "b");
     expect(query.getCellText(doc.getSnapshot(), 0, 0)).toBe("b");
     expect(store.DocumentActions.evictChunk(chunk).chunkIndex).toBe(0);
+    const state = doc.getSnapshot();
+    const ref = query.getRowRefAtFileRow(state, fileRow)!;
+    const location = query.findRow(state, ref)!;
+    expectTypeOf(location.fileRow).toEqualTypeOf<TableFileRowIndex>();
+    expectTypeOf(query.getRowRefAtFileRow).parameter(1).not.toMatchTypeOf<TableRowIndex>();
+    expectTypeOf(query.getRowRef).parameter(1).not.toMatchTypeOf<TableFileRowIndex>();
+    expectTypeOf<
+      Extract<typeof location, { status: "visible" }>["row"]
+    >().toEqualTypeOf<TableRowIndex>();
+    expectTypeOf<
+      Extract<typeof location, { status: "unloaded" }>["chunkIndex"]
+    >().toEqualTypeOf<ChunkIndex>();
+    expectTypeOf(query.findColumn(state, 0)!.column).toEqualTypeOf<TableColumnIndex>();
+    const cell = query.findCellAtPosition(state, position.byteOffset(0))!;
+    expectTypeOf(cell.row).toEqualTypeOf<TableRowIndex>();
+    expectTypeOf(cell.col).toEqualTypeOf<TableColumnIndex>();
+    const visible = rendering.getVisibleCells(state, {
+      startLine: row,
+      visibleLineCount: 1,
+      startCol: column,
+      colCount: 1,
+    })[0]!;
+    expectTypeOf(visible.row).toEqualTypeOf<TableRowIndex>();
+    expectTypeOf(visible.cells[0]!.col).toEqualTypeOf<TableColumnIndex>();
+    expect(() => position.tableFileRowIndex(-1)).toThrow(RangeError);
     expectTypeOf(doc.table.setCell).parameter(0).not.toMatchTypeOf<TableColumnIndex>();
     expectTypeOf(query.getCellText).parameter(2).not.toMatchTypeOf<ChunkIndex>();
     const viewport = expectTypeOf(rendering.getVisibleCells).parameter(1);

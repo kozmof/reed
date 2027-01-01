@@ -28,8 +28,17 @@ export function assertCellText(text: string): void {
 
 /** Whether an escape pair starts right before `offset`, so `offset` splits it. */
 function splitsEscape({ pieceTable }: DocumentState, offset: number): boolean {
-  let start = offset;
-  while (start > 0 && getRawByte(pieceTable, byteOffset(start - 1)) === DLE) start--;
+  if (offset === 0 || getRawByte(pieceTable, byteOffset(offset - 1)) !== DLE) return false;
+  // A literal DLE is doubled. Count the entire run, even across piece boundaries.
+  let start = offset - 1;
+  let window = 32;
+  while (start > 0) {
+    const from = Math.max(0, start - window);
+    const bytes = getBytes(pieceTable, byteOffset(from), byteOffset(start));
+    while (start > from && bytes[start - from - 1] === DLE) start--;
+    if (start > from) break;
+    window = Math.min(window * 2, 4096);
+  }
   return (offset - start) % 2 === 1;
 }
 

@@ -681,6 +681,19 @@ describe("Undo coalescing", () => {
     expect(getUndoCount(state)).toBe(2);
   });
 
+  it.each([1, undefined])("starts a new undo entry when time goes backwards (%s)", (timestamp) => {
+    let state = createInitialState({ undoGroupTimeout: 300 });
+    state = documentReducer(state, DocumentActions.insert(byteOffset(0), "a", undefined, 10_000));
+    state = documentReducer(state, {
+      type: "INSERT",
+      start: byteOffset(1),
+      text: "b",
+      ...(timestamp === undefined ? {} : { timestamp }),
+    });
+    expect(getUndoCount(state)).toBe(2);
+    expect(getValue(documentReducer(state, DocumentActions.undo()).pieceTable)).toBe("a");
+  });
+
   it("should coalesce backspace deletes", () => {
     let state = createInitialState({ undoGroupTimeout: 300, content: "abcd" });
 

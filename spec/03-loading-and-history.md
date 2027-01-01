@@ -164,7 +164,7 @@ the selection.
 Implemented:
 
 - `UNDO`, `REDO`, `HISTORY_CLEAR`
-- timeout-based coalescing for consecutive edits
+- timeout-based coalescing for consecutive edits. An edit with an earlier timestamp starts a new undo entry, including when the revision replaces a missing timestamp
 - selection restoration on undo and redo
 - the optional edit selection records the pre-edit caret restored by undo
 - an edit moves the selection it receives according to the [selection rules](../docs/breaking-changes/5.0.0.md#selection-after-edits)

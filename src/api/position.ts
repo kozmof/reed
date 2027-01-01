@@ -7,6 +7,7 @@ import {
   lineNumber,
   columnNumber,
   tableRowIndex,
+  tableFileRowIndex,
   tableColumnIndex,
   chunkIndex,
   isValidOffset,
@@ -65,6 +66,7 @@ export const position = {
   lineNumber,
   columnNumber,
   tableRowIndex,
+  tableFileRowIndex,
   tableColumnIndex,
   chunkIndex,
 

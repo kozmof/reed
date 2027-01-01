@@ -3,15 +3,17 @@
  * are missing.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { store as storeApi } from "../../api/store.js";
 import { query } from "../../api/query.js";
 import { validateAction, type DocumentAction } from "../../types/actions.js";
 import { byteLength, byteOffset } from "../../types/branded.js";
 import type { DocumentStoreConfig } from "../../types/state.js";
 import { TableFormatError } from "../core/cell-format.js";
+import * as pieces from "../core/piece-table.js";
 import { getValue } from "../core/piece-table.js";
 import { deserializeAction, DocumentActions, serializeAction } from "./actions.js";
+import { assertCellEdit } from "./table-rules.js";
 import { documentReducer } from "./reducer.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
 import { createDocumentStore } from "./store.js";
@@ -148,6 +150,25 @@ describe("text edits of a table", () => {
     } else {
       store.dispatch(action);
       expect(show(getValue(store.getSnapshot().pieceTable))).toBe(expected);
+    }
+  });
+
+  it("checks long escape runs across pieces without a lookup per byte", () => {
+    const run = "~".repeat(8194);
+    const store = open("x" + run + "\n");
+    store.dispatch(
+      DocumentActions.applyRemote([{ type: "insert", start: at(1), text: table("~~") }]),
+    );
+    const state = store.getSnapshot();
+    const end = state.pieceTable.totalLength - 1;
+    const reads = vi.spyOn(pieces, "getRawByte");
+    try {
+      expect(() => assertCellEdit(state, end, end, "y")).not.toThrow();
+      expect(() => assertCellEdit(state, end - 1, end - 1, "y")).toThrow(/inside an escape/);
+      expect(reads.mock.calls.length).toBeLessThan(10);
+    } finally {
+      reads.mockRestore();
+      store.dispose();
     }
   });
 

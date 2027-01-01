@@ -163,6 +163,8 @@ type Index<K extends string> = number & { readonly [indexKind]?: K };
 
 /** Zero-based row among the rows currently in memory. */
 export type TableRowIndex = Index<"TableRow">;
+/** Zero-based row in the whole table, including unloaded rows. */
+export type TableFileRowIndex = Index<"TableFileRow">;
 /** Zero-based column among the visible columns of a table. */
 export type TableColumnIndex = Index<"TableColumn">;
 /** Zero-based chunk in the source file. */
@@ -190,6 +192,11 @@ export type AttentionID = Branded<string, "AttentionID">;
 
 export function tableRowIndex(value: number): TableRowIndex {
   if (!isValidOffset(value)) throw new RangeError(`tableRowIndex: invalid index ${value}`);
+  return value;
+}
+
+export function tableFileRowIndex(value: number): TableFileRowIndex {
+  if (!isValidOffset(value)) throw new RangeError(`tableFileRowIndex: invalid index ${value}`);
   return value;
 }
 
