@@ -117,6 +117,15 @@ function expectSameDocument(restored: DocumentState<"eager">, original: Document
 }
 
 describe("createCheckpoint / restoreCheckpoint", () => {
+  it("round-trips the largest safe history and dirty range limits", () => {
+    const limit = Number.MAX_SAFE_INTEGER;
+    const store = createDocumentStore({ historyLimit: limit, maxDirtyRanges: limit });
+    const restored = decodeCheckpoint(encodeCheckpoint(store.getEagerSnapshot()));
+    expect(restored.history.limit).toBe(limit);
+    expect(restored.lineIndex.maxDirtyRanges).toBe(limit);
+    store.dispose();
+  });
+
   it("round-trips an empty document", () => {
     const store = createDocumentStore();
     const state = store.getEagerSnapshot();

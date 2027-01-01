@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentStore } from "./store.js";
+import type { ReconciliationSchedulerOptions } from "./reconciliation-scheduler.js";
 import { DocumentActions } from "./actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { getValue } from "../core/piece-table.js";
@@ -26,6 +27,43 @@ function flush(callbacks: Array<IdleRequestCallback>): void {
   }
 }
 describe("transactional reconciliation", () => {
+  it.each(["line repair", "compaction"])(
+    "defers %s when a yield callback opens a transaction",
+    (work) => {
+      let performWork!: ReconciliationSchedulerOptions["performWork"];
+      const store = createDocumentStore({
+        content: "a\nb",
+        scheduler(options) {
+          performWork = options.performWork;
+          return { schedule() {}, cancel() {}, runNow() {}, isRunning: false };
+        },
+      });
+      if (work === "compaction") {
+        store.dispatch(DocumentActions.insert(byteOffset(0), "x".repeat(20000)));
+        store.dispatch(DocumentActions.delete(byteOffset(0), byteOffset(15000)));
+        store.getEagerSnapshot();
+      } else {
+        store.dispatch(DocumentActions.insert(byteOffset(0), "prefix\n"));
+      }
+      const before = store.getSnapshot();
+      const listener = vi.fn();
+      store.subscribe(listener);
+      performWork(() => {
+        if (!store.isInTransaction()) store.beginTransaction();
+        return false;
+      });
+      expect(store.isInTransaction()).toBe(true);
+      expect(listener).not.toHaveBeenCalled();
+      expect(store.getSnapshot()).toBe(before);
+      store.commitTransaction();
+      expect(performWork(() => false)).toBe(false);
+      expect(store.getSnapshot()).not.toBe(before);
+      expect(store.getSnapshot().lineIndex.rebuildPending).toBe(false);
+      if (work === "compaction") expect(store.getSnapshot().pieceTable.addBuffer.length).toBe(5000);
+      store.dispose();
+    },
+  );
+
   it("finishes reconciliation even when every idle callback has a short deadline", async () => {
     const callbacks = idleQueue();
     const store = createDocumentStore({ content: "one\ntwo\nthree" });
@@ -117,6 +155,23 @@ describe("transactional reconciliation", () => {
 });
 
 describe("idle maintenance slices", () => {
+  it("preserves scheduled compaction when reconcileNow resolves the line index", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    const store = createDocumentStore({ content: "a\nb" });
+    store.dispatch(DocumentActions.insert(byteOffset(0), "x".repeat(20000)));
+    store.dispatch(DocumentActions.delete(byteOffset(0), byteOffset(15000)));
+    expect(store.getSnapshot().lineIndex.rebuildPending).toBe(true);
+    const eager = store.reconcileNow();
+    expect(eager.lineIndex.rebuildPending).toBe(false);
+    expect(eager.pieceTable.addBuffer.length).toBe(20000);
+    vi.runAllTimers();
+    const compacted = store.getSnapshot();
+    expect(compacted.pieceTable.addBuffer.length).toBe(5000);
+    expect(getValue(compacted.pieceTable)).toBe(getValue(eager.pieceTable));
+    store.dispose();
+  });
+
   it("yields, discards stale work, and resolves waiters only on a complete current index", async () => {
     const callbacks = idleQueue();
     // Advance the clock on each read to force the first callback to yield

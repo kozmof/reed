@@ -129,9 +129,9 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   }
   if (
     config.historyLimit !== undefined &&
-    (!Number.isInteger(config.historyLimit) || config.historyLimit < 0)
+    (!Number.isSafeInteger(config.historyLimit) || config.historyLimit < 0)
   ) {
-    throw new Error("historyLimit must be a non-negative integer");
+    throw new Error("historyLimit must be a non-negative safe integer");
   }
   assertValidHistoryMaxBytes(config.historyMaxBytes);
   if (
@@ -143,9 +143,9 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   assertValidHistoryEvictionPolicy(config.historyEvictionPolicy);
   if (
     config.maxDirtyRanges !== undefined &&
-    (!Number.isInteger(config.maxDirtyRanges) || config.maxDirtyRanges < 1)
+    (!Number.isSafeInteger(config.maxDirtyRanges) || config.maxDirtyRanges < 1)
   ) {
-    throw new Error("maxDirtyRanges must be a positive integer");
+    throw new Error("maxDirtyRanges must be a positive safe integer");
   }
   if (
     config.normalizeInsertedLineEndings !== undefined &&

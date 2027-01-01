@@ -159,12 +159,15 @@ export function createStoreMaintenance({
       if (isDisposed()) return false;
       if (shouldDefer()) return schedulerOptions.hasPendingWork();
       if (shouldYield) {
+        // A custom yield callback can open a transaction or dispose the store.
+        // Pause before advancing either generator again, including its final step.
+        const shouldPause = () => shouldYield() || shouldDefer() || isDisposed();
         // A slice stops at advanceMaintenance's step cap, often after about
         // 1 ms. Keep slicing until the time budget is spent, so each callback
         // is not followed by a timer gap after a fraction of its budget.
         do {
-          runMaintenanceSlice(shouldYield);
-        } while (schedulerOptions.hasPendingWork() && !shouldDefer() && !shouldYield());
+          runMaintenanceSlice(shouldPause);
+        } while (schedulerOptions.hasPendingWork() && !shouldDefer() && !shouldPause());
         return schedulerOptions.hasPendingWork();
       }
       reset();
@@ -193,6 +196,7 @@ export function createStoreMaintenance({
 
   return {
     schedulerOptions,
+    needsCompaction,
     invalidate,
     reset,
     waitForReconciliation,

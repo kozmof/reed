@@ -194,11 +194,14 @@ describe("State Factories", () => {
       );
     });
 
-    it.each([-1, 1.5])("throws for historyLimit %s", (historyLimit) => {
-      expect(() => createInitialState({ historyLimit })).toThrow(
-        "historyLimit must be a non-negative integer",
-      );
-    });
+    it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+      "throws for historyLimit %s",
+      (historyLimit) => {
+        expect(() => createInitialState({ historyLimit })).toThrow(
+          "historyLimit must be a non-negative safe integer",
+        );
+      },
+    );
 
     it.each([0, -1, 1.5, Infinity])("throws for historyMaxBytes %s", (historyMaxBytes) => {
       expect(() => createInitialState({ historyMaxBytes })).toThrow(
@@ -212,11 +215,14 @@ describe("State Factories", () => {
       );
     });
 
-    it("throws for non-positive maxDirtyRanges", () => {
-      expect(() => createInitialState({ maxDirtyRanges: 0 })).toThrow(
-        "maxDirtyRanges must be a positive integer",
-      );
-    });
+    it.each([0, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+      "throws for maxDirtyRanges %s",
+      (maxDirtyRanges) => {
+        expect(() => createInitialState({ maxDirtyRanges })).toThrow(
+          "maxDirtyRanges must be a positive safe integer",
+        );
+      },
+    );
 
     it("throws for an invalid lineEnding", () => {
       // JavaScript consumers can bypass the type and pass an unknown value, which

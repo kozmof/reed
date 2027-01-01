@@ -941,7 +941,7 @@ export interface DocumentStoreConfigBase {
    * the store, and gives no other warnings.
    */
   logger?: ReedLogger;
-  /** Maximum history entries (default: 1000). Set 0 to record no history. */
+  /** Maximum history entries, a non-negative safe integer (default 1000). Set 0 to record no history. */
   historyLimit?: number;
   /**
    * Maximum estimated size of the undo history in bytes (default: no limit).
@@ -1003,7 +1003,7 @@ export interface DocumentStoreConfigBase {
   totalFileSize?: number;
   /**
    * Maximum number of disjoint dirty line ranges before `mergeDirtyRanges`
-   * marks the index for a full rebuild (default: 32).
+   * marks the index for a full rebuild. Must be a positive safe integer (default 32).
    *
    * Increase the threshold to defer O(n) rebuilds while retaining more ranges.
    * Decrease it to trigger rebuilds sooner.

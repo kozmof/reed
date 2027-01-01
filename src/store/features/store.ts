@@ -470,7 +470,9 @@ function createStoreOverState(
    * `lineIndex.rebuildPending`, not compare revision numbers.
    */
   function reconcileNow(): DocumentState<"eager"> {
-    scheduler.cancel();
+    // The same callback also compacts the add buffer. Keep it queued when
+    // resolving offsets alone would leave that work pending.
+    if (!maintenance.needsCompaction(state)) scheduler.cancel();
     return reconcileInPlace();
   }
 
