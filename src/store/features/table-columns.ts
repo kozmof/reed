@@ -11,7 +11,7 @@ import type {
 import { rowByDelimiters, rowOfTable, type TableRow } from "../core/cell-index.js";
 import { US } from "../core/cell-format.js";
 import { loadedSumAtOrBelow } from "../core/chunk-anchor.js";
-import { contentDecoder, textEncoder } from "../core/encoding.js";
+import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
 import { getBytes } from "../core/piece-table.js";
 import {
   columnNumber,
@@ -77,6 +77,23 @@ function columnGaps(
   }
   close(before.length, false);
   return gaps;
+}
+
+/** Each insertion supplies one default shared by all its columns. A later
+ * deletion can keep it alive for undo after the insertion leaves history. */
+function columnDefaultBytes(before: readonly TableColumn[], gaps: readonly ColumnGap[]): number {
+  const counted = new Set<string>();
+  let bytes = 0;
+  const count = ({ ref, value }: TableColumn) => {
+    if (typeof ref === "number" || value === "" || counted.has(ref[0])) return;
+    counted.add(ref[0]);
+    bytes += utf8ByteLength(value);
+  };
+  for (const { from, to, added } of gaps) {
+    for (let i = from; i < to; i++) count(before[i]!);
+    for (const column of added) count(column);
+  }
+  return bytes;
 }
 
 /** Bring every resident row in line with the columns of `next`. */
@@ -178,7 +195,7 @@ export function toggleColumns(state: DocumentState, record: TableState): Step {
         .sort(([a], [b]) => a - b)
         .map((pair) => Object.freeze(pair)),
     ),
-    keptBytes: Math.abs(hidden.kept),
+    keptBytes: Math.abs(hidden.kept) + columnDefaultBytes(before, gaps),
   };
 }
 

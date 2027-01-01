@@ -31,7 +31,7 @@ import type {
   DeclareChunkMetadataAction,
 } from "../../types/actions.js";
 import type { AttentionID } from "../../types/branded.js";
-import type { TableEdit } from "../../types/table.js";
+import type { ColumnRef, RowRef, TableEdit } from "../../types/table.js";
 import type { ChunkMetadata } from "../../types/state.js";
 import { isDocumentAction } from "../../types/actions.js";
 import { asReadonlyUint8Array, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
@@ -61,13 +61,54 @@ function freezeChunkMetadata(metadata: readonly ChunkMetadata[]): readonly Chunk
   return Object.freeze(metadata.map((entry) => Object.freeze({ ...entry })));
 }
 
-/** A frozen copy of `value`, which holds only plain objects, arrays and primitives. */
-function frozenCopy<T>(value: T): T {
-  if (typeof value !== "object" || value === null) return value;
-  if (Array.isArray(value)) return Object.freeze(value.map(frozenCopy)) as T;
-  return Object.freeze(
-    Object.fromEntries(Object.entries(value).map(([key, item]) => [key, frozenCopy(item)])),
-  ) as T;
+const freezeRow = (row: RowRef): RowRef => Object.freeze([...row] as const);
+const freezeColumn = (column: ColumnRef): ColumnRef =>
+  typeof column === "number" ? column : Object.freeze([...column] as const);
+
+/** Copy only the fields of the edit. Extra caller metadata may contain cycles. */
+function freezeTableEdit(edit: TableEdit): TableEdit {
+  const { type } = edit;
+  switch (type) {
+    case "cell-set":
+      return Object.freeze({
+        type,
+        row: freezeRow(edit.row),
+        column: freezeColumn(edit.column),
+        value: edit.value,
+      });
+    case "row-insert":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        anchor: edit.anchor === null ? null : freezeRow(edit.anchor),
+        side: edit.side,
+        afterChunk: edit.afterChunk,
+        columns: Object.freeze(edit.columns.map(freezeColumn)),
+        rows: Object.freeze([...edit.rows]),
+      });
+    case "row-delete":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        rows: Object.freeze(
+          edit.rows.map(({ first, count }) => Object.freeze({ first: freezeRow(first), count })),
+        ),
+      });
+    case "column-insert":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        before: edit.before === null ? null : freezeColumn(edit.before),
+        count: edit.count,
+        ...(edit.value !== undefined && { value: edit.value }),
+      });
+    case "column-delete":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        columns: Object.freeze(edit.columns.map(freezeColumn)),
+      });
+  }
 }
 
 // Only new edits get wall-clock time. An absent timestamp on an existing
@@ -104,7 +145,7 @@ export function normalizeAction(action: DocumentAction): DocumentAction {
     case "APPLY_TABLE_CHANGES":
       return Object.freeze({
         type: action.type,
-        changes: frozenCopy(action.changes),
+        changes: Object.freeze(action.changes.map(freezeTableEdit)),
         ...editOptions(action.timestamp),
       });
     case "SET_SELECTION":
@@ -229,7 +270,7 @@ export const DocumentActions = {
   ): ApplyTableChangesAction {
     return Object.freeze({
       type: "APPLY_TABLE_CHANGES",
-      changes: frozenCopy(changes),
+      changes: Object.freeze(changes.map(freezeTableEdit)),
       timestamp,
     });
   },

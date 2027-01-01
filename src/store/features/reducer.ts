@@ -182,7 +182,9 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
       return {
         state: next,
         historyDropped:
-          state.table !== undefined && action.type === "APPLY_REMOTE"
+          state.table !== undefined &&
+          action.type === "APPLY_REMOTE" &&
+          next.history !== state.history
             ? limitLossOf(next.history)
             : historyLoss(state.history, next.history, DROP_REASONS[action.type]),
         chunkRejected: null,

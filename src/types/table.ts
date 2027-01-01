@@ -241,8 +241,8 @@ export interface HistoryTableOperation {
   readonly id: string;
   readonly keyDeltas: KeyDeltas;
   /**
-   * Bytes of the values that the document keeps for the operation while they are not in
-   * the text: those of deleted cells, or those of inserted rows once undo took them out.
+   * UTF-8 bytes kept for deleted cells, inserted rows and shared column defaults.
+   * Each column operation counts a default once per insertion that supplied it.
    */
   readonly keptBytes: number;
 }

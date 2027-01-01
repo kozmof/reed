@@ -1188,6 +1188,19 @@ describe("undo", () => {
     expect(getUndoCount(state) + getRedoCount(state)).toBe(0);
   });
 
+  it("does not report an earlier history loss for a no-op remote action", () => {
+    const { store } = wholeTable(parse("a|b"));
+    store.dispatch(DocumentActions.insert(byteOffset(0), "x"));
+    const remote = DocumentActions.applyRemote([
+      { type: "insert", start: byteOffset(0), text: "!" },
+    ]);
+    const first = reduceDocument(store.getSnapshot(), remote);
+    expect(first.historyDropped).toMatchObject({ reason: "remote", undo: 1 });
+    const next = reduceDocument(first.state, DocumentActions.applyRemote([]));
+    expect(next.state).toBe(first.state);
+    expect(next.historyDropped).toBeNull();
+  });
+
   it("keeps table changes when a remote edit ends the text changes", () => {
     const { store, table, text } = wholeTable(parse("a|b"));
     withTransaction(
@@ -1285,6 +1298,34 @@ describe("the size of history", () => {
     table.deleteRow(0, file.length);
     expect(query.getRowCount(store.getSnapshot()).resident).toBe(0);
     expect(getUndoCount(store.getSnapshot())).toBe(0);
+  });
+
+  it("charges a shared column default once per operation, including after replay", () => {
+    const value = "界".repeat(100);
+    const { store, table } = wholeTable(parse("a b"), { historyMaxBytes: 5000 });
+    const empty = wholeTable(parse("a b"), { historyMaxBytes: 5000 });
+    table.insertColumn(0, { count: 3, value });
+    empty.table.insertColumn(0, { count: 3 });
+    const extra = () => sizeOf(store.getSnapshot()) - sizeOf(empty.store.getSnapshot());
+    const bytes = encode(value).length;
+    expect(extra()).toBe(bytes);
+    table.deleteColumn(0, 3);
+    empty.table.deleteColumn(0, 3);
+    for (const action of ["undo", "undo", "redo", "redo"] as const) {
+      store.dispatch(DocumentActions[action]());
+      empty.store.dispatch(DocumentActions[action]());
+      expect(extra()).toBe(2 * bytes);
+    }
+  });
+
+  it("applies the history budget to column defaults on insertion and deletion", () => {
+    const { store, table } = wholeTable(parse("a"), { historyMaxBytes: 5000 });
+    table.insertColumn(1, { value: long });
+    expect(getUndoCount(store.getSnapshot())).toBe(0);
+    expect(query.getCellText(store.getSnapshot(), 0, 1)).toBe(long);
+    table.deleteColumn(1);
+    expect(getUndoCount(store.getSnapshot())).toBe(0);
+    expect(store.getSnapshot().table!.columns[1]!.value).toBe("");
   });
 
   it("counts the values of an inserted row from the start", () => {

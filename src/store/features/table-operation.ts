@@ -32,7 +32,7 @@ export const withTable = (state: DocumentState, table: Partial<TableState>): Tab
 export interface Step {
   readonly state: TableDocument;
   readonly keyDeltas: KeyDeltas;
-  /** Bytes of the values that went from the text to `TableState.hidden`, or back. */
+  /** Bytes of values moved to or from `TableState.hidden`, plus shared column defaults. */
   readonly keptBytes: number;
 }
 

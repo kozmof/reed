@@ -177,6 +177,17 @@ describe("text edits of a table", () => {
   });
 });
 
+it("copies only the declared fields of table edits, even with cyclic metadata", () => {
+  const store = open("a|b\n");
+  const metadata: Record<string, unknown> = {};
+  metadata.self = metadata;
+  const cell = { type: "cell-set", row: [0, 0], column: 0, value: "new" } as const;
+  const changes = [{ ...cell, metadata }];
+  storeApi.dispatchValidated(store, { type: "APPLY_TABLE_CHANGES", changes });
+  expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("new");
+  expect(DocumentActions.applyTableChanges(changes).changes).toStrictEqual([cell]);
+});
+
 it("ignores history preconditions on ordinary cell assignments", () => {
   const store = open("a|b\n");
   const cell = {
@@ -186,8 +197,8 @@ it("ignores history preconditions on ordinary cell assignments", () => {
     value: "new",
     expected: "stale",
   } as const;
-  const action = DocumentActions.applyTableChanges([cell]);
-  storeApi.dispatchValidated(store, JSON.parse(JSON.stringify(action)));
+  const action = { type: "APPLY_TABLE_CHANGES", changes: [cell] } as const;
+  storeApi.dispatchValidated(store, action);
   expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("new");
   store.dispatch(DocumentActions.undo());
   expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("a");

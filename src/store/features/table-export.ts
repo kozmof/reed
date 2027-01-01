@@ -51,8 +51,9 @@ const PIECE_BYTES = 1 << 16;
  * @throws TypeError when `state` is not from a store with `table`
  * @throws RangeError when a chunk is not loaded and `loadChunk` is missing or returns
  * other bytes than declared
- * @throws TableFormatError when a row is not in the canonical form, whether it was loaded
- * or comes from `loadChunk`
+ * @throws TableFormatError when a row has the wrong width or its visible cells are
+ * malformed, including rows from `loadChunk`. Invalid UTF-8 or escapes confined to
+ * deleted columns do not prevent export.
  *
  * @example
  * ```ts

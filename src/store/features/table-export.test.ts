@@ -241,6 +241,9 @@ describe("exportTable", () => {
     // The cell goes with its column, and what is left can be written.
     store.table.deleteColumn(0);
     expect(await write(store.getSnapshot(), "csv", { loadChunk })).toBe("b0\nb1\n");
+    store.dispatch(DocumentActions.evictChunk(1));
+    expect(store.getSnapshot().pieceTable.chunkMap.has(1)).toBe(false);
+    expect(await write(store.getSnapshot(), "csv", { loadChunk: load })).toBe("b0\nb1\n");
   });
 
   it.each([

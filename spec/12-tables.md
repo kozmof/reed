@@ -188,6 +188,7 @@ History names the operation or the cell instead of the text it changed.
 - With `validateOnLoad: "lazy"`, a chunk can load with a row that is not valid. An undo or redo that has to read or change that row drops its entry and those that depend on it, and `history-drop` reports them with the reason `"stale"`. The text stays as it is
 - `APPLY_REMOTE` discards the text changes in history and keeps the operations and replaced cells
 - Edited values of a deleted row or column stay in memory while history can bring them back. `historyMaxBytes` counts them. It counts the values of an inserted row from the start, as undo keeps them for redo
+- Each column insertion or deletion counts the UTF-8 size of each shared default once per insertion that supplied it, regardless of how many rows or columns use it. A deletion can keep the default available for undo after the original insertion leaves history
 - When history can no longer bring back an inserted column, Reed clears its default value but keeps its reference. An edited chunk can still need the default to reconstruct its backing bytes on restore. Reed retains those defaults.
 - The selection in history names cells. When its cell is gone, a caret goes to the next column or row that is there. The ends of a range move to the nearest cells inside it that stay, and a range that has none left becomes a caret. A selection where a chunk is missing is recorded as the start of that chunk, so it is still there when the chunk loads
 
@@ -240,6 +241,6 @@ Typing follows the [rules for text](10-attention.md#5-migration-across-edits).
 
 Each piece holds whole rows and at most 64 KiB of UTF-8 after formatting and quoting. A larger row gets a piece of its own.
 
-A row that is not in the canonical form, such as one that is not valid UTF-8, makes the export throw a `TableFormatError`. This holds for rows from `loadChunk` too, whatever `validateOnLoad` says.
+Export checks the canonical form of each row after applying the current columns, including rows from `loadChunk`. Invalid UTF-8 or a broken escape in a visible cell raises `TableFormatError` regardless of `validateOnLoad`. If the only invalid bytes are in a deleted column, the remaining cells can be exported. The source row must still have the expected number of cells so Reed can identify those columns.
 
 Rows end with LF. A cell is quoted when it holds the delimiter, a quote or a line break, or starts with a byte order mark. In a table of one column, an empty cell or one of only white space is quoted too, because many readers skip blank lines. The export writes the given state, so later edits do not affect it.

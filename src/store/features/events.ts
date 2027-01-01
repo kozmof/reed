@@ -198,8 +198,8 @@ export interface HistoryChangeEvent extends DocumentEvent {
  *   `"pin-bounded"` with `overLimit` or through EVICT_CHUNKS.
  * - UNDO or REDO meets an entry that no longer resolves inside the document:
  *   that entry and the entries behind it on the same stack are dropped.
- * - APPLY_REMOTE clears both stacks, since history is not rebased against
- *   remote edits.
+ * - APPLY_REMOTE removes text changes from both stacks. Table operations and
+ *   cell assignments remain, and only entries removed in full count as dropped.
  * - HISTORY_CLEAR clears both stacks.
  * - An edit takes history past `historyMaxBytes`, or past `historyLimit` when
  *   it discards a grouped entry.
