@@ -26,6 +26,8 @@ Implemented utilities:
 ### 2.2 Visible lines
 
 - By default, `getVisibleLines` resolves resident line ranges, then reads the contiguous viewport text once.
+- `getVisibleLines` and `getVisibleCells` require safe integers for the starting line and visible line count. Invalid bounds or a nonpositive count return no lines, even with overscan. A negative starting line clips the window at line zero.
+- `getVisibleLines` requires a nonnegative safe integer for overscan. `getVisibleCells` requires a safe integer for the starting column and a nonnegative safe integer for the column count. Invalid values return an empty viewport.
 - Optional `startColumn` and `maxColumns` select a horizontal window in UTF-16 units. Both boundaries snap forward past a split surrogate pair. Returned lines keep full-line offsets and newline metadata, with `contentStartColumn` and `isTruncated` describing the selected content.
 - Long-line conversions decode at most 4096 bytes per read and cache sparse byte/character checkpoints per immutable piece-table snapshot. A first lookup far into a line scans its prefix. Later nearby lookups reuse that work.
 - Returned lines include offsets and `hasNewline` metadata.

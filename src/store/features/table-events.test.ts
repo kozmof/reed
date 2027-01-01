@@ -377,6 +377,17 @@ describe("table-change", () => {
 });
 
 describe("history-drop", () => {
+  it("reports a standalone table edit as grouped when it reaches the entry limit", () => {
+    const store = createDocumentStoreWithEvents({ content: "a\n", table: {}, historyLimit: 1 });
+    const dropped = vi.fn();
+    store.addEventListener("history-drop", dropped);
+    store.table.setCell(0, 0, "b");
+    store.table.setCell(0, 0, "c");
+    expect(dropped).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reason: "entry-limit", grouped: true, undoDropped: 1 }),
+    );
+  });
+
   it("reports entries that undo passes over", () => {
     const store = open("a|b");
     const events: unknown[] = [];

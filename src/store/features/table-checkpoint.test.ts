@@ -2,7 +2,8 @@
  * Test checkpoints of tables. `table-changes.test.ts` saves and restores random ones.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as rebuild from "../core/row-rebuild.js";
 import { query } from "../../api/query.js";
 import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
 import {
@@ -143,6 +144,41 @@ describe("inserted column defaults", () => {
 });
 
 describe("a restored table", () => {
+  it("tracks earlier edits and column lengths across a gap on both history stacks", () => {
+    const store = chunkedTable();
+    load(store, 0, 2);
+    store.dispatch(DocumentActions.insert(byteOffset(6), "😀"));
+    store.table.setCell(0, 1, "longer");
+    store.table.insertColumn(0, { value: "漢" });
+    store.dispatch(DocumentActions.insert(query.getCellRange(store.getSnapshot(), 1, 2)!.end, "!"));
+    const edited = show(store);
+    store.dispatch(DocumentActions.undo());
+    store.dispatch(DocumentActions.undo());
+    const restored = restoreTable(save(store));
+    expect(show(restored)).toBe("a0|longer 😀a3|b3");
+    for (let i = 0; i < 2; i++) restored.dispatch(DocumentActions.undo());
+    expect(show(restored)).toBe("a0|b0 a3|b3");
+    for (let i = 0; i < 4; i++) restored.dispatch(DocumentActions.redo());
+    expect(show(restored)).toBe(edited);
+  });
+
+  it("checks column history without rebuilding every chunk for each operation", () => {
+    const store = chunkedTable();
+    load(store, 0, 1, 2);
+    store.dispatch(DocumentActions.insert(byteOffset(1), "typed"));
+    for (let i = 0; i < 12; i++) store.table.insertColumn(1, { value: "v" });
+    const saved = save(store);
+    const lengths = vi.spyOn(rebuild, "rebuiltLength");
+    try {
+      const restored = restoreTable(saved);
+      expect(lengths.mock.calls.length).toBeLessThanOrEqual(2 * CHUNKS.length + 1);
+      for (let i = 0; i < 13; i++) restored.dispatch(DocumentActions.undo());
+      expect(show(restored)).toBe("a0|b0 a1|b1 a2|b2 a3|b3");
+    } finally {
+      lengths.mockRestore();
+    }
+  });
+
   it("has its table functions and can undo", () => {
     const store = wholeTable("a|b c|d");
     store.table.deleteColumn(0);
@@ -723,6 +759,23 @@ describe("a checkpoint that was changed by hand", () => {
     ["column order", table((t) => t.columns.reverse()), /is not column 0 of the file/],
     ["file value", table((t) => (t.columns[0][1] = "x")), /is not column 0 of the file/],
     ["cell text", table((t) => (t.columns.at(-1)[1] = "a\nb")), /not the text of a cell/],
+    ["column surrogate", table((t) => (t.columns.at(-1)[1] = "\ud800")), /not the text of a cell/],
+    ["hidden surrogate", table((t) => (t.hidden[0][2][0][2] = "\udc00")), /not the text of a cell/],
+    [
+      "hidden row surrogate",
+      table((t) => (t.hidden.find((b: Draft) => b[1].length)[1][0][2] += "\ud800")),
+      /not the text of a row/,
+    ],
+    [
+      "undo surrogate",
+      (d) => (d.history.undo[0].changes[0][3] = "\ud800"),
+      /not the text of a cell/,
+    ],
+    [
+      "redo value surrogate",
+      (d) => (d.history.undo[0].changes[0][4] = "\udc00"),
+      /not the text of a cell/,
+    ],
     ["column number", table((t) => (t.columns.at(-1)[0][1] = 1)), /out of order/],
     ["chunk twice", table((t) => t.chunkColumns.push(t.chunkColumns[0])), /repeats chunk/],
     ["chunk missing", table((t) => (t.chunkColumns[0][0] = 2)), /not loaded|disagree|covers/],

@@ -202,7 +202,7 @@ export interface HistoryChangeEvent extends DocumentEvent {
  *   remote edits.
  * - HISTORY_CLEAR clears both stacks.
  * - An edit takes history past `historyMaxBytes`, or past `historyLimit` when
- *   the entry that discards was recorded with `groupHistory`.
+ *   it discards a grouped entry.
  *
  * Nothing is undone or redone. Dropping history does not move the selection,
  * but the same eviction can: an endpoint inside the evicted chunk collapses to
@@ -218,7 +218,11 @@ export interface HistoryDropEvent extends DocumentEvent {
   readonly redoDropped: number;
   /** Why they were discarded. The store always sets it. */
   readonly reason?: HistoryDropReason;
-  /** Whether any of them was recorded with `groupHistory`. The store always sets it. */
+  /**
+   * Whether any discarded entry was grouped. Transactions with `groupHistory`,
+   * APPLY_EDITS and APPLY_TABLE_CHANGES all group their edits, even a single
+   * cell assignment. Checkpoints omit the flag. The store always sets this field.
+   */
   readonly grouped?: boolean;
   /** Their estimated size, as `historyMaxBytes` counts it. The store always sets it. */
   readonly bytesDropped?: number;

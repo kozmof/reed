@@ -583,8 +583,9 @@ export interface HistoryEntry {
   /** Timestamp when this entry was created */
   readonly timestamp: number;
   /**
-   * True for an entry recorded with `groupHistory`. Typing never coalesces
-   * into it. Checkpoints do not store it.
+   * True for a transaction with `groupHistory`, an APPLY_EDITS batch or an
+   * APPLY_TABLE_CHANGES action, even for one cell. Typing never coalesces
+   * into a grouped entry. Checkpoints do not store this flag.
    */
   readonly grouped?: boolean;
 }

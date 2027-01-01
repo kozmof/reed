@@ -145,6 +145,7 @@ Restore checks that
 - the rows of the file are all there and in order
 - the text has a line for each row that is loaded and not hidden
 - hidden values belong to hidden rows and columns
+- column defaults, hidden values and both values in a cell history change are valid encoded cells, with no unpaired surrogates
 - each stack replays, with every operation applied on the undo stack and reverted on the redo stack
 
 Undo and redo of a table also check that a text change stays inside one cell. A change that does not is dropped as stale history. `maxLines` limits the rows in `blocks` as well, and `maxBufferBytes` counts the bytes of rewritten chunks.
@@ -292,12 +293,19 @@ own first dispatch produces.
 
 ## 7. Complexity
 
-| Operation | Cost                                                    |
-| --------- | ------------------------------------------------------- |
-| `create`  | O(n) over pieces, lines, buffer bytes, and history text |
-| `restore` | O(n) validation plus O(n) bulk-load of both trees       |
-| `encode`  | `create` plus `JSON.stringify`                          |
-| `decode`  | `JSON.parse` plus `restore`                             |
+| Operation | Cost                                                            |
+| --------- | --------------------------------------------------------------- |
+| `create`  | O(n) over pieces, lines, buffer bytes, and history text         |
+| `restore` | O(n) bulk-load of both trees plus validation and history replay |
+| `encode`  | `create` plus `JSON.stringify`                                  |
+| `decode`  | `JSON.parse` plus `restore`                                     |
+
+For chunked tables, replay tracks signed length changes by placement key. A text change
+uses O(log P + log K) position lookups for P pieces and K chunks after indexing loaded
+lengths. Each recorded byte delta costs O(log K). Column changes invalidate cached lengths.
+The next text change in a loaded chunk measures that chunk once for the new layout.
+This can scan the columns and their default values, plus the chunk bytes on the first
+read of column totals. Alternating column and text edits can repeat the column work.
 
 Normalized capture builds one piece-offset index and resolves every attention against it. The
 attention step is O(P + A), where P is the piece count and A is the attention count.

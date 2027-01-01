@@ -118,6 +118,18 @@ describe("getVisibleLineRange", () => {
 });
 
 describe("getVisibleLines", () => {
+  it("returns an empty viewport for invalid line bounds even with overscan", () => {
+    const state = createInitialState({ content: "a\nb\nc" });
+    const view = { startLine: 0, visibleLineCount: 1, overscan: 1 };
+    for (const key of Object.keys(view)) {
+      for (const value of [NaN, Infinity, -Infinity, 0.5]) {
+        const result = getVisibleLines(state, { ...view, [key]: value });
+        expect(result.lines).toEqual([]);
+        expect([result.firstLine, result.lastLine]).toEqual([0, -1]);
+      }
+    }
+  });
+
   it("should return sentinel line for empty document", () => {
     const state = createInitialState();
     const result = getVisibleLines(state, {

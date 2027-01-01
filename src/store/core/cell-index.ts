@@ -31,6 +31,7 @@ import {
   type LineLocation,
 } from "./line-index-query.js";
 import { getBytes } from "./piece-table.js";
+import { viewportLines } from "./viewport.js";
 
 /** How many cells a row has. */
 export interface CellCount {
@@ -294,8 +295,16 @@ export function getVisibleCells(
   { startLine, visibleLineCount, startCol, colCount, decode = false }: CellViewportConfig,
 ): readonly VisibleRow[] {
   const rows: VisibleRow[] = [];
+  if (!Number.isSafeInteger(startCol) || !Number.isSafeInteger(colCount) || colCount < 0) {
+    return Object.freeze(rows);
+  }
+  const { firstLine, lastLine } = viewportLines(
+    startLine,
+    visibleLineCount,
+    state.lineIndex.lineCount,
+  );
   const firstCol = Math.max(0, startCol);
-  for (const row of rowsBetween(state, Math.max(0, startLine), startLine + visibleLineCount - 1)) {
+  for (const row of rowsBetween(state, firstLine, lastLine)) {
     const endCol = Math.min(startCol + colCount, cellCount(row));
     const cells: VisibleCell[] = [];
     if (firstCol < endCol) {

@@ -192,9 +192,9 @@ Auto-emitted by `store.createDocumentStoreWithEvents`:
   - In a store with `table`, `UNDO` and `REDO` also emit it for entries that have nothing left to revert. They discard those and apply the next one.
   - `APPLY_REMOTE` and `HISTORY_CLEAR` emit it when they clear a non-empty history.
   - An edit emits it when it takes history past `historyMaxBytes`. The counts then include the edit's own entry if that was discarded too.
-  - An edit emits it when `historyLimit` discards an entry recorded with `groupHistory`. Other entries `historyLimit` discards are not reported.
+  - An edit emits it when `historyLimit` discards a grouped entry. Other entries `historyLimit` discards are not reported.
   - `reason` is `'eviction'`, `'stale'`, `'remote'`, `'clear'`, `'byte-limit'`, or `'entry-limit'`.
-  - `grouped` tells whether a discarded entry was recorded with `groupHistory`, and `bytesDropped` is the estimated size of all of them.
+  - `grouped` tells whether any discarded entry was grouped by a transaction with `groupHistory`, `APPLY_EDITS` or `APPLY_TABLE_CHANGES`. A single `table.setCell` counts as grouped. Restored entries lose this flag. `bytesDropped` estimates the size of all discarded entries.
 - `attention-change` (create, delete, or content edits that rewrite stored points)
 - `save` (`MARK_SAVED`)
 - `dirty-change` (when dirty flag changes)

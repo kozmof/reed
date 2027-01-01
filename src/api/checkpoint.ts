@@ -42,11 +42,15 @@ import type { CheckpointApi } from "./interfaces.js";
 export const checkpoint: CheckpointApi = {
   /** @complexity O(n) — one pass over the pieces, lines, and history */
   create: createCheckpoint,
-  /** @complexity O(n) — validates every piece and line, then bulk-builds both trees */
+  /**
+   * @complexity O(n) to rebuild the trees, plus validation and history replay.
+   * Chunked table replay uses logarithmic position lookups and measures touched
+   * chunks on demand after column changes. See spec/11-checkpoint.md.
+   */
   restore: restoreCheckpoint,
   /** @complexity O(n) — capture plus JSON.stringify */
   encode: encodeCheckpoint,
-  /** @complexity O(n) — JSON.parse plus restore */
+  /** @complexity JSON.parse plus the cost of restore */
   decode: decodeCheckpoint,
   /** @complexity O(1) envelope check. Restore performs full validation */
   isCheckpoint,

@@ -40,11 +40,17 @@ import {
   canonicalFormProblem,
   CR,
   CELL_DELIMITER,
-  isCellText,
+  isEncodedCell,
   LF,
   TableFormatError,
 } from "../core/cell-format.js";
-import { keySpan } from "../core/chunk-anchor.js";
+import {
+  keySpan,
+  loadedLengthAtOrBelow,
+  loadedSumAtOrBelow,
+  putLoaded,
+  type LoadedNode,
+} from "../core/chunk-anchor.js";
 import { getBytes } from "../core/piece-table.js";
 import { columnNumber, rebuildRows, rebuiltLength, type Rows } from "../core/row-rebuild.js";
 import { asReadonlyMap, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
@@ -201,7 +207,7 @@ function readShownColumns(
 
 function readCellText(value: unknown, what: string, budget: RestoreBudget): string {
   const text = readString(value, what, budget);
-  if (!isCellText(text)) fail("MALFORMED", `${what} is not the text of a cell`);
+  if (!isEncodedCell(text)) fail("MALFORMED", `${what} is not the text of a cell`);
   return text;
 }
 
@@ -535,7 +541,7 @@ export class TableReader {
         const columns = readShownColumns(parts[1], `${rowWhat}[1]`, this.#columns, this.#budget);
         const text = readString(parts[2], `${rowWhat}[2]`, this.#budget);
         const cells = text.split(CELL_DELIMITER);
-        if (cells.length !== columns.length || !cells.every(isCellText)) {
+        if (cells.length !== columns.length || !cells.every(isEncodedCell)) {
           fail("MALFORMED", `${rowWhat}[2] is not the text of a row`);
         }
         if (!rowIsHidden(row, block, rowWhat) || rows.has(rowKey(row))) {
@@ -669,9 +675,10 @@ export function restoreCellSelection(
  * applies those that are reverted. Text changes stay in the text of their placement
  * key.
  *
- * Column operations change how long the chunks are that history positions count from,
- * so the walk follows them, together with the bytes under each key. Whether a text
- * change stays inside one cell depends on the text, which undo and redo look at.
+ * A column operation changes each earlier chunk's base and resident length equally
+ * apart from the recorded key deltas. The difference therefore needs only a prefix
+ * sum of those deltas. Only the block containing a text edit needs its new base
+ * length. Undo and redo check whether the change stays inside one cell.
  */
 export function findTableReplayFailure(
   entries: readonly HistoryEntry[],
@@ -679,28 +686,38 @@ export function findTableReplayFailure(
   direction: 1 | -1,
   what: string,
 ): { readonly index: number; readonly message: string } | null {
+  if (entries.length === 0) return null;
   const { pieceTable } = state;
-  const { chunked, chunkMap, nextExpectedChunk } = pieceTable;
   const table = state.table!;
   const operations = new Map(table.operations);
-  // Both are by block, whose text has the placement key before it.
-  const blocks = Array.from({ length: nextExpectedChunk + 1 }, (_, block) => block);
-  const lengths = blocks.map((block) => {
-    if (!chunked) return pieceTable.totalLength;
-    const { start, end } = keySpan(pieceTable.root, block - 1);
-    return end - start;
-  });
-  const chunkLengths = (): number[] => {
-    const columns = table.columns.filter(({ ref, deletedBy }) =>
+  // Signed edits by placement key, including key -1 before the first chunk.
+  let deltas: LoadedNode | null = null;
+  const deltaAt = (key: number) =>
+    loadedSumAtOrBelow(deltas, key) - loadedSumAtOrBelow(deltas, key - 1);
+  const addDelta = (key: number, bytes: number) => {
+    if (bytes !== 0) deltas = putLoaded(deltas, key, deltaAt(key) + bytes);
+  };
+  let columns: readonly TableColumn[] | undefined = table.visibleColumns;
+  const lengths = new Map<number, number>();
+  // Block k + 1 holds text with key k. Cache its length before replay deltas
+  // until the next column change, even when several edits touch the same row.
+  const blockLength = (key: number, resident: number, baseBefore: number): number => {
+    if (columns === table.visibleColumns) return resident;
+    const block = key + 1;
+    const bytes = pieceTable.chunkMap.get(block);
+    if (bytes === undefined) return resident;
+    const cached = lengths.get(block);
+    if (cached !== undefined) return cached;
+    columns ??= table.columns.filter(({ ref, deletedBy }) =>
       isVisible({ operations }, ref, deletedBy),
     );
-    return blocks.map((block) => {
-      const bytes = chunkMap.get(block);
-      return bytes === undefined ? 0 : rebuiltLength(fileRowsOfChunk(table, block, bytes), columns);
-    });
+    const initial = loadedLengthAtOrBelow(pieceTable, block) - baseBefore;
+    const current = rebuiltLength(fileRowsOfChunk(table, block, bytes), columns);
+    const length = resident + current - initial;
+    lengths.set(block, length);
+    return length;
   };
   try {
-    let base = chunkLengths();
     for (let e = entries.length - 1; e >= 0; e--) {
       const { changes } = entries[e]!;
       for (let n = 0; n < changes.length; n++) {
@@ -711,14 +728,19 @@ export function findTableReplayFailure(
           message: `${what}[${e}].changes[${i}] ${problem}`,
         });
         if (isTextChange(change)) {
-          const block = change.afterChunk + 1;
-          let start: number = change.position;
-          for (let before = 0; before < block; before++) start += base[before]! - lengths[before]!;
+          const key = change.afterChunk;
+          const span = pieceTable.chunked
+            ? keySpan(pieceTable.root, key)
+            : { start: 0, end: pieceTable.totalLength };
+          const baseBefore = loadedLengthAtOrBelow(pieceTable, key);
+          const start =
+            change.position + baseBefore - span.start - loadedSumAtOrBelow(deltas, key - 1);
+          const length = blockLength(key, span.end - span.start, baseBefore) + deltaAt(key);
           const removed = removedLength(change, direction);
-          if (start < 0 || start + removed > lengths[block]!) {
+          if (start < 0 || start + removed > length) {
             return fails(`lies outside the text with placement key ${change.afterChunk}`);
           }
-          lengths[block]! += insertedLength(change, direction) - removed;
+          addDelta(key, insertedLength(change, direction) - removed);
           continue;
         }
         if (change.type === "operation") {
@@ -728,12 +750,11 @@ export function findTableReplayFailure(
           }
           operations.set(change.id, { ...operation, reverted: !operation.reverted });
           if (operation.columns.length > 0) {
-            const next = chunkLengths();
-            for (const block of blocks) lengths[block]! += next[block]! - base[block]!;
-            base = next;
+            columns = undefined;
+            lengths.clear();
           }
         }
-        for (const [key, bytes] of change.keyDeltas) lengths[key + 1]! += direction * bytes;
+        for (const [key, bytes] of change.keyDeltas) addDelta(key, direction * bytes);
       }
     }
   } catch (error) {

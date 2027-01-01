@@ -3,6 +3,7 @@
  */
 
 import { allLinesResident } from "../core/chunk-layout.js";
+import { viewportLines } from "../core/viewport.js";
 import type { DocumentState, SelectionRange, CharSelectionRange } from "../../types/state.js";
 import { byteOffset, charOffset, addByteOffset, type ByteOffset } from "../../types/branded.js";
 import {
@@ -241,8 +242,12 @@ export function getVisibleLines(
   // Rendering coordinates describe the compact resident document. `totalLines`
   // remains the expected file count for scroll sizing, while the explicit
   // residency fields prevent callers from treating unloaded lines as renderable.
-  const firstLine = Math.max(0, startLine - overscan);
-  const lastLine = Math.min(residentLineCount - 1, startLine + visibleLineCount - 1 + overscan);
+  const { firstLine, lastLine } = viewportLines(
+    startLine,
+    visibleLineCount,
+    residentLineCount,
+    overscan,
+  );
 
   const lines: VisibleLine[] = [];
   const requested: Array<{

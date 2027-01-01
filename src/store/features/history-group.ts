@@ -124,7 +124,7 @@ function newestWithin(stack: UndoStack, maxBytes: number): number {
  * - `"clear"`: HISTORY_CLEAR cleared it.
  * - `"byte-limit"`: history exceeded `historyMaxBytes`.
  * - `"entry-limit"`: history exceeded `historyLimit`. Reported only when a
- *   discarded entry was recorded with `groupHistory`.
+ *   discarded entry was grouped (see `HistoryEntry.grouped`).
  */
 export type HistoryDropReason =
   | "eviction"
@@ -139,7 +139,7 @@ export interface HistoryLoss {
   readonly undo: number;
   readonly redo: number;
   readonly reason: HistoryDropReason;
-  /** Whether any of them was recorded with `groupHistory`. */
+  /** Whether any discarded entry had `HistoryEntry.grouped` set. */
   readonly grouped: boolean;
   /** Their estimated size, as `historyMaxBytes` counts it. */
   readonly bytes: number;

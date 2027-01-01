@@ -124,6 +124,17 @@ describe("reading cells", () => {
     expect(rendering.getVisibleCells(state, { ...view, startCol: 5 })[0]!.cells).toEqual([]);
   });
 
+  it("bounds the viewport before reading or validating any cells", () => {
+    const state = createDocumentStore({ table: {}, content: table("a|b\nc\n") }).getSnapshot();
+    const view = { startLine: 0, visibleLineCount: 1, startCol: 0, colCount: 1 };
+    for (const key of Object.keys(view)) {
+      for (const value of [NaN, Infinity, -Infinity, 0.5]) {
+        expect(rendering.getVisibleCells(state, { ...view, [key]: value })).toEqual([]);
+      }
+    }
+    expect(rendering.getVisibleCells(state, { ...view, colCount: 0 })[0]?.cells).toEqual([]);
+  });
+
   it("throws only when a value cannot be decoded", () => {
     const state = open("\u0010x\n").getSnapshot();
     expect(query.getCellText(state, 0, 0)).toBe("\u0010x");
