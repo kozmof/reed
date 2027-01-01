@@ -24,7 +24,12 @@ import {
 } from "./cell-format.js";
 import { contentDecoder } from "./encoding.js";
 import { isWholeFileLine } from "./file-lines.js";
-import { findLineAtPosition, findLineByNumber, iterateLineRange } from "./line-index-query.js";
+import {
+  findLineAtPosition,
+  findLineByNumber,
+  iterateLineRange,
+  type LineLocation,
+} from "./line-index-query.js";
 import { getBytes } from "./piece-table.js";
 
 /** How many cells a row has. */
@@ -100,6 +105,8 @@ export interface TableRow {
 interface CellBoundaries {
   readonly delimiters: Uint32Array;
   readonly contentLength: number;
+  /** Absent until a table read checks the row against its column count. */
+  checkedColumns?: number;
 }
 
 const boundariesByLine = new WeakMap<LineIndexNode, CellBoundaries>();
@@ -123,17 +130,39 @@ function cellBoundaries(
   node: LineIndexNode,
   row: number,
   start: number,
+  validate = true,
 ): CellBoundaries {
   const cached = boundariesByLine.get(node);
-  if (cached !== undefined) return cached;
+  const columns = validate ? state.table?.visibleColumns.length : undefined;
+  if (cached !== undefined && (columns === undefined || cached.checkedColumns === columns))
+    return cached;
   const bytes = getBytes(state.pieceTable, byteOffset(start), byteOffset(start + node.lineLength));
-  if (state.table !== undefined) {
-    const found = canonicalFormProblem(bytes, state.table.visibleColumns.length);
+  if (columns !== undefined) {
+    const found = canonicalFormProblem(bytes, columns);
     if (found !== null) throw new TableFormatError(`row ${row} is not valid: ${found.problem}`);
   }
-  const boundaries = findBoundaries(bytes);
-  boundariesByLine.set(node, boundaries);
+  const boundaries = cached ?? findBoundaries(bytes);
+  if (columns !== undefined) boundaries.checkedColumns = columns;
+  if (cached === undefined) boundariesByLine.set(node, boundaries);
   return boundaries;
+}
+
+/** Locate an endpoint even on a malformed row, clamping extra cells to the last column. */
+export function endpointInRow(
+  state: DocumentState,
+  { node, lineNumber, offsetInLine }: LineLocation,
+  position: number,
+): CellLocation {
+  const last = state.table!.visibleColumns.length - 1;
+  if (offsetInLine === 0 || last === 0)
+    return { row: lineNumber, col: 0, offsetInCell: offsetInLine };
+  const { delimiters } = cellBoundaries(state, node, lineNumber, position - offsetInLine, false);
+  const col = Math.min(last, lowerBound(delimiters, offsetInLine));
+  return {
+    row: lineNumber,
+    col,
+    offsetInCell: offsetInLine - (col === 0 ? 0 : delimiters[col - 1]! + 1),
+  };
 }
 
 function* rowsBetween(state: DocumentState, first: number, last: number): Generator<TableRow> {

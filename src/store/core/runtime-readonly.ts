@@ -42,7 +42,7 @@ function throwReadonlyUint8ArrayMutation(): never {
 /**
  * Wrap `bytes` in a proxy that refuses mutation.
  *
- * Each `.buffer` access copies the view's bytes with `target.slice().buffer`.
+ * Each `.buffer` access copies only the view's bytes, starting at byte offset zero.
  * The copy is not cached. Avoid repeated reads, especially inside piece loops.
  *
  * Use {@link unwrapReadonlyUint8Array} for internal reads through a trusted
@@ -62,8 +62,9 @@ export function asReadonlyUint8Array(bytes: Uint8Array | ReadonlyUint8Array): Re
   proxy = new Proxy(raw, {
     get(target, prop) {
       if (prop === "buffer") {
-        return target.slice().buffer;
+        return new Uint8Array(target).buffer;
       }
+      if (prop === "byteOffset") return 0;
 
       if (prop === "subarray") {
         return (begin?: number, end?: number) => asReadonlyUint8Array(target.subarray(begin, end));

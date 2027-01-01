@@ -1,11 +1,20 @@
 /** Describes what an action did to a table, for the events of a store. */
 
 import { byteOffset, type ByteOffset } from "../../types/branded.js";
-import { isTextEditAction, type DocumentAction } from "../../types/actions.js";
+import { isTextEditAction, type DocumentAction, type RemoteChange } from "../../types/actions.js";
 import type { DocumentState, HistoryChange, HistoryEntry } from "../../types/state.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
-import type { CellEditChange, RowRange, TableChange, TableEdit } from "../../types/table.js";
+import type {
+  CellEditChange,
+  CellPosition,
+  RowRange,
+  TableChange,
+  TableEdit,
+} from "../../types/table.js";
+import { normalizeCellText } from "../core/cell-format.js";
 import { getCellText, rowOfTable } from "../core/cell-index.js";
+import { utf8ByteLength } from "../core/encoding.js";
+import { avlHeight, avlPut, type AvlNode } from "../core/persistent-avl.js";
 import { columnNumber } from "../core/row-rebuild.js";
 import {
   blockOfRow,
@@ -20,7 +29,6 @@ import {
 import { validateRange } from "./edit.js";
 import { residentOffset } from "./history-anchor.js";
 import { isTextChange, removedLength } from "./history-entry.js";
-import { documentReducer } from "./reducer.js";
 import { replayTableEntry } from "./table-history.js";
 import { cellPositionAt } from "./table-selection.js";
 
@@ -37,15 +45,87 @@ function cellEdit(
   const { start, end, valid } = validateRange(from, to, state.pieceTable.totalLength);
   const changes = valid && (start < end || text.length > 0);
   const at = changes ? cellPositionAt(state, start) : null;
-  if (at === null) return null;
+  return at === null ? null : editAt(at, at.offset, end - start, text);
+}
+
+function editAt(at: CellPosition, start: number, removed: number, text: string): CellEditChange {
   return Object.freeze({
     type: "cell-edit",
     row: at.row,
     column: at.column,
-    start: at.offset,
-    end: at.offset + end - start,
-    text,
+    start,
+    end: start + removed,
+    text: normalizeCellText(text),
   });
+}
+
+/** Original cell start -> change in its byte length since the start of the batch. */
+interface CellDelta extends AvlNode<number, number, CellDelta> {
+  readonly sum: number;
+}
+
+function deltaNode(
+  key: number,
+  value: number,
+  left: CellDelta | null,
+  right: CellDelta | null,
+): CellDelta {
+  return {
+    key,
+    value,
+    left,
+    right,
+    height: avlHeight(left, right),
+    sum: (left?.sum ?? 0) + value + (right?.sum ?? 0),
+  };
+}
+
+/**
+ * Remote edits cannot move a delimiter to another cell. Find the last edited
+ * cell starting at or before each live position, accounting for length changes
+ * in earlier cells. This only needs the original snapshot and O(log m) work
+ * per change for m edited cells, in addition to the original cell lookup.
+ */
+function remoteCellEdits(
+  state: DocumentState,
+  changes: readonly RemoteChange[],
+): readonly CellEditChange[] {
+  let root: CellDelta | null = null;
+  let length = state.pieceTable.totalLength;
+  const edits: CellEditChange[] = [];
+  for (const [index, change] of changes.entries()) {
+    const text = change.type === "insert" ? change.text : "";
+    const to = change.type === "delete" ? change.start + change.length : change.start;
+    const { start, end, valid } = validateRange(change.start, to, length);
+    if (!valid || (start === end && !text)) continue;
+
+    let shift = 0;
+    let last: CellDelta | null = null;
+    let node: CellDelta | null = root;
+    while (node !== null) {
+      const before = shift + (node.left?.sum ?? 0);
+      if (start < node.key + before) {
+        node = node.left;
+      } else {
+        last = node;
+        shift = before + node.value;
+        node = node.right;
+      }
+    }
+    // Measure back from the end of the cell. Newly inserted bytes may
+    // extend past its original width, so stop at its original start.
+    const original = Math.max(last?.key ?? 0, start - shift);
+    const at = cellPositionAt(state, original)!;
+    const key = original - at.offset;
+    const previous: number = last?.key === key ? last.value : 0;
+    const offset = start - (key + shift - previous);
+    edits.push(editAt(at, offset, end - start, text));
+    if (index + 1 === changes.length) break;
+    const delta = utf8ByteLength(text) - (end - start);
+    length += delta;
+    root = avlPut<number, number, CellDelta>(deltaNode, root, key, previous + delta);
+  }
+  return Object.freeze(edits);
 }
 
 /** What `change`, undone (-1) or redone (1) in `state`, does to the table. */
@@ -138,21 +218,8 @@ export function tableChanges(
         changes.push(cellEdit(prevState, start, end, text));
       }
       break;
-    case "APPLY_REMOTE": {
-      // Each position is in the text that the changes before it left.
-      let state = prevState;
-      for (const change of action.changes) {
-        changes.push(
-          change.type === "insert"
-            ? cellEdit(state, change.start, change.start, change.text)
-            : cellEdit(state, change.start, change.start + change.length, ""),
-        );
-        if (action.changes.length > 1) {
-          state = documentReducer(state, { type: "APPLY_REMOTE", changes: [change] });
-        }
-      }
-      break;
-    }
+    case "APPLY_REMOTE":
+      return remoteCellEdits(prevState, action.changes);
     case "UNDO":
     case "REDO": {
       const direction = action.type === "UNDO" ? -1 : 1;

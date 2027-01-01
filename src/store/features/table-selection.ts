@@ -20,6 +20,7 @@ import type {
 } from "../../types/state.js";
 import type { CellPosition, ColumnRef, RowRef } from "../../types/table.js";
 import { DLE, LF, US } from "../core/cell-format.js";
+import { endpointInRow } from "../core/cell-index.js";
 import { byteKey, keySpan, placementKey, type GapSide } from "../core/chunk-anchor.js";
 import { isContinuationByte } from "../core/encoding.js";
 import { chunksLoadedBetween } from "../core/file-lines.js";
@@ -47,27 +48,16 @@ type RecordedSelection = HistorySelectionState | HistoryCellSelectionState;
 
 /** The cell that `offset` is in, or null at the end of the text. */
 export function cellPositionAt(state: DocumentState, offset: number): CellPosition | null {
-  const line = findLineAtPosition(state.lineIndex.root, byteOffset(offset))?.lineNumber;
-  const row = line === undefined ? null : rowOfLine(state, line);
+  const line = findLineAtPosition(state.lineIndex.root, byteOffset(offset));
+  if (line === null) return null;
+  const row = rowOfLine(state, line.lineNumber);
   if (row === null) return null;
   const { visibleColumns } = state.table!;
-  const before = getBytes(
-    state.pieceTable,
-    byteOffset(lineStart(state, line!)),
-    byteOffset(offset),
-  );
-  let cell = 0;
-  let start = 0;
-  // A row that is not valid can hold more delimiters than there are columns.
-  for (let i = 0; i < before.length && cell + 1 < visibleColumns.length; i++) {
-    if (before[i] !== US) continue;
-    cell++;
-    start = i + 1;
-  }
+  const { col, offsetInCell } = endpointInRow(state, line, offset);
   return Object.freeze({
     row,
-    column: visibleColumns[cell]!.ref,
-    offset: before.length - start,
+    column: visibleColumns[col]!.ref,
+    offset: offsetInCell,
   });
 }
 

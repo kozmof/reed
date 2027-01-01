@@ -7,10 +7,15 @@ import { describe, expect, it, vi } from "vitest";
 import { query } from "../../api/query.js";
 import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
 import { byteLength, byteOffset } from "../../types/branded.js";
+import type { RemoteChange } from "../../types/actions.js";
 import type { DocumentState } from "../../types/state.js";
 import type { ColumnRef, RowRef, TableChange } from "../../types/table.js";
 import { cellKey } from "../core/table-state.js";
 import { getText } from "../core/piece-table.js";
+import * as pieces from "../core/piece-table.js";
+import { TableFormatError } from "../core/cell-format.js";
+import * as edit from "./edit.js";
+import { cellPositionAt } from "./table-selection.js";
 import { DocumentActions } from "./actions.js";
 import { getAffectedRanges, type ContentChangeEvent, type TableChangeEvent } from "./events.js";
 import { createDocumentStoreWithEvents, withTransaction } from "./store.js";
@@ -59,6 +64,108 @@ describe("table-change", () => {
     return () => events.splice(0).map(({ changes, remote }) => ({ changes, remote }));
   };
   const local = (...changes: object[]) => [{ changes, remote: false }];
+
+  it("reports the text actually encoded for typed, replayed and remote changes", () => {
+    const store = open("a|b");
+    const taken = listen(store);
+    const cell = { type: "cell-edit", row: [0, 0], column: 0, start: 0, end: 0 };
+    const action = DocumentActions.insert(byteOffset(0), "\uD800😀");
+    store.dispatch(action);
+    expect(action.text).toBe("\uD800😀");
+    expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("\uFFFD😀a");
+    expect(taken()).toEqual(local({ ...cell, text: "\uFFFD😀" }));
+    store.dispatch(DocumentActions.undo());
+    expect(taken()).toEqual(local({ ...cell, end: 7, text: "" }));
+    store.dispatch(DocumentActions.redo());
+    expect(taken()).toEqual(local({ ...cell, text: "\uFFFD😀" }));
+    store.dispatch(
+      DocumentActions.applyRemote([
+        { type: "insert", start: byteOffset(0), text: "\uDC00\u0010n" },
+        { type: "insert", start: byteOffset(5), text: "!" },
+      ]),
+    );
+    expect(taken()).toEqual([
+      {
+        remote: true,
+        changes: [
+          { ...cell, text: "\uFFFD\u0010n" },
+          { ...cell, start: 5, end: 5, text: "!" },
+        ],
+      },
+    ]);
+  });
+
+  it("shares delimiter lookups on a wide row without skipping lazy validation", () => {
+    const state = open("a|b " + "x".repeat(8192) + "|y|z").getSnapshot();
+    const reads = vi.spyOn(pieces, "getBytes");
+    try {
+      const start = 4 + 8192;
+      expect(cellPositionAt(state, start)).toEqual({ row: [0, 1], column: 0, offset: 8192 });
+      expect(cellPositionAt(state, start + 1)).toEqual({ row: [0, 1], column: 1, offset: 0 });
+      expect(cellPositionAt(state, start + 3)).toEqual({ row: [0, 1], column: 1, offset: 2 });
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(() => query.getCellText(state, 1, 1)).toThrow(TableFormatError);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  it("resolves a remote batch once, even when reading its changes later", () => {
+    const store = open("a|b c|d");
+    const taken = listen(store);
+    store.dispatch(
+      DocumentActions.applyRemote([
+        { type: "insert", start: byteOffset(1), text: "abc" },
+        { type: "insert", start: byteOffset(2), text: "X" },
+        { type: "delete", start: byteOffset(0), length: byteLength(5) },
+        { type: "insert", start: byteOffset(1), text: "Y" },
+      ]),
+    );
+    const apply = vi.spyOn(edit, "applyUntrackedEdit");
+    try {
+      const cell = { type: "cell-edit", row: [0, 0], column: 0 };
+      expect(taken()).toEqual([
+        {
+          remote: true,
+          changes: [
+            { ...cell, start: 1, end: 1, text: "abc" },
+            { ...cell, start: 2, end: 2, text: "X" },
+            { ...cell, start: 0, end: 5, text: "" },
+            { ...cell, column: 1, start: 0, end: 0, text: "Y" },
+          ],
+        },
+      ]);
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      apply.mockRestore();
+    }
+  });
+
+  it("matches individual remote edits across rows and changing cell widths", () => {
+    const rng = makeDeterministicRng(71);
+    const table = "a|bb|ccc d||ee fff|g|h";
+    const single = open(table);
+    const batch = open(table);
+    const singles = listen(single);
+    const batches = listen(batch);
+    const changes: RemoteChange[] = [];
+    for (let i = 0; i < 250; i++) {
+      const range = query.getCellRange(
+        single.getSnapshot(),
+        randomInt(rng, 0, 2),
+        randomInt(rng, 0, 2),
+      )!;
+      const start = byteOffset(randomInt(rng, range.start, range.end));
+      const change: RemoteChange =
+        start < range.end && rng() < 0.5
+          ? { type: "delete", start, length: byteLength(randomInt(rng, 1, range.end - start)) }
+          : { type: "insert", start, text: "x".repeat(randomInt(rng, 0, 4)) };
+      changes.push(change);
+      single.dispatch(DocumentActions.applyRemote([change]));
+    }
+    batch.dispatch(DocumentActions.applyRemote(changes));
+    expect(batches()).toEqual([{ remote: true, changes: singles().flatMap((e) => e.changes) }]);
+  });
 
   it("names the cell of a text edit", () => {
     const store = open("ab|cd ef|gh");

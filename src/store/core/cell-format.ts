@@ -117,6 +117,11 @@ export function isEncodedCell(text: string): boolean {
   return isCellText(text) && text.search(LONE_SURROGATE) < 0;
 }
 
+/** Match UTF-8 storage without changing any existing cell escapes. */
+export function normalizeCellText(text: string): string {
+  return text.replace(LONE_SURROGATE, "\uFFFD");
+}
+
 /**
  * The text that stands for `value` in a table document. Most values stay as they
  * are. A surrogate without its pair becomes U+FFFD, since UTF-8 cannot hold it.
@@ -124,9 +129,10 @@ export function isEncodedCell(text: string): boolean {
  * @complexity O(n) in the length of `value`
  */
 export function encodeCell(value: string): string {
-  return value
-    .replace(LONE_SURROGATE, "\uFFFD")
-    .replace(NEEDS_ESCAPE, (character) => CELL_ESCAPE + ESCAPED[character]!);
+  return normalizeCellText(value).replace(
+    NEEDS_ESCAPE,
+    (character) => CELL_ESCAPE + ESCAPED[character]!,
+  );
 }
 
 /**

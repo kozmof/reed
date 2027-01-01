@@ -82,6 +82,15 @@ describe("asReadonlyUint8Array", () => {
     expect(buf.byteLength).toBe(3);
   });
 
+  it("can reconstruct nested subarrays from their isolated buffer and offset", () => {
+    const raw = new Uint8Array([1, 2, 3, 4, 5]);
+    const view = asReadonlyUint8Array(raw.subarray(1)).subarray(1, 3);
+    const copy = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    expect([...copy]).toEqual([3, 4]);
+    copy.fill(0);
+    expect([...view]).toEqual([3, 4]);
+  });
+
   it("valueOf should return the proxy itself", () => {
     const raw = new Uint8Array([7]);
     const ro = asReadonlyUint8Array(raw);
