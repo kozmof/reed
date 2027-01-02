@@ -312,11 +312,12 @@ function reduceAction(
       if (error !== null) throw error;
       const { normalizeInsertedLineEndings, lineEnding } = state.metadata;
       const edits: BatchEdit[] = [];
+      const escapeRun = state.table === undefined ? undefined : { start: 0, end: 0 };
       action.edits.forEach(({ start, end, text }, i) => {
         if (start === end && text.length === 0) return;
         validateBoundaryPosition(state, start, `edits[${i}].start`);
         validateBoundaryPosition(state, end, `edits[${i}].end`);
-        if (state.table !== undefined) assertCellEdit(state, start, end, text);
+        if (escapeRun) assertCellEdit(state, start, end, text, false, escapeRun);
         edits.push({
           start,
           end,
@@ -367,6 +368,7 @@ function reduceAction(
       // selection across its changes, so a change costs only the ranges next
       // to it (see `remoteSelectionTracker`).
       const selection = remoteSelectionTracker(state.selection);
+      const escapeRun = state.table === undefined ? undefined : { start: 0, end: 0 };
       for (const change of action.changes) {
         if (change.type === "insert" && change.text.length > 0) {
           // Normalize line endings on remote inserts the same way local inserts are treated,
@@ -381,9 +383,7 @@ function reduceAction(
             change.start,
             "APPLY_REMOTE insert start",
           );
-          if (state.table !== undefined) {
-            assertCellEdit(newState, position, position, insertText, true);
-          }
+          if (escapeRun) assertCellEdit(newState, position, position, insertText, true, escapeRun);
           // A remote offset cannot say which side of an unloaded chunk it is
           // on. Text inserted at the local cursor goes where the cursor is, as
           // local typing would, which keeps remote text typed into a document
@@ -415,7 +415,7 @@ function reduceAction(
           if (!valid || end - start <= 0) continue;
           validateBoundaryPosition(newState, start, "APPLY_REMOTE delete start");
           validateBoundaryPosition(newState, end, "APPLY_REMOTE delete end");
-          if (state.table !== undefined) assertCellEdit(newState, start, end, "", true);
+          if (escapeRun) assertCellEdit(newState, start, end, "", true, escapeRun);
           didApplyChange = true;
           // Untracked edits keep no history, so only the text is needed. It
           // keeps a leading U+FEFF, which the line index counts.

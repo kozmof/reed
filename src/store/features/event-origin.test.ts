@@ -70,6 +70,21 @@ function sharedOrigin(events: readonly StoreEvent<AnyDocumentEvent>[]): EventOri
 }
 
 describe("EventOrigin on store events", () => {
+  it("snapshots hand-built edits and retains other directly dispatched actions", () => {
+    const store = createDocumentStoreWithEvents({ content: "abc" });
+    const edit = { start: byteOffset(0), end: byteOffset(1), text: "x" };
+    const action = { type: "APPLY_EDITS", edits: [edit] } as const;
+    const origin = sharedOrigin(eventsOf(store, action));
+    expect(origin.action).not.toBe(action);
+    expect(Object.isFrozen(origin.action)).toBe(true);
+    edit.text = "later";
+    expect(origin.action).toMatchObject({ edits: [{ text: "x" }] });
+
+    const selection = { type: "SET_SELECTION", ranges: caret(2) } as const;
+    expect(sharedOrigin(eventsOf(store, selection)).action).toBe(selection);
+    store.dispose();
+  });
+
   it("lists every event type the action emits, in delivery order", () => {
     const store = createDocumentStoreWithEvents({ content: "hello world" });
     store.dispatch(DocumentActions.setSelection(caret(5)));

@@ -48,15 +48,14 @@ export interface EventOrigin {
    */
   readonly id: number;
   /**
-   * The action whose commit produced the event. It is the object passed to
-   * `dispatch`, not a copy, and the origin's freeze does not reach it.
-   * `DocumentActions` creates frozen actions. If you build actions yourself,
-   * do not change one after dispatching it, or events that hold it report the
-   * change. An event keeps the whole action alive, payload included. An
-   * event from `LOAD_CHUNK` or `LOAD_CHUNKS` holds the caller's chunk bytes,
-   * and the document stores its own copy. An event from `APPLY_REMOTE` holds the change set. When you keep
-   * events for a long time, copy out only what you need, such as
-   * `origin.action.type`.
+   * The action whose commit produced the event. Direct `dispatch` copies and
+   * freezes caller-built text, table and remote edits before committing them.
+   * It retains the original object for edits from `DocumentActions` and for
+   * all other action types. Keep those actions and their payloads immutable.
+   *
+   * An event keeps the whole action alive, including any chunk bytes or remote
+   * changes. When keeping events for a long time, copy out only what you need,
+   * such as `origin.action.type`.
    */
   readonly action: DocumentAction;
   /**

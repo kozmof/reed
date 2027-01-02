@@ -337,9 +337,9 @@ Semantics:
   holds the caller's chunk bytes, and the document stores its own copy. An
   event from `APPLY_REMOTE` holds the change set. When you keep events for a
   long time, copy out what you need, such as `origin.action.type`.
-- Direct `dispatch` retains the submitted object as `origin.action`. Actions from
-  `DocumentActions` are frozen. Keep hand-built actions immutable after dispatch
-  or use `store.dispatchValidated`, which gives events a frozen snapshot.
+- For actions other than text, table and remote edits, direct `dispatch` retains
+  the submitted object as `origin.action`. Keep these actions and their payloads
+  immutable or use `store.dispatchValidated` to validate and freeze a copy.
 - A `DocumentStoreWithEvents` types each event as `StoreEvent`, so `origin`
   is required. This applies to `addEventListener` and to the store's `events`
   emitter. That emitter is a `StoreEventEmitter`, and its `emit` takes only

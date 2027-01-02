@@ -6,11 +6,19 @@ import {
   CELL_ESCAPE,
   decodeCell,
   encodeCell,
+  isCellText,
   TableFormatError,
 } from "./cell-format.js";
 import { makeDeterministicRng, randomInt } from "../../../test-utils/large-content.js";
 
 describe("encodeCell and decodeCell", () => {
+  it("validates long runs of escapes and rejects unknown or incomplete pairs", () => {
+    const run = CELL_ESCAPE.repeat(8192);
+    expect(isCellText(run)).toBe(true);
+    expect(isCellText(run + CELL_ESCAPE)).toBe(false);
+    expect(isCellText(CELL_ESCAPE + "x" + run)).toBe(false);
+  });
+
   it.each([
     ["LF", "a\nb", "a\u0010nb"],
     ["CR", "\r", "\u0010r"],

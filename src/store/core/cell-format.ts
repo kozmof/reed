@@ -109,7 +109,10 @@ export function canonicalFormProblem(
 export function isCellText(text: string): boolean {
   if (/[\n\r]/.test(text) || text.includes(CELL_DELIMITER)) return false;
   if (!text.includes(CELL_ESCAPE)) return true;
-  return Array.from(text.matchAll(ESCAPE_PAIR)).every(([, letter]) => UNESCAPED.has(letter!));
+  for (const [, letter] of text.matchAll(ESCAPE_PAIR)) {
+    if (!UNESCAPED.has(letter!)) return false;
+  }
+  return true;
 }
 
 /** Whether `encodeCell` can return `text`. Unlike `isCellText`, rejects lone surrogates. */

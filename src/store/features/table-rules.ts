@@ -19,6 +19,7 @@ import {
   LF,
   US,
 } from "../core/cell-format.js";
+import { pieceByteRanges } from "../core/decoded-metrics.js";
 import { getBytes, getRawByte } from "../core/piece-table.js";
 import { assertColumnCapacity } from "../core/table-state.js";
 
@@ -40,26 +41,39 @@ export function assertCellText(text: string): void {
   }
 }
 
-/** Whether an escape pair starts right before `offset`, so `offset` splits it. */
-export function splitsEscape({ pieceTable }: DocumentState, offset: number): boolean {
-  if (offset === 0 || getRawByte(pieceTable, byteOffset(offset - 1)) !== DLE) return false;
-  // A literal DLE is doubled. Count the entire run, even across piece boundaries.
+/** The run of DLE bytes immediately before the previous edit's start, possibly empty. */
+interface EscapeRun {
+  start: number;
+  end: number;
+}
+
+function escapeRunStart({ pieceTable }: DocumentState, offset: number, known?: EscapeRun): number {
+  // An edit preserves the bytes before its start, even in a remote batch with live offsets.
+  const prefix = known !== undefined && offset >= known.start ? known : undefined;
+  const floor = prefix?.end ?? 0;
+  if (offset <= floor) return prefix?.start ?? 0;
+  if (getRawByte(pieceTable, byteOffset(offset - 1)) !== DLE) return offset;
   let start = offset - 1;
   let window = 32;
-  while (start > 0) {
-    const from = Math.max(0, start - window);
+  while (start > floor) {
+    const from = Math.max(floor, start - window);
     const bytes = getBytes(pieceTable, byteOffset(from), byteOffset(start));
     while (start > from && bytes[start - from - 1] === DLE) start--;
-    if (start > from) break;
+    if (start > from) return start;
     window = Math.min(window * 2, 4096);
   }
-  return (offset - start) % 2 === 1;
+  return prefix?.start ?? 0;
+}
+
+/** A literal DLE is doubled, so an odd run ends inside an escape. */
+export function splitsEscape(state: DocumentState, offset: number): boolean {
+  return (offset - escapeRunStart(state, offset)) % 2 === 1;
 }
 
 /**
  * Throw unless replacing [start, end) with `text` changes the text of one cell and
  * nothing else. With `escapes`, `text` may hold whole escape pairs, as the edits
- * of another user do.
+ * of another user do. Pass one initially empty `previous` run per batch.
  *
  * @throws RangeError
  */
@@ -69,6 +83,7 @@ export function assertCellEdit(
   end: number,
   text: string,
   escapes = false,
+  previous?: EscapeRun,
 ): void {
   if (escapes ? !isCellText(text) : !isCellText(text) || text.includes(CELL_ESCAPE)) {
     throw new RangeError(
@@ -80,18 +95,28 @@ export function assertCellEdit(
   if (start >= state.pieceTable.totalLength && text.length > 0) {
     throw new RangeError("text cannot go after the last row of a table: use table.insertRow");
   }
+  // A valid start has an even number of preceding DLEs. Track the parity at
+  // the end while looking for delimiters, including across buffer seams.
+  let splitEnd = false;
   if (end > start) {
-    const removed = getBytes(state.pieceTable, byteOffset(start), byteOffset(end));
-    if (removed.includes(US) || removed.includes(LF)) {
-      throw new RangeError(
-        `[${start}, ${end}) reaches past one cell: edits of a table stay inside a cell`,
-      );
+    for (const range of pieceByteRanges(state.pieceTable, start, end)) {
+      for (let i = range.start; i < range.end; i++) {
+        const byte = range.bytes[i];
+        if (byte === US || byte === LF) {
+          throw new RangeError(
+            `[${start}, ${end}) reaches past one cell: edits of a table stay inside a cell`,
+          );
+        }
+        splitEnd = byte === DLE && !splitEnd;
+      }
     }
   }
-  for (const offset of end > start ? [start, end] : [start]) {
-    if (splitsEscape(state, offset)) {
-      throw new RangeError(`offset ${offset} lies inside an escape`);
-    }
+  const runStart = escapeRunStart(state, start, previous);
+  if ((start - runStart) % 2 === 1) throw new RangeError(`offset ${start} lies inside an escape`);
+  if (splitEnd) throw new RangeError(`offset ${end} lies inside an escape`);
+  if (previous !== undefined) {
+    previous.start = runStart;
+    previous.end = start;
   }
 }
 

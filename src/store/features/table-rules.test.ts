@@ -211,6 +211,65 @@ describe("text edits of a table", () => {
     }
   });
 
+  it("scans a shared escape prefix once for a batch and still rejects a split pair", () => {
+    const store = open("~".repeat(8192) + "\n");
+    const before = store.getSnapshot();
+    const edits = Array.from({ length: 128 }, (_, i) => {
+      const start = at(4096 + i * 2);
+      return { start, end: start, text: "x" };
+    });
+    edits.push({ start: at(4351), end: at(4351), text: "y" });
+    const reads = vi.spyOn(pieces, "getBytes");
+    try {
+      expect(() => store.dispatch(DocumentActions.applyEdits(edits))).toThrow(/4351.*escape/);
+      const scanned = reads.mock.calls.reduce((sum, [, from, to]) => sum + to - from, 0);
+      expect(scanned).toBeLessThanOrEqual(4351);
+      expect(store.getSnapshot()).toBe(before);
+    } finally {
+      reads.mockRestore();
+      store.dispose();
+    }
+  });
+
+  it("keeps only the unchanged escape prefix as remote edits move in either direction", () => {
+    const store = open("~~a~~~~~~\n");
+    const before = store.getSnapshot();
+    const changes = [
+      { type: "insert", start: at(9), text: "x" },
+      { type: "insert", start: at(5), text: "y" },
+      { type: "delete", start: at(2), length: byteLength(1) },
+    ] as const;
+    expect(() =>
+      store.dispatch(
+        DocumentActions.applyRemote([...changes, { type: "insert", start: at(6), text: "z" }]),
+      ),
+    ).toThrow(/6.*escape/);
+    expect(store.getSnapshot()).toBe(before);
+    store.dispatch(DocumentActions.applyRemote(changes));
+    expect(show(getValue(store.getSnapshot().pieceTable))).toBe("~~~~y~~~~x\n");
+    store.dispose();
+  });
+
+  it("checks deletion across pieces without copying the range", () => {
+    const store = open("a~~|b\n" + "x".repeat(100_000) + "|c\n");
+    store.dispatch(
+      DocumentActions.applyRemote([{ type: "insert", start: at(1), text: table("~~") }]),
+    );
+    const state = store.getSnapshot();
+    const reads = vi.spyOn(pieces, "getBytes");
+    try {
+      expect(() => assertCellEdit(state, 0, 5, "")).not.toThrow();
+      expect(() => assertCellEdit(state, 0, 4, "")).toThrow(/4.*escape/);
+      expect(() => assertCellEdit(state, 0, state.pieceTable.totalLength, "")).toThrow(
+        /past one cell/,
+      );
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      reads.mockRestore();
+      store.dispose();
+    }
+  });
+
   it("rejects typing into an empty table", () => {
     expect(() => open("").dispatch(DocumentActions.insert(at(0), "x"))).toThrow(RangeError);
   });
