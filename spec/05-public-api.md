@@ -139,7 +139,8 @@ eviction. Use `setActiveChunks` to keep a chunk loaded during a manager eviction
 
 Returns a `StreamingDocumentLoader` with:
 
-- `setViewport(startChunkIndex, endChunkIndex)` — load viewport chunks, pin/prefetch the configured surrounding window
+- `setViewport(startChunkIndex, endChunkIndex)` — load visible chunks and prefetch the surrounding window. Cancellation also resolves the promise with no value
+- `setViewportWithStatus(startChunkIndex, endChunkIndex)` — same operation, returning a `Promise<ViewportLoadStatus>`. A visible load failure rejects. The result is `"loaded"` when the visible chunks are resident at completion, `"superseded"` when a newer request took over, or `"disposed"` when the loader was disposed
 - `dispose()` — release loader resources
 
 `StreamingDocumentLoaderConfig` accepts `prefetchWindowSize`, `chunkManagerConfig` and `columns`.
@@ -159,6 +160,7 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 - `store.isDocumentStore(value)`
 - `store.dispatchValidated(store, value)` — validate external actions and dispatch an immutable copy so subsequent changes to the input cannot affect events
 - `store.setValue(store, newContent, options?)`
+- [`store.saveText(store, write)`](#31-save-lifecycle) — write a complete plain-text snapshot and report whether the store is clean
 - `store.DocumentActions`
 - `store.serializeAction` / `store.deserializeAction` — preserve explicit and omitted edit timestamps. For an omitted timestamp, history uses the revision before the edit
 - `store.unsafe.documentReducer`
@@ -209,15 +211,27 @@ Auto-emitted by `store.createDocumentStoreWithEvents`:
 
 ### 3.1 Save lifecycle
 
-Persist the document, then dispatch `MARK_SAVED` to report success. Reed performs no I/O.
+Use `store.saveText` for asynchronous plain-text saves. The writer must resolve only after persistence succeeds.
 
 ```ts
-import { store, scan } from "@kozmof/reed";
+import { store } from "@kozmof/reed";
 
-await writeFile(path, scan.getValue(doc.getSnapshot().pieceTable));
-doc.dispatch(store.DocumentActions.markSaved());
+const clean = await store.saveText(doc, (text) => writeFile(path, text));
+if (!clean) showUnsavedChanges();
 ```
 
+`saveText` captures the piece table and writes its UTF-8 text, including any leading byte order mark.
+It rejects before writing if a chunked document has no complete declared layout or lacks any chunk.
+Line counts alone cannot establish completeness. `scan.getValue` and `scan.getValueStream` read only resident text.
+The helper also rejects malformed UTF-8, table stores, open transactions and overlapping saves on the same store.
+Use `exportTable` with a chunk loader for partially loaded CSV or TSV files.
+
+A writer failure rejects without changing save metadata. If the piece table changed or a transaction
+is open when the write finishes, the helper returns `false` without reporting a save.
+This includes changes in chunk residency or compaction. Selection and line index updates alone
+do not invalidate the write. Otherwise it dispatches `MARK_SAVED` and returns whether the store is clean.
+
+Low-level callers of `MARK_SAVED` must ensure the saved content is still current before dispatch.
 `MARK_SAVED` clears `metadata.isDirty` and stamps `metadata.lastSaved`.
 `DocumentActions.markSaved()` captures the current time when it creates the
 action.
@@ -250,7 +264,7 @@ from one action share the same frozen origin object.
 - `id` — identifies the action within its store. An action delivered later has
   a larger id. An action that emits no events still uses one, so ids skip
   values. Use them to correlate events, not to count actions.
-- `action` — the action whose commit produced the event, payload included.
+- `action` — the action whose commit produced the event, payload included. Event stores snapshot caller-owned text, remote and table edits before committing them. Actions from Reed's edit factories are already immutable and keep their identity.
 - `types` — every event type the action emits, in delivery order.
 - `transactionId` — the id of the outermost transaction open when the action
   was dispatched, or `null` when none was open. Nested transactions share the

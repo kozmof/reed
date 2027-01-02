@@ -1,6 +1,7 @@
 /** Typed event-emitting wrapper for a document store. */
 import type { DocumentState, DocumentStoreRuntimeConfig } from "../../types/state.js";
-import type { DocumentAction } from "../../types/actions.js";
+import { isTextEditAction, type DocumentAction } from "../../types/actions.js";
+import { snapshotEdit } from "./actions.js";
 import { prepareEventsForAction } from "./prepare-events.js";
 import type {
   ReconcilableDocumentStore,
@@ -178,6 +179,15 @@ export function withEvents(
   function dispatch(action: DocumentAction): DocumentState {
     const prevState = baseStore.getSnapshot();
     if (disposed) return prevState;
+    // Subscribers can mutate caller-owned edits during commit, before we
+    // prepare the event. Commit and lazy event reads must see the same data.
+    if (
+      isTextEditAction(action) ||
+      action.type === "APPLY_TABLE_CHANGES" ||
+      action.type === "APPLY_REMOTE"
+    ) {
+      action = snapshotEdit(action);
+    }
     // Inside a transaction the events join the open level, which the
     // outermost commit's slot delivers. Choose before committing: outside a
     // transaction the commit notifies store listeners, and one that opens a

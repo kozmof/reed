@@ -15,6 +15,7 @@ import {
   withTransaction,
 } from "../store/features/store.js";
 import { applyEdits } from "../store/features/apply-edits.js";
+import { saveText } from "../store/features/save.js";
 import {
   DocumentActions,
   serializeAction,
@@ -84,6 +85,7 @@ export const store = Object.freeze({
 
   // Safe boundaries and live-store helpers
   dispatchValidated,
+  saveText,
   setValue: setStoreValue,
   applyEdits,
 
@@ -151,7 +153,7 @@ export const store = Object.freeze({
 
 /**
  * Validate and copy unknown JSON, plugin, worker, or network input before dispatch.
- * Direct `dispatch` remains the zero-overhead trusted TypeScript boundary.
+ * Direct `dispatch` trusts typed input and skips validation.
  */
 function dispatchValidated(documentStore: DocumentStore, value: unknown): DocumentState {
   const validation = validateAction(value, documentStore.getSnapshot().pieceTable.totalLength);

@@ -216,7 +216,7 @@ They return `null` for something that never existed, and in a state without a ta
 
 A store created with `createDocumentStoreWithEvents` emits `table-change` when an action changes rows, columns or cells. That includes typing, `APPLY_REMOTE`, undo and redo. Loading or evicting a chunk does not fire it. Watch `chunkMap` through `subscribe` for that.
 
-`changes` lists what changed by the names of rows and columns. Each change applies to the table that the ones before it left. An assignment that leaves a cell unchanged is omitted from both `changes` and `affectedRanges`, even in a paste that changes other cells. The event origin retains the complete submitted action.
+`changes` lists what changed by the names of rows and columns. Each change applies to the table that the ones before it left. An assignment that leaves a cell unchanged is omitted from both `changes` and `affectedRanges`, even in a paste that changes other cells. The event origin retains the complete submitted edit. Event stores copy caller-owned edits before dispatch so later mutations cannot change buffered events or lazy reads.
 
 - `row-insert`, `row-delete`, `column-insert`, `column-delete` — an operation. Pass its `id` to `query.getOperationTargets` for the rows and columns
 - `revert` — undo of the operation `target`, or redo when `reverted` is false

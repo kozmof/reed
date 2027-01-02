@@ -37,6 +37,7 @@ Fully implemented:
   - loads visible viewport chunks
   - pins and prefetches a surrounding chunk window
   - honors the latest viewport even when an eviction listener or an abort handler calls `setViewport` during a viewport change
+  - shares request order across `setViewport` and `setViewportWithStatus`. Both settle on cancellation. Use the latter to distinguish `"superseded"` and `"disposed"` from `"loaded"`
 
 ### 1.3 Chunk lengths
 

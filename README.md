@@ -193,16 +193,17 @@ query.getText(state.pieceTable, position.byteOffset(0), position.byteOffset(5));
 
 ### Full reads: `scan` (O(n))
 
-Read the whole document or stream it in chunks.
+Read the text currently in memory or stream it in chunks. Both scans skip unloaded chunks.
+Use [`store.saveText`](#saving-plain-text) to write a complete text file.
 
 ```ts
 import { scan } from "@kozmof/reed";
 
 const state = doc.getSnapshot();
 
-scan.getValue(state.pieceTable); // the entire document as a string
+scan.getValue(state.pieceTable); // all resident text
 
-// Stream DocumentChunk values to export large files without one large string.
+// Read the resident text without building one large string.
 for (const chunk of scan.getValueStream(state.pieceTable)) {
   write(chunk.content);
 }
@@ -314,12 +315,17 @@ const loader = {
 
 // High-level: declare chunk metadata, then load/pin/prefetch around a viewport.
 const streaming = createStreamingDocumentLoader(streamedDoc, loader, metadata);
-streaming.setViewport(startChunkIndex, endChunkIndex);
+const status = await streaming.setViewportWithStatus(startChunkIndex, endChunkIndex);
+if (status === "loaded") render(streamedDoc.getSnapshot());
 
 // Or manage chunks directly.
 const manager = createChunkManager(streamedDoc, loader);
 await manager.ensureLoaded(0);
 ```
+
+Each viewport request supersedes the previous one. `setViewportWithStatus` resolves
+with `"loaded"`, `"superseded"`, or `"disposed"`. The original `setViewport` resolves
+without a value even on cancellation. Both methods reject on visible load failures.
 
 For chunks of one size, let `planFixedChunks` write the metadata.
 
@@ -389,7 +395,25 @@ for await (const bytes of exportTable(sheet.getSnapshot(), "csv")) {
 
 By default a table store retains up to 65,536 columns, including those hidden by deletion or undo. Set `table: { maxColumns: 1024 }` to choose a different limit. Pass the option again when opening a checkpoint.
 
-For a large file, pass a loader that uses `plan.transform` to `createStreamingDocumentLoader`. Column changes also reach the chunks that are not loaded yet. See [spec/12-tables.md](spec/12-tables.md).
+For a large file, pass a loader that uses `plan.transform` to `createStreamingDocumentLoader`. Column changes also reach the chunks that are not loaded yet. Pass the same loader to `exportTable` to include unloaded rows. See [spec/12-tables.md](spec/12-tables.md).
+
+Table edits use row numbers in memory. For a row in the whole file, use
+`query.getRowRefAtFileRow` and check `query.findRow` for its current location.
+
+## Saving plain text
+
+`store.saveText` calls your writer with the complete UTF-8 text and marks the
+document clean only if the write succeeds and the piece table is still current.
+
+```ts
+const clean = await store.saveText(doc, (text) => writeFile(path, text));
+if (!clean) showUnsavedChanges();
+```
+
+For a chunked file, declare a complete layout with a known file size and load
+every chunk first. Missing chunks, unknown layouts, invalid UTF-8, tables,
+open transactions and overlapping saves on one store reject before writing.
+Use `exportTable` for CSV and TSV. See the [save lifecycle](spec/05-public-api.md#31-save-lifecycle).
 
 ## Saving and restoring state
 

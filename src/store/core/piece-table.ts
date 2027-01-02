@@ -1212,7 +1212,7 @@ function decoderFromStart(state: PieceTableState): TextDecoder {
 }
 
 /**
- * Get the entire document content as a string.
+ * Get the resident document content as a string. Unloaded chunks are omitted.
  *
  * A byte order mark at the start of the file is stripped. In chunk mode, while
  * a chunk before the first resident byte is not loaded, a U+FEFF that starts

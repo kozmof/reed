@@ -164,7 +164,11 @@ export type { ChunkLoader, ChunkManagerConfig, ChunkManager } from "./store/inde
 export { createChunkManager } from "./store/index.js";
 
 // Streaming document loader types
-export type { StreamingDocumentLoaderConfig, StreamingDocumentLoader } from "./store/index.js";
+export type {
+  StreamingDocumentLoaderConfig,
+  StreamingDocumentLoader,
+  ViewportLoadStatus,
+} from "./store/index.js";
 export { createStreamingDocumentLoader, planFixedChunks } from "./store/index.js";
 
 // Tables

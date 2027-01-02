@@ -66,6 +66,37 @@ describe("table-change", () => {
   };
   const local = (...changes: object[]) => [{ changes, remote: false }];
 
+  it("owns direct table edits before subscribers run and through deferred reads", () => {
+    const store = open("a|b");
+    const events: TableChangeEvent[] = [];
+    store.addEventListener("table-change", (event) => events.push(event));
+    const row: [number, number] = [0, 0];
+    const cell = { type: "cell-set" as const, row, column: 0, value: "new" };
+    const action = Object.freeze({ type: "APPLY_TABLE_CHANGES" as const, changes: [cell] });
+    const unsubscribe = store.subscribe(() => {
+      cell.value = "later";
+      row[1] = 5;
+    });
+    store.dispatch(action);
+    unsubscribe();
+    action.changes.length = 0;
+    const committed = [{ type: "cell-set", row: [0, 0], column: 0, value: "new" }];
+    expect(events[0]!.changes).toEqual(committed);
+    expect(events[0]!.origin!.action).toEqual({ type: action.type, changes: committed });
+    expect(Object.isFrozen(events[0]!.changes)).toBe(true);
+    expect(Object.isFrozen(events[0]!.changes[0])).toBe(true);
+    expect(query.getCellText(store.getSnapshot(), 0, 0)).toBe("new");
+
+    const insert = { type: "insert" as const, start: byteOffset(0), text: "!" };
+    store.beginTransaction();
+    store.dispatch({ type: "APPLY_REMOTE", changes: [insert] });
+    insert.text = "changed";
+    store.commitTransaction();
+    expect(events[1]!.changes[0]).toMatchObject({ type: "cell-edit", text: "!" });
+    expect(events[1]!.origin!.action).toMatchObject({ changes: [{ text: "!" }] });
+    store.dispose();
+  });
+
   it("reports the text actually encoded for typed, replayed and remote changes", () => {
     const store = open("a|b");
     const taken = listen(store);

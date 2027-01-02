@@ -8,6 +8,7 @@ import type { ByteOffset, ChunkIndex, ReadonlyUint8Array } from "../../types/bra
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 import type {
   DocumentAction,
+  ContentChangeAction,
   InsertAction,
   DeleteAction,
   ReplaceAction,
@@ -136,29 +137,42 @@ function editOptions(timestamp?: number, selection?: NonEmptyReadonlyArray<Selec
   };
 }
 
+// A caller can freeze just the outer object. Only skip copying nested edits
+// when Reed itself built the action and owns all its fields.
+const ownedEdits = new WeakSet<ContentChangeAction>();
+
+function freezeEdit<T extends ContentChangeAction>(action: T): T {
+  ownedEdits.add(action);
+  return Object.freeze(action);
+}
+
+export function snapshotEdit(action: ContentChangeAction): DocumentAction {
+  return ownedEdits.has(action) ? action : normalizeAction(action);
+}
+
 /** Own the payload of a validated external action, including for deferred events. */
 export function normalizeAction(action: DocumentAction): DocumentAction {
   switch (action.type) {
     case "INSERT": {
       const { type, start, text, timestamp, selection } = action;
-      return Object.freeze({ type, start, text, ...editOptions(timestamp, selection) });
+      return freezeEdit({ type, start, text, ...editOptions(timestamp, selection) });
     }
     case "DELETE": {
       const { type, start, end, timestamp, selection } = action;
-      return Object.freeze({ type, start, end, ...editOptions(timestamp, selection) });
+      return freezeEdit({ type, start, end, ...editOptions(timestamp, selection) });
     }
     case "REPLACE": {
       const { type, start, end, text, timestamp, selection } = action;
-      return Object.freeze({ type, start, end, text, ...editOptions(timestamp, selection) });
+      return freezeEdit({ type, start, end, text, ...editOptions(timestamp, selection) });
     }
     case "APPLY_EDITS":
-      return Object.freeze({
+      return freezeEdit({
         type: action.type,
         edits: freezeTextEdits(action.edits),
         ...editOptions(action.timestamp),
       });
     case "APPLY_TABLE_CHANGES":
-      return Object.freeze({
+      return freezeEdit({
         type: action.type,
         changes: Object.freeze(action.changes.map(freezeTableEdit)),
         ...editOptions(action.timestamp),
@@ -213,7 +227,7 @@ export const DocumentActions = {
     timestamp: number = Date.now(),
   ): InsertAction {
     const frozenSelection = freezeSelection(selection);
-    return Object.freeze({
+    return freezeEdit({
       type: "INSERT",
       start,
       text,
@@ -234,7 +248,7 @@ export const DocumentActions = {
     timestamp: number = Date.now(),
   ): DeleteAction {
     const frozenSelection = freezeSelection(selection);
-    return Object.freeze({
+    return freezeEdit({
       type: "DELETE",
       start,
       end,
@@ -257,7 +271,7 @@ export const DocumentActions = {
     timestamp: number = Date.now(),
   ): ReplaceAction {
     const frozenSelection = freezeSelection(selection);
-    return Object.freeze({
+    return freezeEdit({
       type: "REPLACE",
       start,
       end,
@@ -272,7 +286,7 @@ export const DocumentActions = {
    * @param edits - Edits in ascending order, with offsets into the current document
    */
   applyEdits(edits: readonly TextEdit[], timestamp: number = Date.now()): ApplyEditsAction {
-    return Object.freeze({ type: "APPLY_EDITS", edits: freezeTextEdits(edits), timestamp });
+    return freezeEdit({ type: "APPLY_EDITS", edits: freezeTextEdits(edits), timestamp });
   },
 
   /**
@@ -283,7 +297,7 @@ export const DocumentActions = {
     changes: readonly TableEdit[],
     timestamp: number = Date.now(),
   ): ApplyTableChangesAction {
-    return Object.freeze({
+    return freezeEdit({
       type: "APPLY_TABLE_CHANGES",
       changes: Object.freeze(changes.map(freezeTableEdit)),
       timestamp,
@@ -325,6 +339,7 @@ export const DocumentActions = {
   /**
    * Record a successful save.
    *
+   * Reports success for the current state. Use `store.saveText` for async text writes.
    * Dispatch after persisting the document. Reed performs no I/O. Clears `metadata.isDirty` and stamps
    * `metadata.lastSaved`, which makes an event store emit `save` and, when the
    * document was dirty, `dirty-change`.
@@ -372,7 +387,7 @@ export const DocumentActions = {
    * @param changes - Remote changes from collaboration
    */
   applyRemote(changes: readonly RemoteChange[]): ApplyRemoteAction {
-    return Object.freeze({ type: "APPLY_REMOTE", changes: freezeRemoteChanges(changes) });
+    return freezeEdit({ type: "APPLY_REMOTE", changes: freezeRemoteChanges(changes) });
   },
 
   /**

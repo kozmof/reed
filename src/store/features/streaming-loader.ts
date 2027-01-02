@@ -54,15 +54,17 @@ export interface StreamingDocumentLoaderConfig {
   columns?: number;
 }
 
-/**
- * High-level streaming interface for chunked document loading.
- */
+/** Outcome of a viewport request when it finishes. Load failures reject. */
+export type ViewportLoadStatus = "loaded" | "superseded" | "disposed";
+
+/** High-level streaming interface for chunked document loading. */
 export interface StreamingDocumentLoader {
   /**
    * Update the visible viewport to cover chunks [startChunkIndex, endChunkIndex]
    * (inclusive, 0-based).
    *
-   * - All viewport chunks are loaded before the returned Promise resolves.
+   * - Waits for visible chunks unless superseded or disposed. Canceled requests
+   *   also resolve. Use setViewportWithStatus to distinguish these outcomes.
    * - The surrounding prefetch window is pinned against LRU eviction.
    * - Chunks inside the window but outside the viewport are prefetched in the background.
    * - Chunks further away are subject to LRU eviction by the ChunkManager.
@@ -72,6 +74,16 @@ export interface StreamingDocumentLoader {
    * "queue" strategy still serializes all loader calls.
    */
   setViewport(startChunkIndex: ChunkIndex, endChunkIndex: ChunkIndex): Promise<void>;
+
+  /**
+   * Like setViewport, but reports whether this request loaded its visible
+   * range, a newer request took over, or the loader was disposed.
+   * Both methods share the same request order and prefetch window.
+   */
+  setViewportWithStatus(
+    startChunkIndex: ChunkIndex,
+    endChunkIndex: ChunkIndex,
+  ): Promise<ViewportLoadStatus>;
 
   /**
    * Dispose all resources held by this loader.
@@ -107,8 +119,9 @@ export interface StreamingDocumentLoader {
  * }, chunkMetadata);
  *
  * // Render lines 0-49 (assume each chunk holds ~100 lines):
- * await loader.setViewport(0, 0);
- * const state = store.getSnapshot();
+ * if (await loader.setViewportWithStatus(0, 0) === "loaded") {
+ *   render(store.getSnapshot());
+ * }
  * ```
  */
 export function createStreamingDocumentLoader(
@@ -195,8 +208,11 @@ export function createStreamingDocumentLoader(
     store.dispatch(declaration);
   }
 
-  async function setViewport(startChunkIndex: number, endChunkIndex: number): Promise<void> {
-    if (disposed) return;
+  async function setViewportWithStatus(
+    startChunkIndex: number,
+    endChunkIndex: number,
+  ): Promise<ViewportLoadStatus> {
+    if (disposed) return "disposed";
     if (
       !Number.isInteger(startChunkIndex) ||
       !Number.isInteger(endChunkIndex) ||
@@ -231,23 +247,25 @@ export function createStreamingDocumentLoader(
     manager.setActiveChunks(windowChunks);
     // Eviction listeners and abort handlers can synchronously choose another
     // viewport. Only the latest request may cancel or start more loads.
-    if (disposed || requestId !== latestViewportRequestId) return;
+    if (disposed) return "disposed";
+    if (requestId !== latestViewportRequestId) return "superseded";
     // Stop work owned only by older viewport requests.
     manager.cancelPendingOutside(windowChunks);
-    if (disposed || requestId !== latestViewportRequestId) return;
+    if (disposed) return "disposed";
+    if (requestId !== latestViewportRequestId) return "superseded";
 
     // Wait for viewport chunks to load before returning.
     const viewportChunks: number[] = [];
     for (let i = start; i <= end; i++) viewportChunks.push(i);
     await manager.ensureLoadedMany(viewportChunks);
-    if (disposed) return;
+    if (disposed) return "disposed";
     if (requestId !== latestViewportRequestId) {
       // Each completed fetch temporarily protects its own chunk from eviction so
       // ensureLoaded callers can observe it. Once an entire stale viewport has
       // completed, trim again without that protection to keep its last chunk
       // from leaving the cache above maxLoadedChunks indefinitely.
       manager.setActiveChunks(latestWindowChunks);
-      return;
+      return "superseded";
     }
 
     // Prefetch window chunks outside the viewport in the background.
@@ -255,6 +273,18 @@ export function createStreamingDocumentLoader(
     for (let i = windowStart; i < start; i++) prefetchChunks.push(i);
     for (let i = end + 1; i <= windowEnd; i++) prefetchChunks.push(i);
     void manager.ensureLoadedMany(prefetchChunks).catch(() => {});
+    // Calling the application's prefetch loader can itself change the viewport.
+    if (disposed) return "disposed";
+    if (requestId !== latestViewportRequestId) return "superseded";
+    const { chunkMap } = store.getSnapshot().pieceTable;
+    for (const index of viewportChunks) {
+      if (!chunkMap.has(index)) throw new Error(`setViewport: chunk ${index} is no longer loaded`);
+    }
+    return "loaded";
+  }
+
+  async function setViewport(startChunkIndex: number, endChunkIndex: number): Promise<void> {
+    await setViewportWithStatus(startChunkIndex, endChunkIndex);
   }
 
   function dispose(): void {
@@ -262,5 +292,5 @@ export function createStreamingDocumentLoader(
     manager.dispose();
   }
 
-  return { setViewport, dispose };
+  return { setViewport, setViewportWithStatus, dispose };
 }

@@ -97,9 +97,10 @@ describe("StreamingDocumentLoader", () => {
       unsubscribe();
       latest = loader.setViewport(3, 3);
     });
-    const superseded = loader.setViewport(2, 2);
+    const superseded = loader.setViewportWithStatus(2, 2);
     expect(latest).toBeDefined();
     await Promise.all([superseded, latest]);
+    expect(await superseded).toBe("superseded");
     expect([...store.getSnapshot().pieceTable.chunkMap.keys()]).toEqual([3]);
     expect(loadChunk.mock.calls.map(([index]) => index)).toEqual([0, 1, 3]);
     loader.dispose();
@@ -491,10 +492,10 @@ describe("StreamingDocumentLoader", () => {
       { prefetchWindowSize: 0, chunkManagerConfig: { maxLoadedChunks: 2 } },
     );
 
-    const staleViewport = streamingLoader.setViewport(0, 0);
+    const staleViewport = streamingLoader.setViewportWithStatus(0, 0);
     await vi.waitFor(() => expect(staleSignal).toBeDefined());
-    const currentViewport = streamingLoader.setViewport(2, 2);
-    await Promise.all([staleViewport, currentViewport]);
+    const currentViewport = streamingLoader.setViewportWithStatus(2, 2);
+    expect(await Promise.all([staleViewport, currentViewport])).toEqual(["superseded", "loaded"]);
 
     expect(staleSignal?.aborted).toBe(true);
     expect(store.getSnapshot().pieceTable.chunkMap.has(0)).toBe(false);
@@ -502,6 +503,46 @@ describe("StreamingDocumentLoader", () => {
     streamingLoader.dispose();
     store.dispose();
   });
+});
+
+it("distinguishes disposal from a failed or completed viewport", async () => {
+  const store = createDocumentStore({ chunked: true });
+  const loader = createStreamingDocumentLoader(
+    store,
+    {
+      loadChunk: async (i) => {
+        if (i === 0) throw new Error("load failed");
+        return new Promise<Uint8Array>(() => {});
+      },
+    },
+    [
+      { chunkIndex: 0, byteLength: 1 },
+      { chunkIndex: 1, byteLength: 1 },
+    ],
+    { prefetchWindowSize: 0 },
+  );
+  await expect(loader.setViewportWithStatus(0, 0)).rejects.toThrow("load failed");
+  const pending = loader.setViewportWithStatus(1, 1);
+  loader.dispose();
+  expect(await pending).toBe("disposed");
+  expect(await loader.setViewportWithStatus(0, 0)).toBe("disposed");
+  expect(await loader.setViewport(0, 0)).toBeUndefined();
+  store.dispose();
+});
+
+it("does not report loaded if an external eviction removed a visible chunk", async () => {
+  const store = createDocumentStore({ chunked: true });
+  const loader = createStreamingDocumentLoader(
+    store,
+    { loadChunk: async () => new Uint8Array([65]) },
+    [{ chunkIndex: 0, byteLength: 1 }],
+  );
+  await loader.setViewport(0, 0);
+  const pending = loader.setViewportWithStatus(0, 0);
+  store.dispatch(DocumentActions.evictChunk(0));
+  await expect(pending).rejects.toThrow(/no longer loaded/);
+  loader.dispose();
+  store.dispose();
 });
 
 it("batches adjacent prefetch completions into one store notification", async () => {

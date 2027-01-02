@@ -226,6 +226,7 @@ export { createStreamingDocumentLoader } from "./features/streaming-loader.js";
 export type {
   StreamingDocumentLoaderConfig,
   StreamingDocumentLoader,
+  ViewportLoadStatus,
 } from "./features/streaming-loader.js";
 
 // Reconciliation scheduler

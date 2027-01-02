@@ -195,7 +195,9 @@ export interface QueryApi {
  * See the `@complexity` tags on `scan` for its O(n) operations.
  */
 export interface ScanApi {
+  /** Read resident text only. Use store.saveText for a complete plain-text save. */
   getValue(state: PieceTableState): string;
+  /** Stream resident text only. Missing chunks are skipped. */
   getValueStream(
     state: PieceTableState,
     options?: StreamOptions,
