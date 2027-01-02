@@ -104,7 +104,7 @@ it("carries chunk checkpoints through shifted lines and preserves snapshot branc
   const end = 6 + 32001;
   expect(lineCharToByte(original.pieceTable, 6, end, 12000)).toBe(24006);
   let state = documentReducer(original, DocumentActions.insert(byteOffset(1), "abc"));
-  const reads = vi.spyOn(pieces, "getText");
+  const reads = vi.spyOn(pieces, "getBytes");
   expect(lineCharToByte(state.pieceTable, 9, end + 3, 12000)).toBe(24009);
   expect(reads.mock.calls.length).toBeLessThanOrEqual(2);
   state = documentReducer(state, DocumentActions.delete(byteOffset(1), byteOffset(4)));

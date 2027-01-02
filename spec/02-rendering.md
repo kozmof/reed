@@ -20,7 +20,7 @@ Implemented utilities:
 
 ### 2.1 Viewport range
 
-- `getVisibleLineRange` maps scroll pixels to `[startLine, endLine]`.
+- `getVisibleLineRange` returns inclusive line numbers. It includes partially visible lines and excludes a line that starts exactly at the bottom of the viewport. An empty or nonfinite viewport height gives `[0, -1]` before any overscan.
 - Default overscan is `5` lines.
 
 ### 2.2 Visible lines
@@ -47,6 +47,8 @@ Implemented utilities:
 - A byte position inside a UTF-8 sequence returns `null` for position lookup or throws `RangeError` for selection conversion.
 - In the other direction, a column inside a code point resolves to the end of that character, so `lineColumnToPosition` always returns a code-point boundary. Apply a separate backward snap if the caret should sit before that character.
 - Character and byte selection conversion handles UTF-8 and UTF-16 differences through helper conversions.
+- Chunked reads count a replacement character by the original bytes the decoder consumed. A horizontal window can display individual replacement characters within a malformed run. Caret and selection offsets advance past stray continuation bytes so edits can use the returned positions.
+- A cached block ends at a safe decoder split, including inside long malformed runs. An edit preserves the cached prefix up to the edit. Chunk loads and evictions start a fresh cache for the new piece table. Undo and redo use the same boundary rules when they restore a selection.
 
 ## 3. Complexity Model in Code
 

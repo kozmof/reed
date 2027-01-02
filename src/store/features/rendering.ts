@@ -5,14 +5,22 @@
 import { allLinesResident } from "../core/chunk-layout.js";
 import { viewportLines } from "../core/viewport.js";
 import type { DocumentState, SelectionRange, CharSelectionRange } from "../../types/state.js";
-import { byteOffset, charOffset, addByteOffset, type ByteOffset } from "../../types/branded.js";
+import {
+  byteOffset,
+  charOffset,
+  addByteOffset,
+  lineNumber,
+  columnNumber,
+  type LineNumber,
+  type ColumnNumber,
+  type ByteOffset,
+} from "../../types/branded.js";
 import {
   $prove,
   $beginCost,
   $proveCtx,
   $checked,
   $from,
-  $lift,
   $pipe,
   $andThen,
   $map,
@@ -28,13 +36,13 @@ import {
   findLineAtCharPosition,
   getLineRangePrecise,
   getLineCountFromIndex,
-  getResidentLineCountFromIndex,
 } from "../core/line-index.js";
 import { getText, getRawByte, isUtf8Boundary } from "../core/piece-table.js";
 
 import { iterateLineRange } from "../core/line-index-query.js";
 
 import { lineCharToByte, lineByteToChar } from "../core/line-offsets.js";
+import { nextBoundary } from "./history-anchor.js";
 
 // =============================================================================
 // Types
@@ -166,7 +174,7 @@ export function getVisibleLineRange(
   const lineCount = toNonNegativeInteger(totalLines);
   const safeOverscan = toNonNegativeInteger(overscan);
 
-  if (lineCount === 0) {
+  if (lineCount === 0 || !Number.isFinite(viewportHeight) || viewportHeight <= 0) {
     return $proveCtx($beginCost("O(1)"), { startLine: 0, endLine: -1 });
   }
 
@@ -178,10 +186,9 @@ export function getVisibleLineRange(
   }
 
   const safeScrollTop = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
-  const safeViewportHeight = Number.isFinite(viewportHeight) ? Math.max(0, viewportHeight) : 0;
   const firstVisibleLine = Math.min(Math.floor(safeScrollTop / lineHeight), lineCount - 1);
-  const visibleLineCount = Math.ceil(safeViewportHeight / lineHeight);
-  const lastVisibleLine = firstVisibleLine + visibleLineCount;
+  // The bottom pixel boundary is exclusive, while endLine is inclusive.
+  const lastVisibleLine = Math.ceil((safeScrollTop + viewportHeight) / lineHeight) - 1;
 
   // Apply overscan
   const startLine = Math.max(0, firstVisibleLine - safeOverscan);
@@ -511,92 +518,32 @@ export function estimateTotalHeight(
 export function positionToLineColumn(
   state: DocumentState,
   position: ByteOffset,
-): LinearCost<{ line: number; column: number } | null> {
-  const totalLines = getResidentLineCountFromIndex(state.lineIndex);
-  if (position <= state.pieceTable.totalLength && !isUtf8Boundary(state.pieceTable, position)) {
-    return $proveCtx($beginCost("O(n)"), null);
-  }
+): LinearCost<{ line: LineNumber; column: ColumnNumber } | null> {
+  const cost = $beginCost("O(n)");
+  const table = state.pieceTable;
+  const at = position > table.totalLength ? byteOffset(table.totalLength) : position;
+  if (!isUtf8Boundary(table, at)) return $proveCtx(cost, null);
 
-  // Use findLineAtPosition to locate the line
-  const lineInfo = findLineAtPosition(state.lineIndex.root, position);
-  if (lineInfo) {
-    // Convert the byte offset within the line to a UTF-16 column.
-    const range = getLineRangePrecise(state.lineIndex, lineInfo.lineNumber);
-    if (range) {
-      return $prove(
-        "O(n)",
-        $checked(() =>
-          $pipe(
-            $from(lineInfo),
-            $andThen((resolvedLineInfo) =>
-              $pipe(
-                $from(range),
-                $andThen((resolvedRange) =>
-                  $pipe(
-                    $from(
-                      lineByteToChar(
-                        state.pieceTable,
-                        resolvedRange.start,
-                        resolvedRange.start + resolvedRange.length,
-                        resolvedRange.start + resolvedLineInfo.offsetInLine,
-                      ),
-                    ),
-                    $map((column: number) => ({
-                      line: resolvedLineInfo.lineNumber,
-                      column,
-                    })),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-  }
+  // The lookup includes the last line at EOF. Its relative offset gives us
+  // the line start without another traversal, even on a lazy snapshot.
+  const location = findLineAtPosition(state.lineIndex.root, at);
+  if (!location) return $proveCtx(cost, null);
+  const start = at - location.offsetInLine;
+  const column = lineByteToChar(table, start, start + location.node.lineLength, at);
+  return $proveCtx(cost, { line: lineNumber(location.lineNumber), column: columnNumber(column) });
+}
 
-  // Check if position is at the very end of document
-  const lastLineRange = getLineRangePrecise(state.lineIndex, totalLines - 1);
-  if (lastLineRange) {
-    return $prove(
-      "O(n)",
-      $checked(() =>
-        $pipe(
-          $from(totalLines),
-          $andThen((resolvedTotalLines) =>
-            $pipe(
-              $from(lastLineRange),
-              $andThen((resolvedLastLineRange) => {
-                const endOffset = addByteOffset(
-                  resolvedLastLineRange.start,
-                  resolvedLastLineRange.length,
-                );
-                if (position !== endOffset) {
-                  return $lift<"O(n)", { line: number; column: number } | null>("O(n)", null);
-                }
-                return $pipe(
-                  $from(
-                    lineByteToChar(
-                      state.pieceTable,
-                      resolvedLastLineRange.start,
-                      endOffset,
-                      endOffset,
-                    ),
-                  ),
-                  $map((column: number) => ({
-                    line: resolvedTotalLines - 1,
-                    column,
-                  })),
-                );
-              }),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  return $proveCtx($beginCost("O(n)"), null);
+/** A display window can split stray continuation bytes. A caret must land
+ * where SET_SELECTION and edits accept it, including after a partial load. */
+function caretAtColumn(
+  state: DocumentState,
+  start: number,
+  end: number,
+  column: number,
+): ByteOffset {
+  const table = state.pieceTable;
+  const offset = lineCharToByte(table, start, end, column);
+  return byteOffset(table.chunkMap.size > 0 ? nextBoundary(table, offset, true) : offset);
 }
 
 /**
@@ -618,14 +565,7 @@ export function lineColumnToPosition(
   if (!range) return $proveCtx($beginCost("O(n)"), null);
   return $proveCtx(
     $beginCost("O(n)"),
-    byteOffset(
-      lineCharToByte(
-        state.pieceTable,
-        range.start,
-        range.start + range.length,
-        toNonNegativeInteger(column),
-      ),
-    ),
+    caretAtColumn(state, range.start, range.start + range.length, toNonNegativeInteger(column)),
   );
 }
 
@@ -640,62 +580,12 @@ export function lineColumnToPosition(
  * O(log n + line_length).
  */
 function byteOffsetToCharOffset(state: DocumentState, position: ByteOffset): LinearCost<number> {
-  if (position <= state.pieceTable.totalLength && !isUtf8Boundary(state.pieceTable, position)) {
+  const location = positionToLineColumn(state, position);
+  if (!location) {
     throw new RangeError(`selection offset (${position}) must be a UTF-8 code-point boundary`);
   }
-  const posNum = position;
-  if (posNum <= 0) return $proveCtx($beginCost("O(n)"), 0);
-
-  const location = findLineAtPosition(state.lineIndex.root, position);
-  if (location === null) {
-    // Read from the start if the position lookup fails.
-    const text = getText(state.pieceTable, byteOffset(0), position);
-    return $proveCtx(
-      "O(n)",
-      $pipe(
-        $from(text),
-        $map((value) => value.length),
-      ),
-    );
-  }
-
-  const charStart = getCharStartOffset(state.lineIndex.root, location.lineNumber);
-  if (location.offsetInLine <= 0) {
-    return charStart;
-  }
-
-  // Count UTF-16 code units before the byte offset within this line in O(line_length).
-  const range = getLineRangePrecise(state.lineIndex, location.lineNumber);
-  if (!range) {
-    return charStart;
-  }
-
-  return $prove(
-    "O(n)",
-    $checked(() =>
-      $pipe(
-        $from(charStart),
-        $andThen((resolvedCharStart) =>
-          $pipe(
-            $from(range),
-            $andThen((resolvedRange) =>
-              $pipe(
-                $from(
-                  lineByteToChar(
-                    state.pieceTable,
-                    resolvedRange.start,
-                    resolvedRange.start + resolvedRange.length,
-                    resolvedRange.start + location.offsetInLine,
-                  ),
-                ),
-                $map((column: number) => resolvedCharStart + column),
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
+  const charStart = getCharStartOffset(state.lineIndex.root, location.line);
+  return $proveCtx($beginCost("O(n)"), charStart + location.column);
 }
 
 /**
@@ -744,14 +634,7 @@ function charOffsetToByteOffset(state: DocumentState, charPos: number): LinearCo
 
   return $proveCtx(
     $beginCost("O(n)"),
-    byteOffset(
-      lineCharToByte(
-        state.pieceTable,
-        range.start,
-        range.start + range.length,
-        location.charOffsetInLine,
-      ),
-    ),
+    caretAtColumn(state, range.start, range.start + range.length, location.charOffsetInLine),
   );
 }
 
