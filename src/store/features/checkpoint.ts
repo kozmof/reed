@@ -32,7 +32,13 @@ import { HISTORY_EVICTION_POLICIES, pstackFromArray } from "../../types/state.js
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 import type { AttentionLayerState, Attention } from "../../types/attention.js";
 import type { PieceID, AttentionID, ReadonlyUint8Array } from "../../types/branded.js";
-import { byteOffset, byteLength, pieceID, attentionID } from "../../types/branded.js";
+import {
+  byteOffset,
+  byteLength,
+  pieceID,
+  attentionID,
+  isValidChunkIndex,
+} from "../../types/branded.js";
 import type {
   CheckpointEnvelope,
   RestorableCheckpointEnvelope,
@@ -319,6 +325,9 @@ function restorePieceTable(
     const chunkIndex = readCount(tuple[0], `${what}[0]`);
     const byteLengthValue = readCount(tuple[1], `${what}[1]`);
     const lineCount = tuple.length > 2 ? readCount(tuple[2], `${what}[2]`) : undefined;
+    if (!isValidChunkIndex(chunkIndex)) {
+      fail("MALFORMED", `${what}[0] must have a safe integer successor`);
+    }
     if (chunkIndex <= lastMetadataIndex) {
       fail("MALFORMED", `${what}[0] must be unique and strictly ascending`);
     }

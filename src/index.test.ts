@@ -189,6 +189,7 @@ describe("public package entry point", () => {
     expectTypeOf(store.DocumentActions.evictChunk).parameter(0).not.toMatchTypeOf<TableRowIndex>();
     expect(() => position.tableRowIndex(-1)).toThrow(RangeError);
     expect(() => position.tableColumnIndex(0.1)).toThrow(RangeError);
+    expect(() => position.chunkIndex(Number.MAX_SAFE_INTEGER)).toThrow(RangeError);
     expect(() => position.chunkIndex(2 ** 53)).toThrow(RangeError);
     doc.dispose();
   });
@@ -288,6 +289,56 @@ describe("public package entry point", () => {
     ).toThrow(/UTF-8 code-point boundary/);
     expect(documentStore.getSnapshot()).toBe(before);
     documentStore.dispose();
+  });
+
+  it("copies inherited remote and selection fields without plugin metadata", () => {
+    const doc = store.createDocumentStoreWithEvents({ content: "abc" });
+    const actions: unknown[] = [];
+    doc.addEventListener("content-change", (event) => actions.push(event.origin.action));
+    const extra: Record<string, unknown> = {};
+    extra.self = extra;
+    const changes = [
+      { type: "insert", start: 0, text: "X" },
+      { type: "delete", start: 1, length: 1 },
+    ];
+    store.dispatchValidated(doc, {
+      type: "APPLY_REMOTE",
+      changes: changes.map((change) => Object.assign(Object.create(change), { extra })),
+    });
+    expect(scan.getValue(doc.getSnapshot().pieceTable)).toBe("Xbc");
+    expect(actions).toStrictEqual([{ type: "APPLY_REMOTE", changes }]);
+    const range = { anchor: 1, head: 2, anchorAfterChunk: -1, headAfterChunk: 0 };
+    const input = Object.assign(Object.create(range), { extra });
+    expect(store.DocumentActions.setSelection([input]).ranges).toStrictEqual([range]);
+    doc.dispose();
+  });
+
+  it("snapshots inherited metadata fields for validated and direct declarations", () => {
+    for (const validated of [true, false]) {
+      const doc = store.createDocumentStore({ chunked: true, totalFileSize: 4 });
+      let count = 2;
+      const entry = Object.freeze(
+        Object.assign(
+          Object.create({
+            chunkIndex: 0,
+            byteLength: 4,
+            get lineCount() {
+              return count;
+            },
+          }),
+          { extra: {} },
+        ),
+      );
+      const action = { type: "DECLARE_CHUNK_METADATA", metadata: [entry] } as const;
+      if (validated) store.dispatchValidated(doc, action);
+      else doc.dispatch(action);
+      count = 3;
+      const expected = { chunkIndex: 0, byteLength: 4, lineCount: 2 };
+      expect(doc.getSnapshot().pieceTable.chunkMetadata.get(0)).toStrictEqual(expected);
+      const restored = checkpoint.decode(checkpoint.encode(doc.getEagerSnapshot()));
+      expect(restored.pieceTable.chunkMetadata.get(0)).toStrictEqual(expected);
+      doc.dispose();
+    }
   });
 
   it("keeps validated table events stable until delivery and lazy reads", () => {

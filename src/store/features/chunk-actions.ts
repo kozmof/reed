@@ -46,7 +46,7 @@ import {
   putLoaded,
   removeLoaded,
 } from "../core/chunk-anchor.js";
-import { declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
+import { copyChunkMetadata, declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
 import { deriveUnloadedLineCounts } from "../core/file-lines.js";
 import {
   carrySelectionAcrossChunks,
@@ -301,7 +301,7 @@ export function declareChunkMetadata(
     const prior = metadata.get(chunkIndex);
     // A declared chunk only changes when this adds the line count it lacks.
     if (prior !== undefined && (prior.lineCount !== undefined || lineCount === undefined)) continue;
-    metadata.set(chunkIndex, entry);
+    metadata.set(chunkIndex, copyChunkMetadata(entry));
     // Eviction adds the line count of a chunk that is in memory.
     if (lineCount !== undefined && !state.pieceTable.chunkMap.has(chunkIndex)) {
       unloadedCounts.set(chunkIndex, lineCount);

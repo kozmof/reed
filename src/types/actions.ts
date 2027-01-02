@@ -12,6 +12,7 @@ import type {
   ReadonlyUint8Array,
   AttentionID,
 } from "./branded.js";
+import { isValidChunkIndex } from "./branded.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
 import type { ColumnRef, RowRange, RowRef, TableEdit } from "./table.js";
 import { strEnum } from "./str-enum.js";
@@ -434,7 +435,7 @@ export type ContentChangeAction =
   | ApplyRemoteAction;
 
 function isInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value);
+  return typeof value === "number" && Number.isSafeInteger(value);
 }
 
 function isRowRef(value: unknown): value is RowRef {
@@ -580,7 +581,7 @@ export function isValidChunkMetadata(value: unknown): value is ChunkMetadata {
   if (typeof value !== "object" || value === null) return false;
   const metadata = value as Partial<ChunkMetadata>;
   return (
-    isNonNegativeInteger(metadata.chunkIndex) &&
+    isValidChunkIndex(metadata.chunkIndex) &&
     isNonNegativeInteger(metadata.byteLength) &&
     (metadata.lineCount === undefined || isNonNegativeInteger(metadata.lineCount))
   );
@@ -857,8 +858,10 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
 
     case "LOAD_CHUNK": {
       const loadAction = action as Partial<LoadChunkAction>;
-      if (!isNonNegativeInteger(loadAction.chunkIndex)) {
-        errors.push('LOAD_CHUNK action requires a non-negative integer "chunkIndex" property');
+      if (!isValidChunkIndex(loadAction.chunkIndex)) {
+        errors.push(
+          'LOAD_CHUNK requires an integer "chunkIndex" from 0 through Number.MAX_SAFE_INTEGER - 1',
+        );
       }
       if (!isUint8Array(loadAction.data)) {
         errors.push('LOAD_CHUNK action requires a Uint8Array "data" property');
@@ -877,8 +880,10 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
             errors.push("LOAD_CHUNKS chunks[" + i + "] must be an object");
             continue;
           }
-          if (!isNonNegativeInteger(chunk.chunkIndex)) {
-            errors.push("LOAD_CHUNKS chunks[" + i + "].chunkIndex must be a non-negative integer");
+          if (!isValidChunkIndex(chunk.chunkIndex)) {
+            errors.push(
+              `LOAD_CHUNKS chunks[${i}].chunkIndex must be an integer from 0 through Number.MAX_SAFE_INTEGER - 1`,
+            );
           }
           if (!isUint8Array(chunk.data)) {
             errors.push("LOAD_CHUNKS chunks[" + i + "].data must be a Uint8Array");
@@ -890,8 +895,10 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
 
     case "EVICT_CHUNK": {
       const evictAction = action as Partial<EvictChunkAction>;
-      if (!isNonNegativeInteger(evictAction.chunkIndex)) {
-        errors.push('EVICT_CHUNK action requires a non-negative integer "chunkIndex" property');
+      if (!isValidChunkIndex(evictAction.chunkIndex)) {
+        errors.push(
+          'EVICT_CHUNK requires an integer "chunkIndex" from 0 through Number.MAX_SAFE_INTEGER - 1',
+        );
       }
       if (evictAction.overLimit !== undefined && typeof evictAction.overLimit !== "boolean") {
         errors.push('EVICT_CHUNK "overLimit" must be a boolean when present');
@@ -905,8 +912,10 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
         errors.push('EVICT_CHUNKS action requires an array "chunkIndices" property');
       } else {
         for (let i = 0; i < evictAction.chunkIndices.length; i++) {
-          if (!isNonNegativeInteger(evictAction.chunkIndices[i])) {
-            errors.push(`EVICT_CHUNKS chunkIndices[${i}] must be a non-negative integer`);
+          if (!isValidChunkIndex(evictAction.chunkIndices[i])) {
+            errors.push(
+              `EVICT_CHUNKS chunkIndices[${i}] must be an integer from 0 through Number.MAX_SAFE_INTEGER - 1`,
+            );
           }
         }
       }
@@ -931,7 +940,7 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
           const m = declAction.metadata[i] as unknown;
           if (!isValidChunkMetadata(m)) {
             errors.push(
-              `DECLARE_CHUNK_METADATA metadata[${i}] must include non-negative integer chunkIndex and byteLength, and lineCount when given`,
+              `DECLARE_CHUNK_METADATA metadata[${i}] requires non-negative safe integers for chunkIndex, byteLength and optional lineCount, with chunkIndex below Number.MAX_SAFE_INTEGER`,
             );
           }
         }

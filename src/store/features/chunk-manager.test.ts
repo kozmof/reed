@@ -197,14 +197,15 @@ describe("ChunkManager.ensureLoaded", () => {
     manager.dispose();
   });
 
-  it("rejects negative chunk indices before fetching", async () => {
+  it("rejects negative chunk indices and indices without a safe successor before fetching", async () => {
     const store = makeStore();
     const loader = makeLoader({ 0: "aaaabbbb" });
     const manager = createChunkManager(store, loader);
 
     await expect(manager.ensureLoaded(-1)).rejects.toThrow(
-      "Chunk index must be a non-negative integer: -1",
+      /Chunk index must be a non-negative integer .*got -1/,
     );
+    await expect(manager.ensureLoaded(Number.MAX_SAFE_INTEGER)).rejects.toThrow(/Chunk index/);
     expect(loader.loadChunk).not.toHaveBeenCalled();
     manager.dispose();
   });

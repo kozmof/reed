@@ -8,6 +8,15 @@
 
 import type { ChunkMetadata, DocumentState, PieceTableState } from "../../types/state.js";
 
+/** Snapshot only the declared fields, including those supplied by getters. */
+export function copyChunkMetadata({
+  chunkIndex,
+  byteLength,
+  lineCount,
+}: ChunkMetadata): ChunkMetadata {
+  return Object.freeze({ chunkIndex, byteLength, ...(lineCount !== undefined && { lineCount }) });
+}
+
 /**
  * The file offset at which each chunk starts, followed by the file size, when
  * `metadata` declares a whole layout. That is one entry for every chunk from 0,

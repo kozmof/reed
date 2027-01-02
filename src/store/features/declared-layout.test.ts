@@ -22,6 +22,47 @@ import { createChunkManager } from "./chunk-manager.js";
 import { createDocumentStore, createDocumentStoreFromCheckpoint } from "./store.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
 
+describe("chunk integer bounds", () => {
+  it("rejects indices without a safe successor and unsafe metadata before committing", () => {
+    const store = createDocumentStore({ chunked: true });
+    const before = store.getSnapshot();
+    const chunkIndex = Number.MAX_SAFE_INTEGER;
+    const data = encode("a");
+    for (const action of [
+      DocumentActions.loadChunk(chunkIndex, data),
+      DocumentActions.loadChunks([
+        { chunkIndex: 0, data },
+        { chunkIndex, data },
+      ]),
+      DocumentActions.declareChunkMetadata([{ chunkIndex, byteLength: 1 }]),
+      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 2 ** 53 }]),
+      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 1, lineCount: 2 ** 53 }]),
+    ]) {
+      expect(validateAction(action).valid).toBe(false);
+      expect(store.dispatch(action)).toBe(before);
+    }
+    store.dispose();
+  });
+
+  it("rejects checkpoint metadata for an index without a safe successor", () => {
+    const store = createDocumentStore({ chunked: true });
+    const saved = createCheckpoint(store.getEagerSnapshot());
+    const pieceTable = { ...saved.pieceTable, chunkMetadata: [[Number.MAX_SAFE_INTEGER, 1]] };
+    expect(() => restoreCheckpoint({ ...saved, pieceTable })).toThrow(/safe integer successor/);
+    store.dispose();
+  });
+
+  it("round-trips a chunk with the largest safe successor", () => {
+    const store = createDocumentStore({ chunked: true });
+    const index = Number.MAX_SAFE_INTEGER - 1;
+    store.dispatch(DocumentActions.loadChunk(index, encode("a")));
+    const restored = decodeCheckpoint(encodeCheckpoint(store.getEagerSnapshot()));
+    expect(restored.pieceTable.nextExpectedChunk).toBe(Number.MAX_SAFE_INTEGER);
+    expect(getValue(restored.pieceTable)).toBe("a");
+    store.dispose();
+  });
+});
+
 const CHUNKS = ["id,name\n", "1,a long row\n2,b\n", "3,c\n"];
 const encode = (text: string) => new TextEncoder().encode(text);
 const bytes = (texts: readonly string[]) => texts.reduce((sum, text) => sum + text.length, 0);

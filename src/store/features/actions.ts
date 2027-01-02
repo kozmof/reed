@@ -35,6 +35,7 @@ import type { ColumnRef, RowRef, TableEdit } from "../../types/table.js";
 import type { ChunkMetadata } from "../../types/state.js";
 import { isDocumentAction } from "../../types/actions.js";
 import { asReadonlyUint8Array, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
+import { copyChunkMetadata } from "../core/chunk-layout.js";
 import { encodeBase64, decodeBase64 } from "../core/base64.js";
 
 function freezeSelection(
@@ -45,12 +46,26 @@ function freezeSelection(
     throw new TypeError("Selection ranges must be non-empty");
   }
   return Object.freeze(
-    selection.map((range) => Object.freeze({ ...range })),
+    selection.map(({ anchor, head, anchorAfterChunk, headAfterChunk }) =>
+      Object.freeze({
+        anchor,
+        head,
+        ...(anchorAfterChunk !== undefined && { anchorAfterChunk }),
+        ...(headAfterChunk !== undefined && { headAfterChunk }),
+      }),
+    ),
   ) as unknown as NonEmptyReadonlyArray<SelectionRange>;
 }
 
 function freezeRemoteChanges(changes: readonly RemoteChange[]): readonly RemoteChange[] {
-  return Object.freeze(changes.map((change) => Object.freeze({ ...change })));
+  return Object.freeze(
+    changes.map((change) => {
+      const { type, start } = change;
+      return type === "insert"
+        ? Object.freeze({ type, start, text: change.text })
+        : Object.freeze({ type, start, length: change.length });
+    }),
+  );
 }
 
 function freezeTextEdits(edits: readonly TextEdit[]): readonly TextEdit[] {
@@ -58,7 +73,7 @@ function freezeTextEdits(edits: readonly TextEdit[]): readonly TextEdit[] {
 }
 
 function freezeChunkMetadata(metadata: readonly ChunkMetadata[]): readonly ChunkMetadata[] {
-  return Object.freeze(metadata.map((entry) => Object.freeze({ ...entry })));
+  return Object.freeze(metadata.map(copyChunkMetadata));
 }
 
 const freezeRow = (row: RowRef): RowRef => Object.freeze([...row] as const);

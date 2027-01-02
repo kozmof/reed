@@ -14,6 +14,7 @@ import { cellKey } from "../core/table-state.js";
 import { getText } from "../core/piece-table.js";
 import * as pieces from "../core/piece-table.js";
 import { TableFormatError } from "../core/cell-format.js";
+import * as tableEdits from "./table-edits.js";
 import * as edit from "./edit.js";
 import { cellPositionAt } from "./table-selection.js";
 import { DocumentActions } from "./actions.js";
@@ -254,6 +255,42 @@ describe("table-change", () => {
     expect(show(getText(store.getSnapshot().pieceTable, byteOffset(0), byteOffset(4)))).toBe(
       "Sb|c",
     );
+  });
+
+  it("batches cell replay only up to the last text edit when reading a grouped event", () => {
+    const store = open("a|b|c");
+    const taken = listen(store);
+    withTransaction(
+      store,
+      () => {
+        store.table.pasteCells(0, 0, [["long", "xx"]]);
+        store.dispatch(DocumentActions.insert(byteOffset(8), "!"));
+        store.table.pasteCells(0, 0, [["y", "z"]]);
+      },
+      { groupHistory: true },
+    );
+    taken();
+    const set = vi.spyOn(tableEdits, "setCells");
+    try {
+      for (const action of [DocumentActions.undo(), DocumentActions.redo()]) {
+        store.dispatch(action);
+        set.mockClear();
+        const changes = taken()[0]!.changes;
+        expect(changes).toHaveLength(5);
+        expect(changes[2]).toMatchObject({
+          type: "cell-edit",
+          column: 2,
+          start: 0,
+          end: action.type === "UNDO" ? 1 : 0,
+          text: action.type === "UNDO" ? "" : "!",
+        });
+        expect(set).toHaveBeenCalledTimes(1);
+        expect(set.mock.calls[0]![1]).toHaveLength(2);
+      }
+    } finally {
+      set.mockRestore();
+      store.dispose();
+    }
   });
 
   it("reports operations, and undo of them by name", () => {

@@ -205,8 +205,13 @@ export function tableColumnIndex(value: number): TableColumnIndex {
   return value;
 }
 
+/** Loading index i stores i + 1 as nextExpectedChunk in the checkpoint. */
+export function isValidChunkIndex(value: unknown): value is number {
+  return typeof value === "number" && isValidOffset(value) && value < Number.MAX_SAFE_INTEGER;
+}
+
 export function chunkIndex(value: number): ChunkIndex {
-  if (!isValidOffset(value)) throw new RangeError(`chunkIndex: invalid index ${value}`);
+  if (!isValidChunkIndex(value)) throw new RangeError(`chunkIndex: invalid index ${value}`);
   return value;
 }
 

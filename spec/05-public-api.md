@@ -27,7 +27,7 @@ Additional flat runtime exports:
 
 A store created with the `table` option also has a `table` property, whose functions edit rows, columns and cells (see [tables](12-tables.md#6-table-operations)).
 
-Table and chunk APIs accept plain numbers. Use `position.tableRowIndex`, `position.tableFileRowIndex`, `position.tableColumnIndex` and `position.chunkIndex` to validate nonnegative safe integers and let TypeScript catch swapped indices. `TableRowIndex` counts resident rows. `TableFileRowIndex` also counts unloaded rows. Table lookups and viewport results preserve these index types.
+Table and chunk APIs accept plain numbers. Use `position.tableRowIndex`, `position.tableFileRowIndex`, `position.tableColumnIndex` and `position.chunkIndex` to validate nonnegative safe integers and let TypeScript catch swapped indices. Chunk indices must be less than `Number.MAX_SAFE_INTEGER` so the next chunk number also fits in a safe integer. `TableRowIndex` counts resident rows. `TableFileRowIndex` also counts unloaded rows. Table lookups and viewport results preserve these index types.
 
 Not present in current codebase:
 

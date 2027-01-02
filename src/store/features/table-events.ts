@@ -3,7 +3,6 @@
 import { byteOffset, type ByteOffset } from "../../types/branded.js";
 import { isTextEditAction, type DocumentAction, type RemoteChange } from "../../types/actions.js";
 import type { DocumentState, HistoryChange, HistoryEntry } from "../../types/state.js";
-import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 import type {
   CellEditChange,
   CellPosition,
@@ -29,7 +28,7 @@ import {
 import { validateRange } from "./edit.js";
 import { residentOffset } from "./history-anchor.js";
 import { isTextChange, removedLength } from "./history-entry.js";
-import { replayTableEntry } from "./table-history.js";
+import { replayTableChanges } from "./table-history.js";
 import { cellPositionAt } from "./table-selection.js";
 
 /**
@@ -226,15 +225,16 @@ export function tableChanges(
       const entry = replayedEntry(prevState, nextState, direction);
       if (entry === null) break;
       const pending = direction > 0 ? entry.changes : [...entry.changes].reverse();
-      // Only text has positions, which are in the text that the changes before it left.
-      const replay = pending.length > 1 && pending.some(isTextChange);
+      // Only text needs a live byte position. Replay the preceding changes together
+      // so pastes stay batched and nothing after the last position needs replay.
       let state = prevState;
-      for (const change of pending) {
-        changes.push(historyChange(state, change, direction));
-        if (replay) {
-          const only: NonEmptyReadonlyArray<HistoryChange> = [change];
-          state = replayTableEntry(state, { ...entry, changes: only }, direction).state;
+      let applied = 0;
+      for (const [i, change] of pending.entries()) {
+        if (isTextChange(change) && applied < i) {
+          state = replayTableChanges(state, pending.slice(applied, i), direction);
+          applied = i;
         }
+        changes.push(historyChange(state, change, direction));
       }
       break;
     }

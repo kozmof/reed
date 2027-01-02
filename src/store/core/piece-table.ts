@@ -10,6 +10,7 @@ import { carryPieceIdentityIndex } from "./piece-identity-index.js";
 
 import type { PieceNode, PieceTableState, BufferReference } from "../../types/state.js";
 import {
+  isValidChunkIndex,
   byteOffset,
   byteLength,
   pieceID,
@@ -87,6 +88,7 @@ export function isChunkByteLengthValid(
   chunkIndex: number,
   byteLength: number,
 ): boolean {
+  if (!isValidChunkIndex(chunkIndex)) return false;
   const { chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
   const declared = chunkMetadata.get(chunkIndex);
   if (declared !== undefined) return byteLength === declared.byteLength;

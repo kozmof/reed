@@ -993,6 +993,34 @@ describe("Attentions and tables", () => {
     store.dispose();
   });
 
+  it("reads mixed table history events after a wide paste", () => {
+    const width = 2_000;
+    const store = createDocumentStoreWithEvents({
+      content: "a\u001f".repeat(width) + "b\n",
+      table: {},
+      reconcileMode: "none",
+    });
+    withTransaction(
+      store,
+      () => {
+        store.table.pasteCells(0, 0, [Array<string>(width).fill("xx")]);
+        store.dispatch(DocumentActions.insert(byteOffset(3 * width), "x"));
+      },
+      { groupHistory: true },
+    );
+    let count = 0;
+    store.addEventListener("table-change", (event) => {
+      count += event.changes.length;
+    });
+    const ms = bench(() => {
+      store.dispatch(DocumentActions.undo());
+      store.dispatch(DocumentActions.redo());
+    });
+    expect(count).toBe(2 * (width + 1));
+    assertPerf("mixed table history events after a wide paste", ms, 1_000);
+    store.dispose();
+  });
+
   it("takes remote text with a long history", () => {
     const rows = 2_000;
     const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });

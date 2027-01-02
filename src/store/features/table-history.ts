@@ -76,6 +76,19 @@ export function replayTableEntry(
 ): ReplayedEntry {
   const pending = direction > 0 ? entry.changes : [...entry.changes].reverse();
   const replayed: HistoryChange[] = [];
+  const next = replayTableChanges(state, pending, direction, replayed);
+  if (replayed.length === 0) return { state, entry: null };
+  if (direction < 0) replayed.reverse();
+  return { state: next, entry: Object.freeze({ ...entry, changes: Object.freeze(replayed) }) };
+}
+
+/** Apply changes in execution order, optionally collecting entries for the other stack. */
+export function replayTableChanges(
+  state: DocumentState,
+  pending: readonly HistoryChange[],
+  direction: 1 | -1,
+  replayed?: HistoryChange[],
+): DocumentState {
   let next = state;
   for (let i = 0; i < pending.length; ) {
     const change = pending[i]!;
@@ -99,9 +112,11 @@ export function replayTableEntry(
         ),
       );
       next = set.state;
-      set.changes.forEach((done, cell) => {
-        if (done !== null) replayed.push(batch[cell]!);
-      });
+      if (replayed) {
+        set.changes.forEach((done, cell) => {
+          if (done !== null) replayed.push(batch[cell]!);
+        });
+      }
       continue;
     }
     i++;
@@ -112,13 +127,11 @@ export function replayTableEntry(
       }
       const step = toggleOperation(next, change.id);
       next = step.state;
-      replayed.push(operationChange(change.id, step, direction, change.keptBytes));
+      replayed?.push(operationChange(change.id, step, direction, change.keptBytes));
     } else {
       next = replayCellText(next, change, direction);
-      replayed.push(change);
+      replayed?.push(change);
     }
   }
-  if (replayed.length === 0) return { state, entry: null };
-  if (direction < 0) replayed.reverse();
-  return { state: next, entry: Object.freeze({ ...entry, changes: Object.freeze(replayed) }) };
+  return next;
 }

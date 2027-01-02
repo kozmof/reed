@@ -1,4 +1,5 @@
 /** Coordinate single and batched fetches, deduplication, and cancellation. */
+import { isValidChunkIndex } from "../../types/branded.js";
 import type { DocumentStore } from "../../types/store.js";
 import type { ChunkLoader, ChunkManagerConfig } from "./chunk-manager.js";
 import type { PieceTableState } from "../../types/state.js";
@@ -59,8 +60,8 @@ export function createChunkRequests(
   }
 
   function getChunkIndexError(chunkIndex: number): string | null {
-    if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
-      return `Chunk index must be a non-negative integer: ${chunkIndex}`;
+    if (!isValidChunkIndex(chunkIndex)) {
+      return `Chunk index must be a non-negative integer below ${Number.MAX_SAFE_INTEGER}, got ${chunkIndex}`;
     }
 
     const totalChunkCount = getKnownTotalChunkCount();
