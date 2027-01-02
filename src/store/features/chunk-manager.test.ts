@@ -136,6 +136,37 @@ describe("ChunkManager.ensureLoaded", () => {
     manager.dispose();
   });
 
+  it("starts a directly requested chunk while its batch worker is busy", async () => {
+    const store = makeStore();
+    let finish!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const loadChunk = vi.fn(async (index: number) => {
+      if (index === 0) await slow;
+      return makeBytes(index === 0 ? "A" : "B");
+    });
+    const manager = createChunkManager(store, { loadChunk }, { maxConcurrentFetches: 1 });
+    const batch = manager.ensureLoadedMany([0, 1]);
+    try {
+      expect(loadChunk.mock.calls.map(([index]) => index)).toEqual([0]);
+      const direct = manager.ensureLoaded(1);
+      expect(manager.ensureLoaded(1)).toBe(direct);
+      await Promise.resolve();
+      expect(loadChunk.mock.calls.map(([index]) => index)).toEqual([0, 1]);
+      await direct;
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("B");
+      finish();
+      await batch;
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("AB");
+      expect(loadChunk).toHaveBeenCalledTimes(2);
+    } finally {
+      finish();
+      manager.dispose();
+      store.dispose();
+    }
+  });
+
   it("shares a request when the loader synchronously requests the same chunk", async () => {
     const store = makeStore();
     let nested: Promise<void> | undefined;
@@ -235,6 +266,37 @@ describe("ChunkManager.ensureLoaded", () => {
     expect(loader.loadChunk).not.toHaveBeenCalled();
     manager.dispose();
   });
+
+  it.each([
+    { layoutCount: 2, loaderCount: 3 },
+    { layoutCount: 3, loaderCount: 2 },
+  ])(
+    "checks both chunk counts before fetching ($layoutCount declared, $loaderCount in loader)",
+    async ({ layoutCount, loaderCount }) => {
+      const totalFileSize = CHUNK_SIZE * layoutCount;
+      const store = createDocumentStore({ chunked: true, totalFileSize });
+      const loader = {
+        ...makeLoader({ 1: "aaaabbbb", 2: "ccccdddd" }),
+        totalChunkCount: loaderCount,
+      };
+      const manager = createChunkManager(store, loader);
+      try {
+        store.dispatch(
+          DocumentActions.declareChunkMetadata(planFixedChunks(totalFileSize, CHUNK_SIZE)),
+        );
+        const error = "Chunk index 2 is out of range for 2 chunks";
+        await expect(manager.ensureLoaded(2)).rejects.toThrow(error);
+        await expect(manager.ensureLoadedMany([1, 2])).rejects.toThrow(error);
+        manager.prefetch(2);
+        expect(loader.loadChunk).not.toHaveBeenCalled();
+        await manager.ensureLoaded(1);
+        expect(loader.loadChunk).toHaveBeenCalledTimes(1);
+      } finally {
+        manager.dispose();
+        store.dispose();
+      }
+    },
+  );
 
   it("rejects immediately when the store is not configured for chunked mode", async () => {
     const store = createDocumentStore();

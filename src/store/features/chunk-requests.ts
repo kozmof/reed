@@ -48,20 +48,25 @@ export function createChunkRequests(
       : "ChunkManager requires a store in chunked mode (chunked: true)";
   }
 
+  // A layout can be declared after the manager starts. Check both bounds
+  // on each request, including when the loader describes a larger file.
   function getKnownTotalChunkCount(): number | undefined {
-    if (Number.isInteger(loader.totalChunkCount) && loader.totalChunkCount! >= 0) {
-      return loader.totalChunkCount;
+    const layoutCount = knownChunkCount(store.getSnapshot().pieceTable);
+    const loaderCount = loader.totalChunkCount;
+    if (loaderCount === undefined || !Number.isInteger(loaderCount) || loaderCount < 0) {
+      return layoutCount;
     }
-
-    return knownChunkCount(store.getSnapshot().pieceTable);
+    return layoutCount === undefined ? loaderCount : Math.min(layoutCount, loaderCount);
   }
 
-  function getChunkIndexError(chunkIndex: number): string | null {
+  function getChunkIndexError(
+    chunkIndex: number,
+    totalChunkCount: number | undefined,
+  ): string | null {
     if (!isValidChunkIndex(chunkIndex)) {
       return `Chunk index must be a non-negative integer below ${Number.MAX_SAFE_INTEGER}, got ${chunkIndex}`;
     }
 
-    const totalChunkCount = getKnownTotalChunkCount();
     if (totalChunkCount !== undefined && chunkIndex >= totalChunkCount) {
       return `Chunk index ${chunkIndex} is out of range for ${totalChunkCount} chunks`;
     }
@@ -122,7 +127,7 @@ export function createChunkRequests(
       return Promise.reject(new Error(chunkedModeError));
     }
 
-    const chunkIndexError = getChunkIndexError(chunkIndex);
+    const chunkIndexError = getChunkIndexError(chunkIndex, getKnownTotalChunkCount());
     if (chunkIndexError !== null) {
       return Promise.reject(new RangeError(chunkIndexError));
     }
@@ -138,9 +143,19 @@ export function createChunkRequests(
       return Promise.resolve();
     }
 
-    // De-duplicate concurrent requests.
     const existing = inFlight.get(chunkIndex);
-    if (existing !== undefined) return existing.promise;
+    if (existing) {
+      // Give synchronous cancellation a chance to discard queued work. If
+      // the batch worker is still busy, claim the shared load ourselves.
+      if (!existing.started) {
+        queueMicrotask(() => {
+          if (!existing.started && !existing.controller.signal.aborted) {
+            void doFetch(chunkIndex, existing);
+          }
+        });
+      }
+      return existing.promise;
+    }
 
     const load = registerLoad(chunkIndex);
     void doFetch(chunkIndex, load);
@@ -154,8 +169,9 @@ export function createChunkRequests(
     if (chunkedModeError !== null) return Promise.reject(new Error(chunkedModeError));
 
     const unique = [...new Set(chunkIndices)];
+    const totalChunkCount = getKnownTotalChunkCount();
     for (const chunkIndex of unique) {
-      const error = getChunkIndexError(chunkIndex);
+      const error = getChunkIndexError(chunkIndex, totalChunkCount);
       if (error !== null) return Promise.reject(new RangeError(error));
     }
 
@@ -257,7 +273,7 @@ export function createChunkRequests(
   function prefetch(chunkIndex: number): void {
     if (isDisposed()) return;
     if (getChunkedModeError() !== null) return;
-    if (getChunkIndexError(chunkIndex) !== null) return;
+    if (getChunkIndexError(chunkIndex, getKnownTotalChunkCount()) !== null) return;
     if (store.getSnapshot().pieceTable.chunkMap.has(chunkIndex)) return;
     if (inFlight.has(chunkIndex)) return;
     // Start prefetch without waiting and ignore its errors.

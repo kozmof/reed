@@ -17,7 +17,7 @@ import type { ReedLogger } from "../../types/state.js";
 import type { DocumentStore } from "../../types/store.js";
 import { createChunkEviction } from "./chunk-eviction.js";
 import { createChunkRequests, NO_FAILURES, type FetchedChunk } from "./chunk-requests.js";
-import { describeChunkGeometry, isChunkByteLengthValid } from "../core/piece-table.js";
+import { describeChunkGeometry, isChunkByteLengthValid } from "../core/chunk-layout.js";
 import { DocumentActions } from "./actions.js";
 import { tableChunkProblem } from "./table-rules.js";
 
@@ -42,9 +42,8 @@ export interface ChunkLoader {
 
   /**
    * Optional: total number of chunks in the file.
-   * Used by ChunkManager to validate chunk indices and bound LRU eviction.
-   * If omitted, ChunkManager takes the count from the declared layout, or treats
-   * the chunk count as unbounded.
+   * Requests must fit both this count and the store's declared layout.
+   * Without either bound, any valid chunk index is accepted.
    */
   readonly totalChunkCount?: number;
 }
@@ -117,6 +116,8 @@ export interface ChunkManager {
    * evicting. When the load finds a transaction open, left open by the caller
    * across the await, its eviction pass runs once that transaction closes.
    * Concurrent calls for the same index share a single in-flight fetch.
+   * A direct request can start a chunk queued in a busy batch. The "queue"
+   * strategy still serializes loader calls.
    * Rejects if the store is not configured for chunked mode.
    */
   ensureLoaded(chunkIndex: ChunkIndex): Promise<void>;
@@ -251,11 +252,11 @@ export function createChunkManager(
    * load and the retention check after dispatch reports a misleading error.
    */
   function checkLoadedBytes(chunkIndex: number, data: Uint8Array): void {
+    const { pieceTable } = store.getSnapshot();
+    if (isChunkByteLengthValid(pieceTable, chunkIndex, data.length)) return;
     if (data.length === 0) {
       throw new Error(`ChunkLoader returned empty data for chunk ${chunkIndex}`);
     }
-    const { pieceTable } = store.getSnapshot();
-    if (isChunkByteLengthValid(pieceTable, chunkIndex, data.length)) return;
     throw new Error(
       `ChunkLoader returned ${data.length} bytes for chunk ${chunkIndex}, which ` +
         `violates the declared file geometry (${describeChunkGeometry(pieceTable, chunkIndex)})`,

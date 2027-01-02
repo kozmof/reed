@@ -11,7 +11,8 @@ import {
 } from "../core/cell-format.js";
 import { contentDecoder, textEncoder, utf8ByteLength } from "../core/encoding.js";
 import { findLineAtPosition } from "../core/line-index-query.js";
-import { getBytes, isChunkByteLengthValid } from "../core/piece-table.js";
+import { isChunkByteLengthValid } from "../core/chunk-layout.js";
+import { getBytes } from "../core/piece-table.js";
 import {
   isResident,
   lastBlock,

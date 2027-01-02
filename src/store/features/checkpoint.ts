@@ -58,15 +58,12 @@ import { loadedLengthAtOrBelow } from "../core/chunk-anchor.js";
 import {
   declaredChunkOffsets,
   EMPTY_FILE_OFFSETS,
+  describeChunkGeometry,
+  isChunkByteLengthValid,
   knownChunkCount,
   planFixedChunks,
 } from "../core/chunk-layout.js";
-import {
-  describeChunkGeometry,
-  isChunkByteLengthValid,
-  pieceTableDelete,
-  pieceTableInsertPlaceholder,
-} from "../core/piece-table.js";
+import { pieceTableDelete, pieceTableInsertPlaceholder } from "../core/piece-table.js";
 import type { TableDocumentParts } from "../core/table-state.js";
 import { DocumentActions } from "./actions.js";
 import { declareChunkMetadata } from "./chunk-actions.js";

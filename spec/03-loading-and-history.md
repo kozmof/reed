@@ -21,7 +21,8 @@ Fully implemented:
 - Reducer handles `LOAD_CHUNK` (byte decode, first-load vs re-load, piece-table insertion, line-index update) and `EVICT_CHUNK` (range finding, add-piece overlap detection, tree pruning, line-index cleanup). `EVICT_CHUNKS` evicts among candidates until a loaded-chunk limit is met, choosing them by history cost in the same transition
 - `createChunkManager(store, loader, config)` runtime sits above the store and coordinates:
   - Async chunk loading via user-supplied `ChunkLoader`
-  - In-flight deduplication (concurrent `ensureLoaded` calls for the same chunk share one fetch)
+  - Checks each request against both the loader's `totalChunkCount` and the declared layout when available. If either excludes a chunk, the manager rejects the request before fetching. Prefetch silently skips that chunk
+  - Concurrent requests for the same chunk share one fetch. With parallel fetching, a direct `ensureLoaded` call can start a chunk queued behind a busy batch worker. The `"queue"` strategy still serializes loader calls
   - LRU eviction (`maxLoadedChunks` cap, and an optional `maxLoadedBytes` cap)
   - Chunk pinning via `setActiveChunks` to prevent hot-chunk eviction
   - Cooperative cancellation via `cancelPendingOutside` and the loader abort signal, including individual retries after a rejected batch

@@ -21,13 +21,7 @@ import { isValidChunkMetadata } from "../../types/actions.js";
 import type { ByteOffset, PieceID, ReadonlyUint8Array } from "../../types/branded.js";
 import { byteOffset, pieceID } from "../../types/branded.js";
 import { withUnloadedLineCounts, withState } from "../core/state.js";
-import {
-  describeChunkGeometry,
-  insertChunkPieceAt,
-  isChunkByteLengthValid,
-  getRawByte,
-  pieceTableDelete,
-} from "../core/piece-table.js";
+import { insertChunkPieceAt, getRawByte, pieceTableDelete } from "../core/piece-table.js";
 import { canonicalFormProblem, LF, TableFormatError } from "../core/cell-format.js";
 import { rebuildRows, type Rows } from "../core/row-rebuild.js";
 import {
@@ -46,7 +40,13 @@ import {
   putLoaded,
   removeLoaded,
 } from "../core/chunk-anchor.js";
-import { copyChunkMetadata, declaredChunkOffsets, knownChunkCount } from "../core/chunk-layout.js";
+import {
+  copyChunkMetadata,
+  declaredChunkOffsets,
+  describeChunkGeometry,
+  isChunkByteLengthValid,
+  knownChunkCount,
+} from "../core/chunk-layout.js";
 import { deriveUnloadedLineCounts } from "../core/file-lines.js";
 import {
   carrySelectionAcrossChunks,
@@ -331,8 +331,8 @@ function chunkLoadProblem(
   chunkIndex: number,
   byteLength: number,
 ): string | null {
-  if (byteLength === 0) return `chunk ${chunkIndex} is empty`;
   if (isChunkByteLengthValid(pieceTable, chunkIndex, byteLength)) return null;
+  if (byteLength === 0) return `chunk ${chunkIndex} is empty`;
   return (
     `chunk ${chunkIndex} has ${byteLength} bytes, which violates the declared file geometry ` +
     `(${describeChunkGeometry(pieceTable, chunkIndex)})`
@@ -432,7 +432,7 @@ export function loadChunks(
     // Copy from the raw bytes: copying through the read-only proxy reads every
     // byte through its get trap.
     const data = new Uint8Array(unwrapReadonlyUint8Array(chunk.data));
-    if (chunkLoadProblem(state.pieceTable, chunk.chunkIndex, data.length) !== null) return state;
+    if (!isChunkByteLengthValid(state.pieceTable, chunk.chunkIndex, data.length)) return state;
     if (table !== undefined) {
       const rows = tableRowsToLoad(state, chunk.chunkIndex, data);
       if ("problem" in rows) return state;

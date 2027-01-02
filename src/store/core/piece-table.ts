@@ -10,7 +10,6 @@ import { carryPieceIdentityIndex } from "./piece-identity-index.js";
 
 import type { PieceNode, PieceTableState, BufferReference } from "../../types/state.js";
 import {
-  isValidChunkIndex,
   byteOffset,
   byteLength,
   pieceID,
@@ -69,45 +68,6 @@ import { inOrderPieces } from "./piece-table-stream.js";
 export { getValueStream, inOrderPieces } from "./piece-table-stream.js";
 export { residentStartIsFileStart } from "./chunk-anchor.js";
 export type { DocumentChunk, StreamOptions } from "./piece-table-stream.js";
-
-// =============================================================================
-// Chunk Integrity
-// =============================================================================
-
-/**
- * Validate that a chunk's byte length is consistent with the declared file
- * geometry. A chunk with declared metadata must have the declared length. With
- * a declared layout, only a chunk in the layout is accepted. Without one, a
- * chunk with no metadata only has to fit in a known `totalFileSize`.
- *
- * Loading and checkpoint restore share this check, so every chunk that loads
- * also restores.
- */
-export function isChunkByteLengthValid(
-  pieceTable: Pick<PieceTableState, "chunkOffsets" | "totalFileSize" | "chunkMetadata">,
-  chunkIndex: number,
-  byteLength: number,
-): boolean {
-  if (!isValidChunkIndex(chunkIndex)) return false;
-  const { chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
-  const declared = chunkMetadata.get(chunkIndex);
-  if (declared !== undefined) return byteLength === declared.byteLength;
-  return chunkOffsets === null && (totalFileSize === 0 || byteLength <= totalFileSize);
-}
-
-/** The declared geometry `isChunkByteLengthValid` checks a chunk against, for messages. */
-export function describeChunkGeometry(
-  pieceTable: Parameters<typeof isChunkByteLengthValid>[0],
-  chunkIndex: number,
-): string {
-  const { chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
-  const declared = chunkMetadata.get(chunkIndex);
-  return [
-    ...(chunkOffsets !== null ? [`declared chunks=${chunkOffsets.length - 1}`] : []),
-    ...(declared !== undefined ? [`declared byteLength=${declared.byteLength}`] : []),
-    ...(totalFileSize > 0 ? [`totalFileSize=${totalFileSize}`] : []),
-  ].join(", ");
-}
 
 // =============================================================================
 // In-Order Traversal Helpers

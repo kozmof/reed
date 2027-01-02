@@ -138,6 +138,7 @@ export function createStreamingDocumentLoader(
   // Validate that metadata describes the contiguous chunk set {0..totalChunks-1}
   // exactly once each and that every value is usable by the chunk runtime.
   const seenChunkIndexes = new Set<number>();
+  let declaredBytes = 0;
   for (const m of metadata) {
     if (!isValidChunkMetadata(m) || m.byteLength === 0) {
       throw new RangeError(
@@ -157,6 +158,7 @@ export function createStreamingDocumentLoader(
       );
     }
     seenChunkIndexes.add(m.chunkIndex);
+    declaredBytes += m.byteLength;
   }
 
   if (loader.totalChunkCount !== undefined && loader.totalChunkCount !== totalChunks) {
@@ -172,7 +174,6 @@ export function createStreamingDocumentLoader(
   const problem = chunkDeclarationRejection(state, declaration);
   if (problem !== null) throw new RangeError(`createStreamingDocumentLoader: ${problem}`);
   const { totalFileSize } = state.pieceTable;
-  const declaredBytes = metadata.reduce((sum, { byteLength }) => sum + byteLength, 0);
   if (totalFileSize > 0 && declaredBytes !== totalFileSize) {
     throw new RangeError(
       `createStreamingDocumentLoader: metadata adds up to ${declaredBytes} bytes but ` +

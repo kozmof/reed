@@ -143,6 +143,8 @@ describe("Branded Types", () => {
     it("should increment line number", () => {
       const line = lineNumber(5);
       expect(nextLine(line)).toBe(6);
+      expect(nextLine(lineNumber(Number.MAX_SAFE_INTEGER - 1))).toBe(Number.MAX_SAFE_INTEGER);
+      expect(() => nextLine(lineNumber(Number.MAX_SAFE_INTEGER))).toThrow(RangeError);
     });
 
     it("should decrement line number", () => {

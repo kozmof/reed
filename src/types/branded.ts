@@ -355,11 +355,10 @@ export function diffCharOffset(a: CharOffset, b: CharOffset): number {
 }
 
 /**
- * Increment a LineNumber.
- * Preserves the brand type.
+ * Increment a LineNumber. Throws RangeError if the result exceeds the safe integer range.
  */
 export function nextLine(line: LineNumber): LineNumber {
-  return (line + 1) as LineNumber;
+  return lineNumber(line + 1);
 }
 
 /**
