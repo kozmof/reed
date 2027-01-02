@@ -60,6 +60,7 @@ import {
   cellKey,
   countFirstRowCells,
   createTableState,
+  DEFAULT_MAX_COLUMNS,
   fileColumnList,
   fileRowsOfChunk,
   findRowPlace,
@@ -235,18 +236,24 @@ export class TableReader {
   readonly #source: Record<string, unknown>;
   readonly #budget: RestoreBudget;
   readonly #fileColumns: number | null;
+  readonly #maxColumns: number;
   readonly #operations = new Map<string, OpenOperation>();
   readonly #columns: readonly TableColumn[];
   readonly #layouts = new Map<number, readonly TableColumn[]>();
   readonly #built = new Map<number, Rows>();
 
-  constructor(raw: unknown, budget: RestoreBudget) {
+  constructor(raw: unknown, budget: RestoreBudget, storeMaxColumns?: number) {
     this.#budget = budget;
     this.#source = readObject(raw, "table");
     const { fileColumns } = this.#source;
     this.#fileColumns = fileColumns === null ? null : readCount(fileColumns, "table.fileColumns");
     this.#readOperations();
-    this.#columns = this.#readColumns();
+    const columns = readArray(this.#source.columns, "table.columns", this.#budget);
+    // Standalone checkpoint reads keep accepting existing wide tables. A live
+    // store supplies its limit before we allocate records or rebuild chunks.
+    this.#maxColumns = storeMaxColumns ?? Math.max(DEFAULT_MAX_COLUMNS, columns.length);
+    assertResourceLimit(columns.length, this.#maxColumns, "table.columns");
+    this.#columns = this.#readColumns(columns);
     this.#readLayouts();
   }
 
@@ -290,31 +297,29 @@ export class TableReader {
     return operations;
   }
 
-  #readColumns(): readonly TableColumn[] {
+  #readColumns(raw: readonly unknown[]): readonly TableColumn[] {
     let fileColumns = 0;
-    const columns = readArray(this.#source.columns, "table.columns", this.#budget).map(
-      (value, i) => {
-        const what = `table.columns[${i}]`;
-        const tuple = readArray(value, what, this.#budget);
-        const ref = readColumnRef(tuple[0], `${what}[0]`, this.#budget);
-        const text = readCellText(tuple[1], `${what}[1]`, this.#budget);
-        if (typeof ref === "number") {
-          if (ref !== fileColumns++ || text !== "") {
-            fail("MALFORMED", `${what} is not column ${fileColumns - 1} of the file`);
-          }
-        } else {
-          const operation = this.#operation(ref[0], "inserts columns", `${what}[0]`);
-          if (ref[1] !== operation.columns.length) {
-            fail("MALFORMED", `${what} is out of order among the columns of ${ref[0]}`);
-          }
-          operation.columns.push(ref);
+    const columns = raw.map((value, i) => {
+      const what = `table.columns[${i}]`;
+      const tuple = readArray(value, what, this.#budget);
+      const ref = readColumnRef(tuple[0], `${what}[0]`, this.#budget);
+      const text = readCellText(tuple[1], `${what}[1]`, this.#budget);
+      if (typeof ref === "number") {
+        if (ref !== fileColumns++ || text !== "") {
+          fail("MALFORMED", `${what} is not column ${fileColumns - 1} of the file`);
         }
-        const deletedBy = this.#readDeletedBy(tuple[2], "deletes columns", `${what}[2]`);
-        for (const { columns: deleted } of deletedBy) deleted.push(ref);
-        const ids = Object.freeze(deletedBy.map(({ id }) => id));
-        return Object.freeze({ ref, value: text, deletedBy: ids });
-      },
-    );
+      } else {
+        const operation = this.#operation(ref[0], "inserts columns", `${what}[0]`);
+        if (ref[1] !== operation.columns.length) {
+          fail("MALFORMED", `${what} is out of order among the columns of ${ref[0]}`);
+        }
+        operation.columns.push(ref);
+      }
+      const deletedBy = this.#readDeletedBy(tuple[2], "deletes columns", `${what}[2]`);
+      for (const { columns: deleted } of deletedBy) deleted.push(ref);
+      const ids = Object.freeze(deletedBy.map(({ id }) => id));
+      return Object.freeze({ ref, value: text, deletedBy: ids });
+    });
     if (fileColumns !== (this.#fileColumns ?? 0)) {
       fail("MALFORMED", `table.columns has ${fileColumns} columns of the file`);
     }
@@ -400,8 +405,7 @@ export class TableReader {
     }
     const visible = { operations };
     let table: TableState = {
-      ...createTableState(this.#fileColumns, fileRows),
-      columns: this.#columns,
+      ...createTableState(this.#fileColumns, fileRows, this.#maxColumns, this.#columns),
       visibleColumns: Object.freeze(
         this.#columns.filter(({ ref, deletedBy }) => isVisible(visible, ref, deletedBy)),
       ),

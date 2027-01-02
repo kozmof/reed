@@ -87,6 +87,41 @@ describe("Event Emitter", () => {
       expect(newHandler).toHaveBeenCalledTimes(1);
     });
 
+    it("delivers once for duplicate handlers and expires both handles on removal", () => {
+      const emitter = createEventEmitter();
+      const saved = vi.fn();
+      const first = emitter.addEventListener("save", saved);
+      const second = emitter.addEventListener("save", saved);
+      const event = createSaveEvent(createInitialState());
+      emitter.emit("save", event);
+      expect(saved).toHaveBeenCalledTimes(1);
+      second();
+      emitter.emit("save", event);
+      expect(saved).toHaveBeenCalledTimes(1);
+      emitter.addEventListener("save", saved);
+      first();
+      emitter.emit("save", event);
+      expect(saved).toHaveBeenCalledTimes(2);
+    });
+
+    it("ignores an old unsubscribe after explicit removal and re-registration in a live group", () => {
+      const emitter = createEventEmitter();
+      const saved = vi.fn();
+      const other = vi.fn();
+      const unsubscribe = emitter.addEventListener("save", saved);
+      emitter.addEventListener("save", other);
+      emitter.removeEventListener("save", saved);
+      const current = emitter.addEventListener("save", saved);
+      unsubscribe();
+      const event = createSaveEvent(createInitialState());
+      emitter.emit("save", event);
+      expect(saved).toHaveBeenCalledTimes(1);
+      current();
+      emitter.emit("save", event);
+      expect(saved).toHaveBeenCalledTimes(1);
+      expect(other).toHaveBeenCalledTimes(2);
+    });
+
     it("should make unsubscribe idempotent across re-registration", () => {
       const emitter = createEventEmitter();
       const handler = vi.fn();

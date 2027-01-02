@@ -1113,6 +1113,7 @@ function declareFixedChunks(
 export function restoreCheckpoint(
   checkpoint: unknown,
   options: CheckpointRestoreOptions = {},
+  storeMaxColumns?: number,
 ): DocumentState<"eager"> {
   const limits = normalizeRestoreOptions(options);
   const budget = createRestoreBudget(limits);
@@ -1138,7 +1139,7 @@ export function restoreCheckpoint(
   const reader =
     migrated.table === undefined || version < CHECKPOINT_VERSION
       ? null
-      : new TableReader(migrated.table, budget);
+      : new TableReader(migrated.table, budget, storeMaxColumns);
   const pieces = restorePieceTable(migrated.pieceTable, reader, budget);
   const lineIndex = restoreLineIndex(migrated.lineIndex, pieces.pieceTable, revision, budget);
   const { pieceTable, table } = reader?.finish(pieces.pieceTable, lineIndex) ?? pieces;

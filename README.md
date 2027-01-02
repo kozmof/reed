@@ -387,6 +387,8 @@ for await (const bytes of exportTable(sheet.getSnapshot(), "csv")) {
 }
 ```
 
+By default a table store retains up to 65,536 columns, including those hidden by deletion or undo. Set `table: { maxColumns: 1024 }` to choose a different limit. Pass the option again when opening a checkpoint.
+
 For a large file, pass a loader that uses `plan.transform` to `createStreamingDocumentLoader`. Column changes also reach the chunks that are not loaded yet. See [spec/12-tables.md](spec/12-tables.md).
 
 ## Saving and restoring state

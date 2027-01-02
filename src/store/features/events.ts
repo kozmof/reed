@@ -464,7 +464,9 @@ export interface ProbedEventEmitter {
 
 /** Create an emitter as `createEventEmitter` does, with a listener check. */
 export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): ProbedEventEmitter {
-  const handlers = new Map<string, Set<EventHandler<AnyDocumentEvent>>>();
+  type Handler = EventHandler<AnyDocumentEvent>;
+  // One delivery per handler. Removing and re-adding it starts a new registration.
+  const handlers = new Map<string, Map<Handler, symbol>>();
   type QueuedEvent = {
     [K in keyof DocumentEventMap]: { readonly type: K; readonly event: DocumentEventMap[K] };
   }[keyof DocumentEventMap];
@@ -493,7 +495,7 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
         const typeHandlers = handlers.get(queued.type);
         if (typeHandlers) {
           // Snapshot handlers to guarantee stable delivery under subscribe/unsubscribe churn.
-          const handlersSnapshot = Array.from(typeHandlers);
+          const handlersSnapshot = Array.from(typeHandlers.keys());
           for (const handler of handlersSnapshot) {
             try {
               handler(queued.event);
@@ -516,21 +518,15 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
     ): Unsubscribe {
       let typeHandlers = handlers.get(type);
       if (!typeHandlers) {
-        typeHandlers = new Set();
+        typeHandlers = new Map();
         handlers.set(type, typeHandlers);
       }
-      typeHandlers.add(handler as EventHandler<AnyDocumentEvent>);
-
-      let active = true;
+      const key = handler as Handler;
+      const registration = typeHandlers.get(key) ?? Symbol();
+      typeHandlers.set(key, registration);
       return () => {
-        if (!active) return;
-        active = false;
-        typeHandlers.delete(handler as EventHandler<AnyDocumentEvent>);
-        // A stale unsubscribe may outlive removeAllListeners() and a later
-        // registration for the same event type. Only remove the map entry when
-        // it still points at the Set this subscription originally joined.
-        if (typeHandlers.size === 0 && handlers.get(type) === typeHandlers) {
-          handlers.delete(type);
+        if (handlers.get(type)?.get(key) === registration) {
+          emitter.removeEventListener(type, handler);
         }
       };
     },
@@ -541,7 +537,7 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
     ): void {
       const typeHandlers = handlers.get(type);
       if (typeHandlers) {
-        typeHandlers.delete(handler as EventHandler<AnyDocumentEvent>);
+        typeHandlers.delete(handler as Handler);
         if (typeHandlers.size === 0) {
           handlers.delete(type);
         }
@@ -557,11 +553,7 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
       handlers.clear();
     },
   };
-  // Emptied Sets leave the map, but checking sizes does not rely on it.
-  const hasListeners = (): boolean => {
-    for (const typeHandlers of handlers.values()) if (typeHandlers.size > 0) return true;
-    return false;
-  };
+  const hasListeners = (): boolean => handlers.size > 0;
   return { emitter, hasListeners };
 }
 

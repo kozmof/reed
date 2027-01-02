@@ -13,8 +13,8 @@ import { pstackFromArray } from "../../types/state.js";
 import type { TableConfig } from "../../types/table.js";
 import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { withState } from "../core/state.js";
-import { countFirstRowCells, createTableState } from "../core/table-state.js";
-import { fail } from "./checkpoint-read.js";
+import { countFirstRowCells, createTableState, DEFAULT_MAX_COLUMNS } from "../core/table-state.js";
+import { assertResourceLimit, fail } from "./checkpoint-read.js";
 import { tableTextProblem } from "./checkpoint-table.js";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint.js";
 import { chunkHoldReason } from "./chunk-actions.js";
@@ -34,7 +34,8 @@ export function openRestoredState(
   table: TableConfig | undefined,
 ): DocumentState {
   if (table === undefined) return state.table === undefined ? state : withoutTable(state);
-  const opened = state.table === undefined ? asTable(state) : state;
+  const opened =
+    state.table === undefined ? asTable(state, table.maxColumns ?? DEFAULT_MAX_COLUMNS) : state;
   if (table.validateOnLoad === "eager") {
     const problem = tableTextProblem(opened);
     if (problem !== null) fail("MALFORMED", problem);
@@ -43,27 +44,31 @@ export function openRestoredState(
 }
 
 /** Open a document that was not a table as one. */
-function asTable(state: DocumentState<"eager">): DocumentState {
+function asTable(state: DocumentState<"eager">, maxColumns: number): DocumentState {
   if (state.metadata.normalizeInsertedLineEndings) {
     fail("MALFORMED", "table cannot be combined with normalizeInsertedLineEndings");
   }
-  return state.pieceTable.chunked ? chunksAsTable(state) : textAsTable(state);
+  return state.pieceTable.chunked
+    ? chunksAsTable(state, maxColumns)
+    : textAsTable(state, maxColumns);
 }
 
-function textAsTable(state: DocumentState<"eager">): DocumentState {
+function textAsTable(state: DocumentState<"eager">, maxColumns: number): DocumentState {
   // Rows are named by their place in the file, so the text as it is becomes the file.
   const flat = restoreCheckpoint(createCheckpoint(state, { mode: "normalized" }));
   const bytes = unwrapReadonlyUint8Array(flat.pieceTable.originalBuffer);
   const rows = flat.lineIndex.lineCount - 1;
   const problem = bytes.length === 0 ? null : rowCountProblem(0, bytes, rows);
   if (problem !== null) fail("MALFORMED", `the text is not a table: ${problem}`);
+  const columns = countFirstRowCells(bytes);
+  assertResourceLimit(columns, maxColumns, "table.columns");
   return withState(flat, {
     pieceTable: { ...flat.pieceTable, rowAligned: true },
-    table: createTableState(countFirstRowCells(bytes), rows),
+    table: createTableState(columns, rows, maxColumns),
   });
 }
 
-function chunksAsTable(state: DocumentState): DocumentState {
+function chunksAsTable(state: DocumentState, maxColumns: number): DocumentState {
   const { pieceTable } = state;
   const { chunkMap, chunkMetadata, chunkOffsets, totalFileSize, totalLength } = pieceTable;
   const undeclared = "a table needs every chunk declared";
@@ -82,6 +87,7 @@ function chunksAsTable(state: DocumentState): DocumentState {
       loaded += data.length;
     }
     if (columns === null) fail("MALFORMED", "a table needs a loaded chunk to count its columns");
+    assertResourceLimit(columns, maxColumns, "table.columns");
     const problem =
       chunkOffsets === null ? undeclared : tableDeclarationProblem(chunkMetadata.values(), columns);
     if (problem !== null) fail("MALFORMED", problem);
@@ -94,7 +100,7 @@ function chunksAsTable(state: DocumentState): DocumentState {
   }
   return withState(state, {
     ...withRowAligned(state, true),
-    table: createTableState(columns, 0),
+    table: createTableState(columns, 0, maxColumns),
   });
 }
 

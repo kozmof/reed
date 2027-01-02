@@ -60,6 +60,9 @@ Returns `ReconcilableDocumentStore` with:
 - `emergencyReset()`
 - `dispose()`
 
+Each `subscribe` call has its own place in notification order. Its unsubscribe function
+removes only that registration, even when several calls use the same listener.
+
 Close any open transaction before awaiting `whenReconciled()`. For synchronous reads
 of provisional edits, use `getEagerSnapshot()`. Disposal rejects pending requests.
 
@@ -69,6 +72,7 @@ same effect as omitting it.
 Supported config fields (`DocumentStoreConfig`):
 
 - `content`
+- `table` — enables [table editing](12-tables.md#5-table-stores) with optional `maxColumns` and `validateOnLoad`
 - `logger` — optional diagnostics sink. Without a store logger, callback failures are reported through `console.error`. The store warns through it when `EVICT_CHUNKS`, which ChunkManager sends, discards undo or redo history, after the eviction commits. Outside a transaction it warns immediately. Inside a transaction it waits for the outermost commit. Rollback discards the warning. It also warns when it refuses a `LOAD_CHUNK`, `LOAD_CHUNKS` or `DECLARE_CHUNK_METADATA`, at once even inside a transaction. Without it, a refused action gives no warning, and the store gives the warning for an eviction a ChunkManager dispatched to that manager's `logger`, if it has one
 - `historyLimit` — maximum undo entries (default 1000). `0` records no history
 - `historyMaxBytes` — maximum estimated size of the undo history in bytes, none by default (see [history limits](03-loading-and-history.md#32-history-limits))
@@ -91,6 +95,10 @@ Wraps the base store and adds:
 - `addEventListener(type, handler)`
 - `removeEventListener(type, handler)`
 - `events` emitter handle, a `StoreEventEmitter` (see [3.2](#32-event-origin))
+
+Registering the same handler for the same event type twice gives one delivery.
+Either unsubscribe function removes that registration. After removal, registering
+the handler again gives it a new lifetime. Earlier unsubscribe functions have no effect.
 
 ### 2.3 `store.createDocumentStoreFromCheckpoint(checkpoint, config?, restoreOptions?)`
 

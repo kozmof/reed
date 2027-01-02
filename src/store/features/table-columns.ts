@@ -34,7 +34,7 @@ import {
 } from "../core/table-state.js";
 import { replaceChunkBytes, uneditedRange } from "./chunk-actions.js";
 import { StaleHistoryChangeError } from "./edit.js";
-import { assertCellText } from "./table-rules.js";
+import { assertCellText, assertColumnInsertion } from "./table-rules.js";
 import { HiddenEditor } from "./table-hidden.js";
 import { type CellTextEdit, NO_BYTES, RowMarks, editCells } from "./table-text.js";
 import {
@@ -45,7 +45,6 @@ import {
   startCell,
   fileRowsReader,
   addOperation,
-  assertCount,
 } from "./table-operation.js";
 
 /** Columns that go away and columns that come between two that stay. */
@@ -271,7 +270,7 @@ function rebuildChunks(
 export function insertColumns(state: DocumentState, change: ColumnInsertChange): TableDocument {
   const table = tableOf(state);
   const { id, before, count, value = "" } = change;
-  assertCount(count, "the number of columns to insert");
+  assertColumnInsertion(table, count);
   assertCellText(value);
   if (table.fileColumns === null) {
     throw new RangeError("a table needs its chunks declared before its columns change");

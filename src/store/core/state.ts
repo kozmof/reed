@@ -88,7 +88,19 @@ export function assertValidTableConfig(table: unknown): void {
   if (typeof table !== "object" || table === null) {
     throw new TypeError(`table must be an object: ${String(table)}`);
   }
-  const { validateOnLoad } = table as { validateOnLoad?: unknown };
+  const { validateOnLoad, maxColumns } = table as {
+    validateOnLoad?: unknown;
+    maxColumns?: unknown;
+  };
+  if (
+    maxColumns !== undefined &&
+    (typeof maxColumns !== "number" ||
+      !Number.isInteger(maxColumns) ||
+      maxColumns < 1 ||
+      maxColumns > 0xffff_ffff)
+  ) {
+    throw new RangeError("table.maxColumns must be an integer between 1 and 4294967295");
+  }
   if (validateOnLoad !== undefined && validateOnLoad !== "lazy" && validateOnLoad !== "eager") {
     throw new Error(`table.validateOnLoad must be 'lazy' or 'eager': ${String(validateOnLoad)}`);
   }
@@ -780,6 +792,7 @@ export function createInitialState(config: DocumentStoreConfig = {}): DocumentSt
         lineIndex.lineCount - 1,
         config.chunked === true && (config.totalFileSize ?? DEFAULT_CONFIG.totalFileSize) > 0,
         table.validateOnLoad === "eager",
+        table.maxColumns,
       ),
     }),
   });
@@ -791,8 +804,9 @@ function createTableFromBytes(
   rows: number,
   chunked: boolean,
   validate: boolean,
+  maxColumns: number | undefined,
 ) {
-  if (chunked) return createTableState(null, 0);
+  if (chunked) return createTableState(null, 0, maxColumns);
   if (bytes.length > 0 && bytes[bytes.length - 1] !== LF) {
     throw new TableFormatError("the content of a table must end with LF");
   }
@@ -803,7 +817,7 @@ function createTableFromBytes(
   if (found !== null) {
     throw new TableFormatError(`row ${found.row} is not valid: ${found.problem}`);
   }
-  return createTableState(columns, rows);
+  return createTableState(columns, rows, maxColumns);
 }
 
 /**

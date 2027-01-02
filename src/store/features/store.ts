@@ -43,6 +43,7 @@ import { withEvents } from "./event-store.js";
 import { createStoreListeners } from "./store-listeners.js";
 import { createTableApi } from "./table-api.js";
 import { openRestoredState } from "./table-restore.js";
+import { DEFAULT_MAX_COLUMNS } from "../core/table-state.js";
 import { chunkFormatProblem } from "./chunk-actions.js";
 import { createReconciliationScheduler } from "./reconciliation-scheduler.js";
 
@@ -672,7 +673,12 @@ function restoreStoreCore(
   assertValidHistoryMaxBytes(config.historyMaxBytes);
   assertValidTableConfig(config.table);
   assertRuntimeOnlyConfig(config);
-  const restored = openRestoredState(restoreCheckpoint(checkpoint, restoreOptions), config.table);
+  const maxColumns =
+    config.table === undefined ? undefined : (config.table.maxColumns ?? DEFAULT_MAX_COLUMNS);
+  const restored = openRestoredState(
+    restoreCheckpoint(checkpoint, restoreOptions, maxColumns),
+    config.table,
+  );
   const { historyEvictionPolicy: evictionPolicy, historyMaxBytes: maxBytes } = config;
   const state =
     evictionPolicy === undefined && maxBytes === undefined

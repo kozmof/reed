@@ -6,6 +6,7 @@
  * that is not a table pays one comparison per edit.
  */
 
+import type { TableState } from "../../types/table.js";
 import type { ChunkMetadata, DocumentState } from "../../types/state.js";
 import { byteOffset } from "../../types/branded.js";
 import {
@@ -19,6 +20,19 @@ import {
   US,
 } from "../core/cell-format.js";
 import { getBytes, getRawByte } from "../core/piece-table.js";
+import { assertColumnCapacity } from "../core/table-state.js";
+
+export function assertCount(count: number, what: string): void {
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new RangeError(`${what} must be a positive integer: ${count}`);
+  }
+}
+
+/** Both the convenience API and direct actions must respect the same allocation limit. */
+export function assertColumnInsertion(table: TableState, count: number): void {
+  assertCount(count, "the number of columns to insert");
+  assertColumnCapacity(table.maxColumns, table.columns.length, count);
+}
 
 export function assertCellText(text: string): void {
   if (!isEncodedCell(text)) {
@@ -85,10 +99,14 @@ export function assertCellEdit(
 export function tableDeclarationProblem(
   entries: Iterable<ChunkMetadata>,
   columns: number | undefined,
+  maxColumns?: number,
 ): string | null {
   if (columns === undefined) return "a table needs its number of columns";
   if (!Number.isSafeInteger(columns) || columns < 1) {
     return `columns must be a positive integer: ${columns}`;
+  }
+  if (maxColumns !== undefined && columns > maxColumns) {
+    return `Table exceeds table.maxColumns (${maxColumns})`;
   }
   for (const { chunkIndex, lineCount, byteLength } of entries) {
     if (lineCount === undefined || lineCount < 1) {

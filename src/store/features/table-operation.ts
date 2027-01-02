@@ -74,12 +74,6 @@ export function addOperation(
   return next;
 }
 
-export function assertCount(count: number, what: string): void {
-  if (!Number.isSafeInteger(count) || count < 1) {
-    throw new RangeError(`${what} must be a positive integer: ${count}`);
-  }
-}
-
 export const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;

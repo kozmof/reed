@@ -14,7 +14,7 @@ import { cellKey } from "../core/table-state.js";
 import { getText } from "../core/piece-table.js";
 import * as pieces from "../core/piece-table.js";
 import { TableFormatError } from "../core/cell-format.js";
-import * as tableEdits from "./table-edits.js";
+import * as tableCells from "./table-cells.js";
 import * as edit from "./edit.js";
 import { cellPositionAt } from "./table-selection.js";
 import { DocumentActions } from "./actions.js";
@@ -270,7 +270,7 @@ describe("table-change", () => {
       { groupHistory: true },
     );
     taken();
-    const set = vi.spyOn(tableEdits, "setCells");
+    const set = vi.spyOn(tableCells, "setCells");
     try {
       for (const action of [DocumentActions.undo(), DocumentActions.redo()]) {
         store.dispatch(action);

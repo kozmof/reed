@@ -78,6 +78,29 @@ function chunkedTable() {
   return store;
 }
 
+it("applies the new store's column limit to saved and converted tables", () => {
+  const store = createDocumentStore({ ...CONFIG, content: toText("a"), table: { maxColumns: 2 } });
+  store.table.insertColumn(1);
+  store.table.deleteColumn(1);
+  const saved = save(store);
+  const small = { table: { maxColumns: 1 } };
+  const plain = save(createDocumentStore({ ...CONFIG, content: toText("a|b") }));
+  const chunks = createDocumentStore(CHUNK_CONFIG);
+  chunks.dispatch(DocumentActions.declareChunkMetadata(METADATA));
+  load(chunks, 0);
+  for (const checkpoint of [saved, plain, save(chunks)]) {
+    expect(failure(() => createDocumentStoreFromCheckpoint(checkpoint, small)).code).toBe(
+      "RESOURCE_LIMIT",
+    );
+  }
+  const reopened = createDocumentStoreWithEventsFromCheckpoint(saved, {
+    reconcileMode: "none",
+    table: { maxColumns: 3 },
+  });
+  reopened.table.insertColumn(0);
+  expect(() => reopened.table.insertColumn(0)).toThrow(/maxColumns/);
+});
+
 function failure(run: () => unknown): { code: CheckpointErrorCode; message: string } {
   try {
     run();

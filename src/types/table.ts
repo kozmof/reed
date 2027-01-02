@@ -18,6 +18,12 @@ import type {
 /** Options of a store that edits a table. */
 export interface TableConfig {
   /**
+   * Maximum columns retained by this store, including hidden columns (default 65,536).
+   * Deleting a column preserves its reference and does not free a slot.
+   * Choose a positive integer up to 2^32 - 1. Pass it again when reopening a checkpoint.
+   */
+  readonly maxColumns?: number;
+  /**
    * When to check that loaded text is in the canonical form (default: `"lazy"`).
    *
    * `"lazy"` checks a row on cell reads, cell assignments and row deletion.
@@ -123,6 +129,8 @@ export interface ChunkColumns {
  * `table` always holds one.
  */
 export interface TableState {
+  /** Limit on columns, including those hidden by deletion or undo. */
+  readonly maxColumns: number;
   /** Columns of the file, or null until a chunked document declares them. */
   readonly fileColumns: number | null;
   /** Rows of the file, for a document that does not load in chunks. Else 0. */

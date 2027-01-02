@@ -13,7 +13,7 @@ Reed can convert CSV and TSV files into a form where each line is a row, load th
 | Table record in the state     | `src/types/table.ts`, `src/store/core/table-state.ts`                                                                                                                                                           |
 | Checks on edits and chunks    | `src/store/features/table-rules.ts`                                                                                                                                                                             |
 | Structural edits              | `src/store/features/table-changes.ts` dispatches operations to `table-rows.ts` and `table-columns.ts`. Both use `table-operation.ts` and `table-hidden.ts`                                                      |
-| Table edits and undo          | `src/store/features/table-api.ts`, `src/store/features/table-edits.ts`, `src/store/features/table-text.ts` and `src/store/features/table-history.ts`                                                            |
+| Table edits and undo          | `src/store/features/table-api.ts`, `table-edits.ts`, `table-cells.ts`, `table-text.ts` and `table-history.ts`                                                                                                   |
 | Columns of loaded chunks      | `src/store/core/row-rebuild.ts`                                                                                                                                                                                 |
 | Names of rows and columns     | `src/store/core/table-query.ts`                                                                                                                                                                                 |
 | Events                        | `src/store/features/table-events.ts`                                                                                                                                                                            |
@@ -114,6 +114,12 @@ The first read of a row scans it for delimiters. The result is kept in a `WeakMa
 
 Pass `table: {}` to a function that creates a store to edit the document as a table. The option is off by default, and stores without it work as before.
 
+`table.maxColumns` limits the number of column records the store retains. It defaults to 65,536 and accepts an integer from 1 through 4,294,967,295. Deleting a column or undoing its insertion hides it and keeps its reference. Both visible and hidden columns count. Undo and redo reuse existing records.
+
+The store checks the initial width and each insertion before allocating column records. Excess width raises `RangeError` for initial content and edits, rejects the whole edit action, and follows the normal warning path for a refused chunk declaration. To check the input while planning a file, set the planner's separate `maxColumns` option too.
+
+Column metadata takes O(C) space for C retained columns. Inserting K columns into R resident rows can add O(R × K × (B + 1)) bytes of text for a default value of B encoded bytes. The column limit alone cannot bound that cost. Choose the limit with the row count and default values in mind.
+
 - `content` must end with LF, or be empty. It cannot hold a CR. The first row sets the number of columns
 - With `chunked: true`, pass `totalFileSize`. Declare every chunk with its line count, and the number of columns, in one `DECLARE_CHUNK_METADATA` before the first load. Each chunk needs at least `lineCount × columns` bytes for its delimiters and line endings, even if every cell is empty. The same check applies when restoring a checkpoint. `createStreamingDocumentLoader` does this when its config has `columns`
 - With `chunked: true` and a `totalFileSize` of 0, the table is an empty file. It has no chunks and no columns, and needs no declaration. `setViewport` of a loader still throws a `RangeError`, since there is no chunk to show
@@ -125,6 +131,8 @@ Pass `table: {}` to a function that creates a store to edit the document as a ta
 ### 5.1 Checkpoints
 
 The option is not saved. Pass `table` again to `createDocumentStoreFromCheckpoint` to go on editing a table. With `validateOnLoad: "eager"`, the restore checks the text, the loaded chunks and the values in hidden columns.
+
+The new store's `maxColumns` applies even when opening plain text as a table. Excess width raises `CheckpointError` with code `RESOURCE_LIMIT`. Standalone `checkpoint.restore` and `checkpoint.decode` can still read wider saved tables under their existing restore limits.
 
 Leave the option out to open the document as plain text. That works while the document has no row or column operations and history has no table changes. Otherwise the restore throws a `CheckpointError` with the code `TABLE_REQUIRED`. Write the table with `exportTable` and open the file to get rid of them.
 

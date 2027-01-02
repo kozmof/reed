@@ -14,7 +14,7 @@ import { residentOffset } from "./history-anchor.js";
 import { isTextChange, removedLength, someHistoryChange } from "./history-entry.js";
 import { assertCellEdit } from "./table-rules.js";
 import { operationChange, toggleOperation } from "./table-changes.js";
-import { isRepeated, setCells } from "./table-edits.js";
+import { isRepeated, setCells } from "./table-cells.js";
 
 /** An entry that holds changes of a table, after undo (-1) or redo (1). */
 export interface ReplayedEntry {

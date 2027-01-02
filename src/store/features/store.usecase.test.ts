@@ -1290,6 +1290,18 @@ describe("Editor Use Cases", () => {
       expect(listener).toHaveBeenCalledTimes(1);
     });
 
+    it("keeps the original callback in order when its later subscription ends", () => {
+      const store = createDocumentStore({ reconcileMode: "none" });
+      const calls: string[] = [];
+      const first = () => calls.push("A");
+      store.subscribe(first);
+      store.subscribe(() => calls.push("B"));
+      const removeLast = store.subscribe(first);
+      removeLast();
+      store.dispatch(DocumentActions.insert(byteOffset(0), "x"));
+      expect(calls).toEqual(["A", "B"]);
+    });
+
     it("should independently unsubscribe duplicate callbacks during notification", () => {
       const store = createDocumentStore({ content: "" });
       const listener = vi.fn();

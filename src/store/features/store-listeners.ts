@@ -8,7 +8,7 @@ export function createStoreListeners(logger: ReedLogger | undefined) {
   // Clone the listeners array when it changes during notification so the active
   // iteration keeps its snapshot. Otherwise, mutate it in place. Adding a listener
   // takes O(1), and removing one takes O(n) for n listeners.
-  let listeners: StoreListener[] = [];
+  let listeners: { listener: StoreListener }[] = [];
   let notifying = false;
   // A dispatch from inside a listener cannot recurse through the listener list,
   // but its notification must not be lost. The active notification drains this
@@ -36,7 +36,7 @@ export function createStoreListeners(logger: ReedLogger | undefined) {
     try {
       do {
         notificationPending = false;
-        for (const listener of listeners) {
+        for (const { listener } of listeners) {
           try {
             listener();
           } catch (error) {
@@ -68,18 +68,20 @@ export function createStoreListeners(logger: ReedLogger | undefined) {
    */
   function subscribe(listener: StoreListener): Unsubscribe {
     if (disposed) return () => {};
+    // The same function can have several positions in the notification order.
+    const registration = { listener };
     // Preserve the active notification snapshot by cloning before adding a
     // listener. Outside notification, append in place in O(1).
     if (notifying) {
-      listeners = [...listeners, listener];
+      listeners = [...listeners, registration];
     } else {
-      listeners.push(listener);
+      listeners.push(registration);
     }
     let active = true;
     return () => {
       if (!active) return;
       active = false;
-      const idx = listeners.indexOf(listener);
+      const idx = listeners.indexOf(registration);
       if (idx === -1) return;
       if (notifying) {
         // Preserve the active iteration snapshot while removing only this

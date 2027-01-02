@@ -35,6 +35,17 @@ const EMPTY_MAP: ReadonlyMap<never, never> = asReadonlyMap(new Map<never, never>
 
 export const NO_HIDDEN_VALUES: HiddenValues = Object.freeze({ rows: EMPTY_MAP, cells: EMPTY_MAP });
 
+export const DEFAULT_MAX_COLUMNS = 65_536;
+
+/** Check before allocating column records or expanding a supplied value across rows. */
+export function assertColumnCapacity(maxColumns: number, existing: number, added: number): void {
+  if (added > maxColumns - existing) {
+    throw new RangeError(
+      `Table exceeds table.maxColumns (${maxColumns}), including hidden columns`,
+    );
+  }
+}
+
 /** The columns of a file with `count` columns. */
 export function fileColumnList(count: number): readonly TableColumn[] {
   return Object.freeze(
@@ -44,10 +55,17 @@ export function fileColumnList(count: number): readonly TableColumn[] {
   );
 }
 
-/** The record of a table that no operation has changed. */
-export function createTableState(fileColumns: number | null, fileRows: number): TableState {
-  const columns = fileColumnList(fileColumns ?? 0);
+/** Start a table record, reusing validated column records during checkpoint restore. */
+export function createTableState(
+  fileColumns: number | null,
+  fileRows: number,
+  maxColumns = DEFAULT_MAX_COLUMNS,
+  restoredColumns?: readonly TableColumn[],
+): TableState {
+  assertColumnCapacity(maxColumns, 0, restoredColumns?.length ?? fileColumns ?? 0);
+  const columns = restoredColumns ?? fileColumnList(fileColumns ?? 0);
   return Object.freeze({
+    maxColumns,
     fileColumns,
     fileRows,
     columns,

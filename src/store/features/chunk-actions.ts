@@ -229,7 +229,7 @@ function declarationsAgree(a: ChunkMetadata, b: ChunkMetadata): boolean {
 function planDeclaration(
   pieceTable: DocumentState["pieceTable"],
   metadata: readonly ChunkMetadata[],
-  table: { readonly columns: number | undefined } | null,
+  table: { readonly columns: number | undefined; readonly maxColumns: number } | null,
 ):
   | { readonly entries: MetadataByChunk; readonly chunkOffsets: readonly number[] | null }
   | { readonly problem: string } {
@@ -257,7 +257,7 @@ function planDeclaration(
     const problem =
       chunkOffsets === null
         ? "a table needs every chunk declared at once, with lengths that add up to totalFileSize"
-        : tableDeclarationProblem(entries.values(), table.columns);
+        : tableDeclarationProblem(entries.values(), table.columns, table.maxColumns);
     if (problem !== null) return { problem };
   }
   return { entries, chunkOffsets };
@@ -265,7 +265,9 @@ function planDeclaration(
 
 /** What `planDeclaration` has to check for a table that is not declared yet. */
 function undeclaredTable(state: DocumentState, action: DeclareChunkMetadataAction) {
-  return state.table?.fileColumns === null ? { columns: action.columns } : null;
+  return state.table?.fileColumns === null
+    ? { columns: action.columns, maxColumns: state.table.maxColumns }
+    : null;
 }
 
 /** Why a DECLARE_CHUNK_METADATA is refused, or null when it is accepted. */
@@ -312,7 +314,9 @@ export function declareChunkMetadata(
   if (!changed) return state;
 
   return withState(state, {
-    ...(state.table?.fileColumns === null && { table: createTableState(action.columns!, 0) }),
+    ...(state.table?.fileColumns === null && {
+      table: createTableState(action.columns!, 0, state.table.maxColumns),
+    }),
     pieceTable: Object.freeze({ ...state.pieceTable, chunkMetadata: metadata, chunkOffsets }),
     lineIndex: withUnloadedLineCounts(state.lineIndex, unloadedCounts, unloadedLineCount),
   });

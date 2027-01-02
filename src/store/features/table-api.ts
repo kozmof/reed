@@ -22,6 +22,7 @@ import {
   tableOf,
 } from "../core/table-state.js";
 import { DocumentActions } from "./actions.js";
+import { assertColumnInsertion, assertCount } from "./table-rules.js";
 
 const ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
 const ID_PREFIX_LENGTH = 10;
@@ -38,10 +39,8 @@ function assertIndex(value: number, limit: number, what: string): void {
   }
 }
 
-function assertCount(count: number, available: number, what: string): void {
-  if (!Number.isInteger(count) || count < 1) {
-    throw new RangeError(`the number of ${what} must be a positive integer: ${count}`);
-  }
+function assertAvailable(count: number, available: number, what: string): void {
+  assertCount(count, `the number of ${what}`);
   if (count > available) {
     throw new RangeError(`there are only ${available} ${what} from there, not ${count}`);
   }
@@ -80,11 +79,12 @@ export function createTableApi(store: Pick<DocumentStore, "getSnapshot" | "dispa
     if (cells.length === 0) return;
     assertIndex(row, rows, "row");
     assertIndex(col, visibleColumns.length, "column");
-    assertCount(cells.length, rows - row, "rows");
+    assertAvailable(cells.length, rows - row, "rows");
     const refs = rowRefs(state, row, cells.length);
     apply(
       cells.flatMap((values, i) => {
-        if (values.length > 0) assertCount(values.length, visibleColumns.length - col, "columns");
+        if (values.length > 0)
+          assertAvailable(values.length, visibleColumns.length - col, "columns");
         return values.map((value, j) => ({
           type: "cell-set" as const,
           row: refs[i]!,
@@ -136,7 +136,7 @@ export function createTableApi(store: Pick<DocumentStore, "getSnapshot" | "dispa
       const state = store.getSnapshot();
       const resident = getRowCount(state).resident;
       assertIndex(row, resident, "row");
-      assertCount(count, resident - row, "rows");
+      assertAvailable(count, resident - row, "rows");
       const rows: RowRange[] = Array.from(rowsFromLine(state, row, count), (run) => ({
         first: run.first,
         count: run.count,
@@ -146,9 +146,10 @@ export function createTableApi(store: Pick<DocumentStore, "getSnapshot" | "dispa
 
     insertColumn(col, { count = 1, value = "", values } = {}) {
       const state = store.getSnapshot();
-      const { visibleColumns } = tableOf(state);
+      const table = tableOf(state);
+      const { visibleColumns } = table;
       assertIndex(col, visibleColumns.length + 1, "place for a column");
-      assertCount(count, Infinity, "columns");
+      assertColumnInsertion(table, count);
       const id = nextId();
       const before: ColumnRef | null = visibleColumns[col]?.ref ?? null;
       const changes: TableEdit[] = [
@@ -176,7 +177,7 @@ export function createTableApi(store: Pick<DocumentStore, "getSnapshot" | "dispa
     deleteColumn(col, count = 1) {
       const { visibleColumns } = tableOf(store.getSnapshot());
       assertIndex(col, visibleColumns.length, "column");
-      assertCount(count, visibleColumns.length - col, "columns");
+      assertAvailable(count, visibleColumns.length - col, "columns");
       const columns = visibleColumns.slice(col, col + count).map(({ ref }) => ref);
       apply([{ type: "column-delete", id: nextId(), columns }]);
     },

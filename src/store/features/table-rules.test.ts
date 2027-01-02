@@ -59,6 +59,45 @@ function openChunks(
 }
 
 describe("creating a table store", () => {
+  it.each([0, -1, 1.5, NaN, Infinity, 2 ** 32])("rejects maxColumns %s", (maxColumns) => {
+    expect(() => open("", { maxColumns })).toThrow(/table.maxColumns/);
+  });
+
+  it("checks the width before creating columns from text or a chunk declaration", () => {
+    expect(() => open("a|b\n", { maxColumns: 1 })).toThrow(/maxColumns/);
+    const rejected = openChunks(["a|b\n"], 2, { maxColumns: 1 });
+    expect(rejected.warnings[0]).toMatch(/maxColumns/);
+    expect(rejected.store.getSnapshot().pieceTable.chunkMetadata.size).toBe(0);
+    expect(rejected.store.getSnapshot().table?.fileColumns).toBeNull();
+    const accepted = openChunks(["a|b\n"], 2, { maxColumns: 2 });
+    expect(query.getColumnCount(accepted.store.getSnapshot())).toBe(2);
+    expect(() => accepted.store.table.insertColumn(0)).toThrow(/maxColumns/);
+  });
+
+  it("bounds column insertion by default", () => {
+    const store = open("a\n");
+    const before = store.getSnapshot();
+    expect(() => store.table.insertColumn(0, { count: 65_536 })).toThrow(/maxColumns/);
+    expect(store.getSnapshot()).toBe(before);
+  });
+
+  it("counts hidden columns and checks each insertion in a batch before publishing", () => {
+    const store = open("a\n", { maxColumns: 3 });
+    const before = store.getSnapshot();
+    const action = DocumentActions.applyTableChanges([
+      { type: "column-insert", id: "a", before: null, count: 1 },
+      { type: "column-insert", id: "b", before: null, count: 2 },
+    ]);
+    expect(() => documentReducer(before, action)).toThrow(/maxColumns/);
+    expect(() => storeApi.dispatchValidated(store, action)).toThrow(/maxColumns/);
+    expect(store.getSnapshot()).toBe(before);
+    store.table.insertColumn(0, { count: 2 });
+    store.table.deleteColumn(0);
+    expect(() => store.table.insertColumn(0)).toThrow(/maxColumns/);
+    store.dispatch(DocumentActions.undo());
+    expect(query.getColumnCount(store.getSnapshot())).toBe(3);
+  });
+
   it("keeps a record only in the state of a table", () => {
     const plain = createDocumentStore({ content: "a\n" });
     expect("table" in plain).toBe(false);

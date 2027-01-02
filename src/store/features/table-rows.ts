@@ -42,7 +42,7 @@ import {
   tableOf,
   toggleBlockIndex,
 } from "../core/table-state.js";
-import { assertCellText } from "./table-rules.js";
+import { assertCellText, assertCount } from "./table-rules.js";
 import { HiddenEditor } from "./table-hidden.js";
 import {
   type CellTextEdit,
@@ -59,7 +59,6 @@ import {
   startCell,
   fileRowsReader,
   addOperation,
-  assertCount,
 } from "./table-operation.js";
 
 /** What the cells of a row started as. `rows` holds the block's rows of the file. */
