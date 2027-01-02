@@ -64,12 +64,29 @@ describe("public package entry point", () => {
     expect(doc.getSnapshot()).toBe(state);
   });
 
-  it("computes diff offsets in the original bytes, including a leading file BOM", () => {
+  it.each(["fast", "diff"] as const)("preserves a leading file BOM during %s edits", (strategy) => {
     const doc = store.createDocumentStore({ content: "\uFEFFhello" });
-    const next = store.setValue(doc, "hello!", { strategy: "diff" });
+    const next = store.setValue(doc, "hello!", { strategy });
     expect(scan.getValue(next.pieceTable)).toBe("hello!");
     expect(next.pieceTable.totalLength).toBe(9);
     expect(scan.getValue(doc.dispatch(store.DocumentActions.undo()).pieceTable)).toBe("hello");
+    doc.dispose();
+  });
+
+  it.each(["fast", "diff"] as const)("keeps exactly one split file BOM with %s", (strategy) => {
+    const doc = store.createDocumentStore({ chunked: true });
+    doc.dispatch(store.DocumentActions.loadChunk(0, Uint8Array.of(0xef)));
+    doc.dispatch(store.DocumentActions.loadChunk(1, Uint8Array.of(0xbb, 0xbf, 97)));
+    for (const target of ["", "b", "\uFEFFb"]) {
+      const { pieceTable } = diff.setValue(doc.getSnapshot(), target, { strategy });
+      const raw = query.getContentText(
+        pieceTable,
+        position.byteOffset(0),
+        position.byteOffset(pieceTable.totalLength),
+      );
+      expect(raw).toBe(target === "" ? "\uFEFF" : "\uFEFFb");
+    }
+    doc.dispose();
   });
 
   it("uses raw byte boundaries for malformed UTF-8 in a diff", () => {

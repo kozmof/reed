@@ -323,7 +323,8 @@ const manager = createChunkManager(streamedDoc, loader);
 await manager.ensureLoaded(0);
 ```
 
-Each viewport request supersedes the previous one. `setViewportWithStatus` resolves
+Each valid viewport request supersedes the previous one. The previous request settles
+even if the new window still needs one of its pending fetches. `setViewportWithStatus` resolves
 with `"loaded"`, `"superseded"`, or `"disposed"`. The original `setViewport` resolves
 without a value even on cancellation. Both methods reject on visible load failures.
 

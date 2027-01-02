@@ -433,7 +433,9 @@ Choose the helper for the state you own.
 - `diff.setValue(state, newContent, options?)` returns a detached state.
 - Both helpers default to one changed range. Pass `{ strategy: "diff" }` for finer edit ranges.
 - `diff.setValueAuto` is an alias of `diff.setValue`.
-- The diff strategy accounts for a file's leading byte order mark and the byte lengths of normalized inserts.
+- Both strategies preserve a leading file byte order mark when replacing the decoded value.
+  A U+FEFF at the start of a later chunk remains ordinary text when earlier chunks are missing.
+- The diff strategy accounts for the byte lengths of normalized inserts.
   On malformed UTF-8 it computes one replacement against the original bytes.
 - When the store normalizes inserted line endings, both strategies keep CRLF pairs together in
   replacement text. Pass a full `DocumentState` to `diff.computeSetValueActionsFromState` or

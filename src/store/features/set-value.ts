@@ -4,7 +4,7 @@ import { byteOffset } from "../../types/branded.js";
 import type { DocumentAction } from "../../types/actions.js";
 import type { DocumentState, PieceTableState } from "../../types/state.js";
 import { $beginCost, $proveCtx, type LinearCost, type QuadCost } from "../../types/cost-doc.js";
-import { getBytes, residentStartIsFileStart } from "../core/piece-table.js";
+import { getBytes, getRawByte, residentStartIsFileStart } from "../core/piece-table.js";
 import { computeSetValueActions } from "./text-diff.js";
 import { streamingReplacement } from "./streaming-replacement.js";
 import { documentReducer } from "./reducer.js";
@@ -33,6 +33,18 @@ function hasValue(state: PieceTableState, text: string): boolean {
   }
   const tail = decoder.decode();
   return matchesAt(text, tail, offset) && offset + tail.length === text.length;
+}
+
+/** Preserve a file BOM omitted by decoded reads, even when split across pieces. */
+function replacementTarget(state: PieceTableState, text: string): string {
+  const keepBOM =
+    !text.startsWith("\uFEFF") &&
+    state.totalLength >= 3 &&
+    getRawByte(state, byteOffset(0)) === 0xef &&
+    getRawByte(state, byteOffset(1)) === 0xbb &&
+    getRawByte(state, byteOffset(2)) === 0xbf &&
+    residentStartIsFileStart(state);
+  return keepBOM ? "\uFEFF" + text : text;
 }
 
 function applyDocumentActions(
@@ -125,7 +137,8 @@ export function computeSetValueActionsFromState(
   // bytes differ: malformed chunk bytes, and a leading BOM the decoder strips.
   if (hasValue(pieceTable, newContent)) return $proveCtx($beginCost("O(n)"), []);
   const normalize = "metadata" in state && state.metadata.normalizeInsertedLineEndings;
-  return $proveCtx($beginCost("O(n)"), streamingReplacement(pieceTable, newContent, normalize));
+  const target = replacementTarget(pieceTable, newContent);
+  return $proveCtx($beginCost("O(n)"), streamingReplacement(pieceTable, target, normalize));
 }
 
 /**
@@ -150,11 +163,7 @@ export function computeSetValueActionsFromStateWithDiff(
   const { text, exact } = decodeRun(
     getBytes(pieceTable, byteOffset(0), byteOffset(pieceTable.totalLength)),
   );
-  const keepBOM =
-    text.startsWith("\uFEFF") &&
-    residentStartIsFileStart(pieceTable) &&
-    !newContent.startsWith("\uFEFF");
-  const target = keepBOM ? "\uFEFF" + newContent : newContent;
+  const target = replacementTarget(pieceTable, newContent);
   const metadata = "pieceTable" in state ? state.metadata : undefined;
   // A malformed sequence can occupy fewer bytes than its decoded replacement.
   if (!exact)

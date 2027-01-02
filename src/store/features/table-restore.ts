@@ -114,14 +114,16 @@ function withRowAligned({ pieceTable: before, selection }: DocumentState, rowAli
   return { pieceTable, selection: carrySelectionAcrossChunks(before, pieceTable, selection) };
 }
 
+function tableRequired(): never {
+  fail("TABLE_REQUIRED", "the checkpoint holds changes of a table: pass the table option");
+}
+
 /** Remove the record of a table that nothing refers to. */
 function withoutTable(state: DocumentState): DocumentState {
   const { table, ...document } = state;
+  if (table!.operations.size > 0) tableRequired();
   const undo = textEntries(state, -1);
   const redo = textEntries(state, 1);
-  if (table!.operations.size > 0 || undo === null || redo === null) {
-    fail("TABLE_REQUIRED", "the checkpoint holds changes of a table: pass the table option");
-  }
   const { pieceTable, selection } = withRowAligned(state, false);
   return withState(document, {
     selection,
@@ -140,17 +142,17 @@ function withoutTable(state: DocumentState): DocumentState {
 
 /**
  * The entries that undo (`direction` -1) or redo (1) replays, oldest first, with their
- * selections as positions. Null when one holds a change that is not text.
+ * selections as positions. Reject the restore on the first non-text change.
  *
  * A cell only has a position in the text of its time, so this replays the stack.
  */
-function textEntries(state: DocumentState, direction: 1 | -1): HistoryEntry[] | null {
+function textEntries(state: DocumentState, direction: 1 | -1): HistoryEntry[] {
   const entries: HistoryEntry[] = [];
   let next = state;
   for (;;) {
     const entry = (direction < 0 ? next.history.undoStack : next.history.redoStack)?.top;
     if (entry === undefined) return entries.reverse();
-    if (!entry.changes.every(isTextChange)) return null;
+    if (!entry.changes.every(isTextChange)) tableRequired();
     const step = (direction < 0 ? historyUndo : historyRedo)(next, next.revision);
     // The rest of the stack does not replay either.
     if (step.outcome !== "applied") return entries.reverse();

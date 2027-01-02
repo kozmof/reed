@@ -24,6 +24,7 @@ import { getText } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint.js";
 import { getRedoCount, getUndoCount } from "./history.js";
+import * as history from "./history.js";
 import {
   createDocumentStore,
   createDocumentStoreFromCheckpoint,
@@ -387,6 +388,23 @@ describe("a restored table", () => {
 });
 
 describe("a store without the table option", () => {
+  it("rejects structural operations before replaying text history", () => {
+    const store = wholeTable("a|b");
+    store.table.insertColumn(0);
+    store.dispatch(DocumentActions.insert(byteOffset(0), "x"));
+    const checkpoint = save(store);
+    const undo = vi.spyOn(history, "historyUndo");
+    try {
+      expect(failure(() => createDocumentStoreFromCheckpoint(checkpoint)).code).toBe(
+        "TABLE_REQUIRED",
+      );
+      expect(undo).not.toHaveBeenCalled();
+    } finally {
+      undo.mockRestore();
+      store.dispose();
+    }
+  });
+
   it("rejects the changes of a table", () => {
     const code = (store: ReconcilableDocumentStore) =>
       failure(() => createDocumentStoreFromCheckpoint(save(store))).code;

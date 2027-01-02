@@ -251,6 +251,36 @@ describe("StreamingDocumentLoader", () => {
     streamingLoader.dispose();
   });
 
+  it("settles a superseded viewport while its fetch continues as prefetch", async () => {
+    const store = createDocumentStore({ chunked: true });
+    let finish!: (bytes: Uint8Array) => void;
+    const slow = new Promise<Uint8Array>((resolve) => {
+      finish = resolve;
+    });
+    const loadChunk = vi.fn(async (index: number) => (index === 0 ? slow : Uint8Array.of(66)));
+    const loader = createStreamingDocumentLoader(
+      store,
+      { loadChunk },
+      [
+        { chunkIndex: 0, byteLength: 1 },
+        { chunkIndex: 1, byteLength: 1 },
+      ],
+      { prefetchWindowSize: 1 },
+    );
+    try {
+      const first = loader.setViewportWithStatus(0, 0);
+      expect(await loader.setViewportWithStatus(1, 1)).toBe("loaded");
+      expect(await Promise.race([first, Promise.resolve("pending")])).toBe("superseded");
+      finish(Uint8Array.of(65));
+      expect(await loader.setViewportWithStatus(0, 1)).toBe("loaded");
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("AB");
+      expect(loadChunk).toHaveBeenCalledTimes(2);
+    } finally {
+      loader.dispose();
+      store.dispose();
+    }
+  });
+
   it("trims late chunks from a superseded multi-chunk viewport", async () => {
     const store = createDocumentStore({ chunked: true });
     const resolvers = new Map<number, () => void>();

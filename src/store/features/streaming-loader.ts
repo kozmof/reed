@@ -146,7 +146,7 @@ export function createStreamingDocumentLoader(
   const totalChunks = metadata.length;
   let disposed = false;
   let latestViewportRequestId = 0;
-  let latestWindowChunks: readonly number[] = [];
+  let stopWaiting: (() => void) | undefined;
 
   // Validate that metadata describes the contiguous chunk set {0..totalChunks-1}
   // exactly once each and that every value is usable by the chunk runtime.
@@ -232,6 +232,7 @@ export function createStreamingDocumentLoader(
       );
     }
     const requestId = ++latestViewportRequestId;
+    stopWaiting?.();
 
     const start = Math.max(0, startChunkIndex);
     const end = Math.min(totalChunks - 1, endChunkIndex);
@@ -243,7 +244,6 @@ export function createStreamingDocumentLoader(
     // Pin the window so LRU does not evict chunks while they are loading.
     const windowChunks: number[] = [];
     for (let i = windowStart; i <= windowEnd; i++) windowChunks.push(i);
-    latestWindowChunks = windowChunks;
     manager.setActiveChunks(windowChunks);
     // Eviction listeners and abort handlers can synchronously choose another
     // viewport. Only the latest request may cancel or start more loads.
@@ -257,16 +257,19 @@ export function createStreamingDocumentLoader(
     // Wait for viewport chunks to load before returning.
     const viewportChunks: number[] = [];
     for (let i = start; i <= end; i++) viewportChunks.push(i);
-    await manager.ensureLoadedMany(viewportChunks);
-    if (disposed) return "disposed";
-    if (requestId !== latestViewportRequestId) {
-      // Each completed fetch temporarily protects its own chunk from eviction so
-      // ensureLoaded callers can observe it. Once an entire stale viewport has
-      // completed, trim again without that protection to keep its last chunk
-      // from leaving the cache above maxLoadedChunks indefinitely.
-      manager.setActiveChunks(latestWindowChunks);
-      return "superseded";
+    // A newer window may still need a slow fetch. Stop waiting for this
+    // viewport independently of cancellation. The manager releases its holds
+    // and schedules eviction when the underlying batch settles.
+    const interrupted = new Promise<void>((resolve) => {
+      stopWaiting = resolve;
+    });
+    try {
+      await Promise.race([manager.ensureLoadedMany(viewportChunks), interrupted]);
+    } finally {
+      if (requestId === latestViewportRequestId) stopWaiting = undefined;
     }
+    if (disposed) return "disposed";
+    if (requestId !== latestViewportRequestId) return "superseded";
 
     // Prefetch window chunks outside the viewport in the background.
     const prefetchChunks: number[] = [];
@@ -289,6 +292,7 @@ export function createStreamingDocumentLoader(
 
   function dispose(): void {
     disposed = true;
+    stopWaiting?.();
     manager.dispose();
   }
 
