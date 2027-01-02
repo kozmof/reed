@@ -47,7 +47,9 @@ Create the store with `chunked: true` to load chunks. Declaring their lengths is
 - Undeclared chunk — any length loads, up to `totalFileSize` when that is known. Declaring the chunk while it is loaded requires its actual length
 - Declared layout — set once every chunk from 0 is declared and the lengths add up to a known `totalFileSize`, in one `DECLARE_CHUNK_METADATA` or several. The store then knows the chunk count and rejects any other chunk. `pieceTable.chunkOffsets` holds the start of each chunk followed by the file size, and is `null` without a layout
 
-The store refuses a declaration when the lengths add up to more than `totalFileSize`, or when they make up the file with fewer chunks than have already loaded.
+When the file size is known, the declared lengths must leave at least one byte for every missing chunk below the highest declared index. The store refuses a declaration when the lengths exceed `totalFileSize` or make up the file with fewer chunks than have already loaded.
+
+The total line count must remain a safe integer, including the final line. The store checks the current resident and unloaded counts together and also checks the total with all declared chunks unloaded.
 
 `planFixedChunks(totalFileSize, chunkSize)` returns the metadata for a file cut into chunks of one size. It holds no line counts.
 

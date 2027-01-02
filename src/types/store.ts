@@ -318,8 +318,12 @@ export interface TableApi {
     col: TableColumnIndex,
     cells: readonly (readonly string[])[],
   ): void;
-  /** Insert a row. Missing values are empty. Pass 0 as `row` for a table without rows. */
+  /**
+   * Insert a row. Missing values are empty. Use row 0 when there are no rows.
+   * If the table also has no columns, call `insertColumn(0)` first.
+   */
   insertRow(row: TableRowIndex, values?: readonly string[], options?: InsertRowOptions): void;
+  /** Like `insertRow`, requires at least one column before inserting the first row. */
   insertRows(
     row: TableRowIndex,
     rows: readonly (readonly string[])[],

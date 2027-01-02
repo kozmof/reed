@@ -394,6 +394,14 @@ for await (const bytes of exportTable(sheet.getSnapshot(), "csv")) {
 }
 ```
 
+An empty file starts with zero columns. Create the columns before inserting the first row.
+
+```ts
+const blank = store.createDocumentStore({ table: {} });
+blank.table.insertColumn(0, { count: 2 });
+blank.table.insertRow(0, ["Name", "Score"]);
+```
+
 By default a table store retains up to 65,536 columns, including those hidden by deletion or undo. Set `table: { maxColumns: 1024 }` to choose a different limit. Pass the option again when opening a checkpoint.
 
 For a large file, pass a loader that uses `plan.transform` to `createStreamingDocumentLoader`. Column changes also reach the chunks that are not loaded yet. Pass the same loader to `exportTable` to include unloaded rows. See [spec/12-tables.md](spec/12-tables.md).

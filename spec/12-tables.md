@@ -169,7 +169,7 @@ A store created with `table` has these functions in `store.table`. Each call is 
 
 - `setCell(row, col, value)`
 - `pasteCells(row, col, cells)` — set the cells of a rectangle, or of rows with different lengths. Every cell has to exist
-- `insertRow(row, values?, { side })` and `insertRows(row, rows, { side })` — insert before `row`, or after it with `side: "after"`. Missing values are empty. Pass 0 as `row` for a table without rows
+- `insertRow(row, values?, { side })` and `insertRows(row, rows, { side })` — insert before `row`, or after it with `side: "after"`. Missing values are empty. Pass 0 as `row` for a table without rows. If it has zero columns, call `insertColumn(0)` first
 - `deleteRow(row, count = 1)`
 - `insertColumn(col, { count, value, values })` — insert before column `col`, or at the end when `col` is the number of columns. `value` fills every new cell. `values` holds an array for each row, and needs every row loaded
 - `deleteColumn(col, count = 1)` — a table keeps at least one column

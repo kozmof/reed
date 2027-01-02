@@ -82,22 +82,18 @@ describe("DECLARE_CHUNK_METADATA", () => {
     expect(next.lineIndex.unloadedLineCount).toBe(15);
   });
 
-  it("ignores metadata for already-loaded chunks", () => {
+  it("records a loaded chunk's line count only in the metadata until eviction", () => {
     const state0 = createInitialState({ chunked: true });
     // Load chunk 0 first
     const bytes = textEncoder.encode("line1\nline2\nline3\n");
     const state1 = documentReducer(state0, DocumentActions.loadChunk(0, bytes));
 
-    // Attempt to declare metadata for the already-loaded chunk
-    const state2 = documentReducer(
-      state1,
-      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 64, lineCount: 999 }]),
-    );
-
-    // State must not change (returns same reference since no-op)
-    expect(state2).toBe(state1);
-    // Side-cache must not have an entry for the loaded chunk
+    const entry = { chunkIndex: 0, byteLength: bytes.length, lineCount: 3 };
+    const state2 = documentReducer(state1, DocumentActions.declareChunkMetadata([entry]));
+    expect(state2.pieceTable.chunkMetadata.get(0)).toEqual(entry);
     expect(state2.lineIndex.unloadedLineCountsByChunk.has(0)).toBe(false);
+    const evicted = documentReducer(state2, DocumentActions.evictChunk(0));
+    expect(evicted.lineIndex.unloadedLineCount).toBe(3);
   });
 
   it("removing unloaded count on LOAD_CHUNK", () => {

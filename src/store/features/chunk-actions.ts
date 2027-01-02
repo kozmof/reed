@@ -46,6 +46,7 @@ import {
   describeChunkGeometry,
   isChunkByteLengthValid,
   knownChunkCount,
+  missingChunkProblem,
 } from "../core/chunk-layout.js";
 import { deriveUnloadedLineCounts } from "../core/file-lines.js";
 import {
@@ -173,48 +174,100 @@ export function hasAttentionAnchoredToChunk(state: DocumentState, chunkIndex: nu
 
 type MetadataByChunk = ReadonlyMap<number, ChunkMetadata>;
 
+interface DeclarationTotals {
+  readonly bytes: number;
+  readonly lines: number;
+  /** One past the highest declared index, including gaps. */
+  readonly span: number;
+}
+
+// Key by immutable metadata so loads, evictions and rollbacks reuse the right totals.
+const declarationTotals = new WeakMap<MetadataByChunk, DeclarationTotals>();
+
+function totalsOf(metadata: MetadataByChunk): DeclarationTotals {
+  const known = declarationTotals.get(metadata);
+  if (known !== undefined) return known;
+  // Restored snapshots have no cached totals yet.
+  let bytes = 0;
+  let lines = 0;
+  let span = 0;
+  for (const entry of metadata.values()) {
+    bytes += entry.byteLength;
+    lines += entry.lineCount ?? 0;
+    span = Math.max(span, entry.chunkIndex + 1);
+  }
+  const totals = { bytes, lines, span };
+  declarationTotals.set(metadata, totals);
+  return totals;
+}
+
+interface DeclarationPlan {
+  readonly entries: MetadataByChunk;
+  readonly chunkOffsets: readonly number[] | null;
+  readonly totals: DeclarationTotals;
+  readonly unloadedLineCount: number;
+}
+
 /**
- * Check the chunk lengths in `entries` against the file geometry, the chunks
- * already declared, and the chunks in memory. Returns the layout the document
- * has once they are declared, or null while the declarations do not cover the
- * file, or `problem` when the lengths do not fit.
+ * Check the combined declaration and plan its new totals. A partial layout
+ * keeps null offsets until every byte belongs to a declared chunk.
  */
-export function checkDeclaredGeometry(
-  pieceTable: DocumentState["pieceTable"],
+function checkDeclaredGeometry(
+  { pieceTable, lineIndex }: DocumentState,
   entries: MetadataByChunk,
-): { readonly chunkOffsets: readonly number[] | null } | { readonly problem: string } {
+): DeclarationPlan | { readonly problem: string } {
   const { totalFileSize, chunkOffsets, chunkMetadata, chunkMap } = pieceTable;
   const chunkCount = knownChunkCount(pieceTable);
-  for (const { chunkIndex, byteLength } of entries.values()) {
+  let { bytes, lines, span } = totalsOf(chunkMetadata);
+  let size = chunkMetadata.size;
+  let { unloadedLineCount } = lineIndex;
+  for (const { chunkIndex, byteLength, lineCount } of entries.values()) {
     if (byteLength === 0) return { problem: `chunk ${chunkIndex} declares 0 bytes` };
     if (chunkCount !== undefined && chunkIndex >= chunkCount) {
       return { problem: `chunk ${chunkIndex} is out of range for ${chunkCount} chunks` };
     }
-    const expected =
-      chunkMetadata.get(chunkIndex)?.byteLength ?? chunkMap.get(chunkIndex)?.length ?? byteLength;
+    const prior = chunkMetadata.get(chunkIndex);
+    const expected = prior?.byteLength ?? chunkMap.get(chunkIndex)?.length ?? byteLength;
     if (byteLength !== expected) {
       return { problem: `chunk ${chunkIndex} declares ${byteLength} bytes; expected ${expected}` };
     }
+    if (prior === undefined) {
+      bytes += byteLength;
+      span = Math.max(span, chunkIndex + 1);
+      size++;
+    }
+    if (prior?.lineCount === undefined && lineCount !== undefined) {
+      lines += lineCount;
+      if (!chunkMap.has(chunkIndex)) unloadedLineCount += lineCount;
+    }
   }
-  if (chunkOffsets !== null || totalFileSize === 0) return { chunkOffsets };
-
-  const all = new Map([...chunkMetadata, ...entries]);
-  let declaredBytes = 0;
-  for (const { byteLength } of all.values()) declaredBytes += byteLength;
-  if (declaredBytes > totalFileSize) {
+  // Counts must fit both now and with every declared chunk evicted.
+  if (
+    !Number.isSafeInteger(lines + 1) ||
+    !Number.isSafeInteger(lineIndex.lineCount + unloadedLineCount)
+  ) {
+    return { problem: "the total line count exceeds the safe integer range" };
+  }
+  const plan = { entries, chunkOffsets, totals: { bytes, lines, span }, unloadedLineCount };
+  if (chunkOffsets !== null || totalFileSize === 0) return plan;
+  if (bytes > totalFileSize) {
     return {
-      problem: `the chunks declare ${declaredBytes} bytes, above totalFileSize=${totalFileSize}`,
+      problem: `the chunks declare ${bytes} bytes, above totalFileSize=${totalFileSize}`,
     };
   }
-  const offsets = declaredChunkOffsets(all, totalFileSize);
-  if (offsets !== null && pieceTable.nextExpectedChunk > all.size) {
+  const problem = missingChunkProblem(totalFileSize, bytes, span - size);
+  if (problem !== null) return { problem };
+  if (bytes < totalFileSize) return plan;
+  if (pieceTable.nextExpectedChunk > size) {
     return {
       problem:
-        `${all.size} chunks make up the file, but chunk ${pieceTable.nextExpectedChunk - 1} ` +
+        `${size} chunks make up the file, but chunk ${pieceTable.nextExpectedChunk - 1} ` +
         "has already loaded",
     };
   }
-  return { chunkOffsets: offsets };
+  // Only the declaration that completes the file needs all the offsets.
+  const all = chunkMetadata.size === 0 ? entries : new Map([...chunkMetadata, ...entries]);
+  return { ...plan, chunkOffsets: declaredChunkOffsets(all, totalFileSize) };
 }
 
 /** Whether two declarations of one chunk agree. A missing line count agrees with any. */
@@ -227,15 +280,13 @@ function declarationsAgree(a: ChunkMetadata, b: ChunkMetadata): boolean {
 
 /** What a DECLARE_CHUNK_METADATA asks for, or why it is refused. */
 function planDeclaration(
-  pieceTable: DocumentState["pieceTable"],
+  state: DocumentState,
   metadata: readonly ChunkMetadata[],
   table: { readonly columns: number | undefined; readonly maxColumns: number } | null,
-):
-  | { readonly entries: MetadataByChunk; readonly chunkOffsets: readonly number[] | null }
-  | { readonly problem: string } {
+): DeclarationPlan | { readonly problem: string } {
+  const { pieceTable } = state;
   if (!pieceTable.chunked) return { problem: "the store is not in chunked mode" };
   const entries = new Map<number, ChunkMetadata>();
-  if (metadata.length === 0) return { entries, chunkOffsets: pieceTable.chunkOffsets };
   for (const entry of metadata) {
     if (!isValidChunkMetadata(entry)) {
       return {
@@ -250,17 +301,17 @@ function planDeclaration(
     }
     if (entries.get(chunkIndex)?.lineCount === undefined) entries.set(chunkIndex, entry);
   }
-  const geometry = checkDeclaredGeometry(pieceTable, entries);
+  const geometry = checkDeclaredGeometry(state, entries);
   if ("problem" in geometry) return geometry;
   const { chunkOffsets } = geometry;
-  if (table !== null) {
+  if (table !== null && entries.size > 0) {
     const problem =
       chunkOffsets === null
         ? "a table needs every chunk declared at once, with lengths that add up to totalFileSize"
         : tableDeclarationProblem(entries.values(), table.columns, table.maxColumns);
     if (problem !== null) return { problem };
   }
-  return { entries, chunkOffsets };
+  return geometry;
 }
 
 /** What `planDeclaration` has to check for a table that is not declared yet. */
@@ -275,12 +326,24 @@ export function chunkDeclarationRejection(
   state: DocumentState,
   action: DeclareChunkMetadataAction,
 ): string | null {
-  const plan = planDeclaration(state.pieceTable, action.metadata, undeclaredTable(state, action));
+  const plan = planDeclaration(state, action.metadata, undeclaredTable(state, action));
   if ("problem" in plan) return plan.problem;
   const declared = state.table?.fileColumns ?? null;
   return declared !== null && action.columns !== undefined && action.columns !== declared
     ? `the table is already declared with ${declared} columns`
     : null;
+}
+
+/** Keep the first bulk declaration linear, then share unchanged AVL subtrees. */
+function extendMap<V>(
+  previous: ReadonlyMap<number, V>,
+  added: Map<number, V>,
+): ReadonlyMap<number, V> {
+  if (added.size === 0) return previous;
+  if (previous.size === 0) return asReadonlyMap(added);
+  let next = PersistentMap.from(previous);
+  for (const [index, value] of added) next = next.with(index, value);
+  return asReadonlyMap(next);
 }
 
 export function declareChunkMetadata(
@@ -290,35 +353,36 @@ export function declareChunkMetadata(
   // Validate the complete declaration before changing either side-cache. The
   // reducer is the final invariant boundary because callers may dispatch the
   // public action directly instead of going through StreamingDocumentLoader.
-  const plan = planDeclaration(state.pieceTable, action.metadata, undeclaredTable(state, action));
+  const plan = planDeclaration(state, action.metadata, undeclaredTable(state, action));
   if ("problem" in plan) return state;
   const { entries, chunkOffsets } = plan;
 
-  const metadata = new Map(state.pieceTable.chunkMetadata);
-  const unloadedCounts = new Map(state.lineIndex.unloadedLineCountsByChunk);
-  let unloadedLineCount = state.lineIndex.unloadedLineCount;
-  let changed = chunkOffsets !== state.pieceTable.chunkOffsets;
+  const added = new Map<number, ChunkMetadata>();
+  const counts = new Map<number, number>();
   for (const entry of entries.values()) {
     const { chunkIndex, lineCount } = entry;
-    const prior = metadata.get(chunkIndex);
+    const prior = state.pieceTable.chunkMetadata.get(chunkIndex);
     // A declared chunk only changes when this adds the line count it lacks.
     if (prior !== undefined && (prior.lineCount !== undefined || lineCount === undefined)) continue;
-    metadata.set(chunkIndex, copyChunkMetadata(entry));
+    added.set(chunkIndex, copyChunkMetadata(entry));
     // Eviction adds the line count of a chunk that is in memory.
     if (lineCount !== undefined && !state.pieceTable.chunkMap.has(chunkIndex)) {
-      unloadedCounts.set(chunkIndex, lineCount);
-      unloadedLineCount += lineCount;
+      counts.set(chunkIndex, lineCount);
     }
-    changed = true;
   }
-  if (!changed) return state;
+  if (added.size === 0) return state;
+  const metadata = extendMap(state.pieceTable.chunkMetadata, added);
+  declarationTotals.set(metadata, plan.totals);
+  const previous = state.lineIndex.unloadedLineCountsByChunk;
+  const unloadedCounts = extendMap(previous, counts);
+  deriveUnloadedLineCounts(previous, unloadedCounts, counts, []);
 
   return withState(state, {
     ...(state.table?.fileColumns === null && {
       table: createTableState(action.columns!, 0, state.table.maxColumns),
     }),
     pieceTable: Object.freeze({ ...state.pieceTable, chunkMetadata: metadata, chunkOffsets }),
-    lineIndex: withUnloadedLineCounts(state.lineIndex, unloadedCounts, unloadedLineCount),
+    lineIndex: withUnloadedLineCounts(state.lineIndex, unloadedCounts, plan.unloadedLineCount),
   });
 }
 
@@ -385,7 +449,9 @@ export function chunkLoadRejection(
   const { pieceTable } = state;
   if (action.type === "LOAD_CHUNKS" && action.chunks.length === 0) return null;
   if (!pieceTable.chunked) return "the store is not in chunked mode";
+  let hasNewChunks = false;
   for (const { chunkIndex, data } of chunksToLoad(state, action)) {
+    hasNewChunks = true;
     const problem = chunkLoadProblem(pieceTable, chunkIndex, data.length);
     if (problem !== null) return problem;
     if (state.table !== undefined) {
@@ -393,7 +459,8 @@ export function chunkLoadRejection(
       if ("problem" in rows) return rows.problem;
     }
   }
-  return null;
+  // The only remaining refusal happens after repairing the resident lines.
+  return hasNewChunks ? "the total line count exceeds the safe integer range" : null;
 }
 
 /**
@@ -496,6 +563,7 @@ export function loadChunks(
     );
     pieceTable = next;
   }
+  if (!Number.isSafeInteger(lineIndex.lineCount + unloadedLineCount)) return state;
   lineIndex = withUnloadedLineCounts(lineIndex, asReadonlyMap(unloadedCounts), unloadedLineCount);
   deriveUnloadedLineCounts(
     state.lineIndex.unloadedLineCountsByChunk,
@@ -738,7 +806,7 @@ function evictRange(
   chunkIndex: number,
   range: { readonly start: ByteOffset; readonly end: ByteOffset },
   history: DocumentState["history"],
-): DocumentState {
+): DocumentState | null {
   const deleted = pieceTableDelete(state.pieceTable, range.start, range.end);
   const nextChunkMap = PersistentMap.from(state.pieceTable.chunkMap).without(chunkIndex);
   const nextPieceTable = Object.freeze({
@@ -759,6 +827,9 @@ function evictRange(
 
   const lineCount = state.pieceTable.chunkMetadata.get(chunkIndex)?.lineCount;
   if (lineCount !== undefined) {
+    if (!Number.isSafeInteger(lineIndex.lineCount + lineIndex.unloadedLineCount + lineCount)) {
+      return null;
+    }
     const counts = PersistentMap.from(lineIndex.unloadedLineCountsByChunk).with(
       chunkIndex,
       lineCount,
@@ -846,7 +917,7 @@ export function evictChunks(state: DocumentState, action: EvictChunksAction): Do
     const candidate = evictionCandidate(next, chunk);
     if (candidate === null) continue;
     const { range, loss } = candidate;
-    if (totalLoss(loss) === 0) next = evictRange(next, chunk, range, next.history);
+    if (totalLoss(loss) === 0) next = evictRange(next, chunk, range, next.history) ?? next;
     else if (collected !== null && !collected.has(chunk)) {
       collected.add(chunk);
       lossy.push({ chunk, loss });

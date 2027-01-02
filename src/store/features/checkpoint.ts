@@ -61,6 +61,7 @@ import {
   describeChunkGeometry,
   isChunkByteLengthValid,
   knownChunkCount,
+  missingChunkProblem,
   planFixedChunks,
 } from "../core/chunk-layout.js";
 import { pieceTableDelete, pieceTableInsertPlaceholder } from "../core/piece-table.js";
@@ -316,6 +317,7 @@ function restorePieceTable(
   const rawMetadata = readArray(source.chunkMetadata, "pieceTable.chunkMetadata", budget);
   let lastMetadataIndex = -1;
   let declaredBytes = 0;
+  let declaredLines = 0;
   for (let i = 0; i < rawMetadata.length; i++) {
     const what = `pieceTable.chunkMetadata[${i}]`;
     const tuple = readArray(rawMetadata[i], what, budget);
@@ -339,6 +341,10 @@ function restorePieceTable(
     );
     lastMetadataIndex = chunkIndex;
     declaredBytes += byteLengthValue;
+    declaredLines += lineCount ?? 0;
+  }
+  if (!Number.isSafeInteger(declaredLines + 1)) {
+    fail("MALFORMED", "the declared line count plus the final line exceeds the safe integer range");
   }
   if (totalFileSize > 0 && declaredBytes > totalFileSize) {
     fail(
@@ -346,6 +352,9 @@ function restorePieceTable(
       `pieceTable.chunkMetadata declares ${declaredBytes} bytes, above totalFileSize ${totalFileSize}`,
     );
   }
+  const missing = lastMetadataIndex + 1 - chunkMetadata.size;
+  const problem = missingChunkProblem(totalFileSize, declaredBytes, missing);
+  if (problem !== null) fail("MALFORMED", problem);
   const chunkOffsets =
     chunked && table !== null && totalFileSize === 0
       ? EMPTY_FILE_OFFSETS

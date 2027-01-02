@@ -830,6 +830,11 @@ export function withState(state: DocumentState, changes: Partial<DocumentState>)
     nextState.pieceTable = freezePieceTableState(changes.pieceTable);
   }
   if (changes.lineIndex !== undefined) {
+    // Edits can add resident lines after a declaration used the remaining range.
+    const { lineCount, unloadedLineCount } = changes.lineIndex;
+    if (!Number.isSafeInteger(lineCount + unloadedLineCount)) {
+      throw new RangeError("the total line count exceeds the safe integer range");
+    }
     nextState.lineIndex = freezeLineIndexState(changes.lineIndex);
   }
   return Object.freeze(nextState);

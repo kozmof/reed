@@ -18,6 +18,17 @@ export function copyChunkMetadata({
   return Object.freeze({ chunkIndex, byteLength, ...(lineCount !== undefined && { lineCount }) });
 }
 
+/** Every gap below the highest declared index needs at least one byte. */
+export function missingChunkProblem(
+  totalFileSize: number,
+  declaredBytes: number,
+  missing: number,
+): string | null {
+  return totalFileSize > 0 && missing > totalFileSize - declaredBytes
+    ? `only ${totalFileSize - declaredBytes} bytes remain for ${missing} missing chunks`
+    : null;
+}
+
 /**
  * The file offset at which each chunk starts, followed by the file size, when
  * `metadata` declares a whole layout. That is one entry for every chunk from 0,
