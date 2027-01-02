@@ -5,6 +5,61 @@ import { getValue } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
 
 describe("StreamingDocumentLoader", () => {
+  it("loads a newly visible chunk queued behind a slow prefetch only once", async () => {
+    const store = createDocumentStore({ chunked: true });
+    let finish!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const loadChunk = vi.fn(async (index: number) => {
+      if (index === 1) await slow;
+      return new Uint8Array([65 + index]);
+    });
+    const loader = createStreamingDocumentLoader(
+      store,
+      { loadChunk },
+      Array.from({ length: 3 }, (_, chunkIndex) => ({ chunkIndex, byteLength: 1 })),
+      { prefetchWindowSize: 2, chunkManagerConfig: { maxConcurrentFetches: 1 } },
+    );
+    try {
+      await loader.setViewport(0, 0);
+      expect(loadChunk.mock.calls.map(([i]) => i)).toEqual([0, 1]);
+      const visible = loader.setViewport(2, 2);
+      expect(loadChunk.mock.calls.map(([i]) => i)).toEqual([0, 1, 2]);
+      await visible;
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("AC");
+      finish();
+      await loader.setViewport(0, 2);
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("ABC");
+      expect(loadChunk).toHaveBeenCalledTimes(3);
+    } finally {
+      finish();
+      loader.dispose();
+      store.dispose();
+    }
+  });
+
+  it("keeps the derived five-chunk limit for an explicitly undefined option", async () => {
+    const store = createDocumentStore({ chunked: true });
+    const loader = createStreamingDocumentLoader(
+      store,
+      { loadChunk: async (i) => new Uint8Array([65 + i]) },
+      Array.from({ length: 6 }, (_, chunkIndex) => ({ chunkIndex, byteLength: 1 })),
+      {
+        prefetchWindowSize: 0,
+        // @ts-expect-error JavaScript callers can explicitly pass undefined.
+        chunkManagerConfig: { maxLoadedChunks: undefined },
+      },
+    );
+    try {
+      for (let i = 0; i < 6; i++) await loader.setViewport(i, i);
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("BCDEF");
+    } finally {
+      loader.dispose();
+      store.dispose();
+    }
+  });
+
   it("keeps a viewport opened by an eviction listener while changing the active window", async () => {
     const store = createDocumentStore({ chunked: true });
     const loadChunk = vi.fn(async (index: number) => new Uint8Array([65 + index]));

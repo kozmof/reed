@@ -166,6 +166,18 @@ export function endpointInRow(
   };
 }
 
+/** Restore a selection without forcing validation of a lazily loaded row. */
+export function endpointCellBounds(state: DocumentState, line: number, start: number, col: number) {
+  const node = findLineByNumber(state.lineIndex.root, line)!;
+  const { delimiters, contentLength } = cellBoundaries(state, node, line, start, false);
+  // A malformed row may be shorter than its declared width.
+  const cell = Math.min(col, delimiters.length);
+  return {
+    from: cell === 0 ? start : start + delimiters[cell - 1]! + 1,
+    to: start + (delimiters[cell] ?? contentLength),
+  };
+}
+
 function* rowsBetween(state: DocumentState, first: number, last: number): Generator<TableRow> {
   const lines = iterateLineRange(state.lineIndex.root, first, last);
   for (const { node, lineNumber, startOffset } of lines) {

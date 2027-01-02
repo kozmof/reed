@@ -15,8 +15,22 @@ import { historyPush, makeInsertChange } from "./edit.js";
 import { setValue, setValueWithDiff } from "./set-value.js";
 import { documentReducer } from "./reducer.js";
 import { DocumentActions } from "./actions.js";
+import { recordSelection, restoreSelection } from "./table-selection.js";
 
 afterEach(() => vi.restoreAllMocks());
+
+it("reuses a wide row's cell boundaries across selection endpoints", () => {
+  const state = createInitialState({ content: "x\u001f".repeat(4096) + "end\n", table: {} });
+  const range = { anchor: byteOffset(8188), head: byteOffset(8194) };
+  const selection = recordSelection(state, {
+    ranges: [range, ...Array(30).fill(range)],
+    primaryIndex: 0,
+  });
+  const reads = vi.spyOn(pieces, "getBytes");
+  const restored = restoreSelection(state, selection);
+  expect(restored.ranges).toEqual(Array(31).fill(range));
+  expect(reads.mock.calls.length).toBe(0);
+});
 
 it.each([1, 120])(
   "estimates %i long lines without decoding their contents",

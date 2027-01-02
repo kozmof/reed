@@ -20,7 +20,7 @@ import {
   rowsOfBlock,
 } from "./table-state.js";
 import { partitionPoint } from "./binary-search.js";
-import { columnNumber, sameColumn } from "./row-rebuild.js";
+import { columnNumber } from "./row-rebuild.js";
 
 /** The name of row `row`, or null when there is no such row in memory. */
 export function getRowRef(state: DocumentState, row: number): RowRef | null {
@@ -83,12 +83,15 @@ export function findColumn({ table }: DocumentState, ref: ColumnRef): ColumnLoca
   if (table === undefined) return null;
   const column = columnNumber(table.visibleColumns, ref);
   if (column >= 0) return Object.freeze({ status: "visible", column });
-  let before = 0;
-  for (const other of table.columns) {
-    if (sameColumn(other.ref, ref)) return Object.freeze({ status: "deleted", column: before });
-    if (isVisible(table, other.ref, other.deletedBy)) before++;
-  }
-  return null;
+  const place = columnNumber(table.columns, ref);
+  if (place < 0) return null;
+  // Visible columns retain their order in the full layout. The insertion
+  // point gives both neighbors even across a long run of hidden columns.
+  const before = partitionPoint(
+    table.visibleColumns.length,
+    (i) => columnNumber(table.columns, table.visibleColumns[i]!.ref) < place,
+  );
+  return Object.freeze({ status: "deleted", column: before });
 }
 
 /** What operation `id` inserted or deleted, or null when there is no such operation. */

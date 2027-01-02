@@ -18,14 +18,14 @@ import type {
   SelectionRange,
   SelectionState,
 } from "../../types/state.js";
-import type { CellPosition, ColumnRef, RowRef } from "../../types/table.js";
-import { DLE, LF, US } from "../core/cell-format.js";
-import { endpointInRow } from "../core/cell-index.js";
+import type { CellPosition, RowRef } from "../../types/table.js";
+import { endpointCellBounds, endpointInRow } from "../core/cell-index.js";
 import { byteKey, keySpan, placementKey, type GapSide } from "../core/chunk-anchor.js";
-import { isContinuationByte } from "../core/encoding.js";
 import { chunksLoadedBetween } from "../core/file-lines.js";
 import { findLineAtPosition } from "../core/line-index-query.js";
-import { getBytes } from "../core/piece-table.js";
+import { isUtf8Boundary } from "../core/piece-table.js";
+import { findColumn } from "../core/table-query.js";
+import { splitsEscape } from "./table-rules.js";
 import {
   findRowPlace,
   firstLineOfBlock,
@@ -85,29 +85,6 @@ function endpointCell(
     : Object.freeze({ row: rowAfter([key + 1, 0], 0), column: first.ref, offset: 0 });
 }
 
-/** Where column `ref` is among all columns of the table, deleted ones too. */
-const columnPlace = (state: DocumentState, ref: ColumnRef): number =>
-  state.table!.columns.findIndex((column) => sameColumn(column.ref, ref));
-
-/** The first visible column after `ref`, or with `step` -1 the last one before it, or -1. */
-function visibleColumnBeside(state: DocumentState, ref: ColumnRef, step: 1 | -1): number {
-  const { columns, visibleColumns } = state.table!;
-  for (let i = columnPlace(state, ref) + step; i >= 0 && i < columns.length; i += step) {
-    const cell = columnNumber(visibleColumns, columns[i]!.ref);
-    if (cell >= 0) return cell;
-  }
-  return -1;
-}
-
-/** The visible column nearest to `ref`, the following ones first. */
-function nearestColumn(state: DocumentState, ref: ColumnRef): { cell: number; exact: boolean } {
-  const { visibleColumns } = state.table!;
-  const cell = columnNumber(visibleColumns, ref);
-  if (cell >= 0) return { cell, exact: true };
-  const next = visibleColumnBeside(state, ref, 1);
-  return { cell: next >= 0 ? next : visibleColumns.length - 1, exact: false };
-}
-
 /**
  * The line of row `ref`, or of the next row that has one, and the placement key of the
  * row. Null when there is no such row.
@@ -151,22 +128,17 @@ function offsetOfCell(state: DocumentState, position: CellPosition | null): Endp
   if (!resident) return { offset: byteOffset(keySpan(pieceTable.root, key).end), key };
   const start = lineStart(state, line);
   if (start >= pieceTable.totalLength) return { offset: byteOffset(start), key };
-  const row = getBytes(pieceTable, byteOffset(start), byteOffset(lineStart(state, line + 1)));
-  const { cell, exact: sameCell } = nearestColumn(state, position.column);
-  let from = 0;
-  for (let i = 0; i < cell; i++) from = row.indexOf(US, from) + 1;
-  let to = from;
-  if (exact && sameCell) {
-    // Stop at the end of the cell, and before a character or escape that `to` splits.
-    const limit = from + position.offset;
-    while (to < limit && row[to] !== US && row[to] !== LF) {
-      let next = to + (row[to] === DLE ? 2 : 1);
-      while (next < row.length && isContinuationByte(row[next]!)) next++;
-      if (next > limit) break;
-      to = next;
-    }
-  }
-  return { offset: byteOffset(start + to), key };
+  const location = findColumn(state, position.column);
+  // Prefer the next visible column, falling back to the last one.
+  const cell = Math.min(location?.column ?? 0, state.table!.visibleColumns.length - 1);
+  const within = exact && location?.status === "visible" ? position.offset : 0;
+  if (cell === 0 && within === 0) return { offset: byteOffset(start), key };
+  const { from, to } = endpointCellBounds(state, line, start, cell);
+  let offset = Math.min(from + within, to);
+  // A replacement can leave the old offset inside a character or escape.
+  while (offset > from && !isUtf8Boundary(pieceTable, byteOffset(offset))) offset--;
+  if (offset > from && splitsEscape(state, offset)) offset--;
+  return { offset: byteOffset(offset), key };
 }
 
 /** Where a range starts whose first cell was at `position`, or is there still. */
@@ -175,10 +147,7 @@ function startOfRange(state: DocumentState, position: CellPosition | null): Endp
   if (position === null || near === null || !near.resident) return offsetOfCell(state, position);
   const { line, exact, key, nextKey } = near;
   if (!exact) return { offset: byteOffset(lineStart(state, line)), key };
-  if (
-    columnNumber(state.table!.visibleColumns, position.column) >= 0 ||
-    visibleColumnBeside(state, position.column, 1) >= 0
-  ) {
+  if ((findColumn(state, position.column)?.column ?? 0) < state.table!.visibleColumns.length) {
     return offsetOfCell(state, position);
   }
   return { offset: byteOffset(lineStart(state, line + 1)), key: nextKey };
@@ -191,19 +160,15 @@ function endOfRange(state: DocumentState, position: CellPosition | null): Endpoi
   const { pieceTable } = state;
   const { line, exact, rowKey: key } = near;
   const start = lineStart(state, line);
-  const before = visibleColumnBeside(state, position.column, -1);
+  const location = findColumn(state, position.column);
+  const before = (location?.column ?? 0) - 1;
   if (exact) {
-    if (columnNumber(state.table!.visibleColumns, position.column) >= 0) {
+    if (location?.status === "visible") {
       return offsetOfCell(state, position);
     }
     if (before >= 0) {
-      const row = getBytes(pieceTable, byteOffset(start), byteOffset(lineStart(state, line + 1)));
-      let end = -1;
-      for (let i = 0; i <= before; i++) {
-        const next = row.indexOf(US, end + 1);
-        end = next < 0 ? row.indexOf(LF) : next;
-      }
-      return { offset: byteOffset(start + end), key };
+      const { to } = endpointCellBounds(state, line, start, before);
+      return { offset: byteOffset(to), key };
     }
   }
   // An end at the start of a row takes in the line break before it, and no cell of the row.
@@ -230,7 +195,7 @@ function compareCells(
     placeA.block - placeB.block ||
     placeA.segment - placeB.segment ||
     placeA.offset - placeB.offset ||
-    columnPlace(state, a!.column) - columnPlace(state, b!.column) ||
+    columnNumber(state.table!.columns, a!.column) - columnNumber(state.table!.columns, b!.column) ||
     a!.offset - b!.offset
   );
 }

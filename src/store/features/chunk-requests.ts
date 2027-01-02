@@ -38,12 +38,8 @@ export function createChunkRequests(
   const maxConcurrentFetches = config.maxConcurrentFetches ?? 8;
   const fetchChunk = createChunkFetcher(loader, config.fetchStrategy ?? "parallel");
 
-  // In-flight fetch promises keyed by chunk index.
-  // Removed once the fetch resolves or rejects.
-  const inFlight = new Map<number, Promise<void>>();
-
-  // Cooperative cancellation for loaders that honor AbortSignal.
-  const abortControllers = new Map<number, AbortController>();
+  // Queued and running requests share their promise and cancellation signal.
+  const inFlight = new Map<number, PendingLoad>();
 
   function getChunkedModeError(): string | null {
     return store.getSnapshot().pieceTable.chunked
@@ -82,9 +78,9 @@ export function createChunkRequests(
       resolve = res;
       reject = rej;
     });
-    inFlight.set(chunkIndex, promise);
-    abortControllers.set(chunkIndex, controller);
-    return { controller, promise, resolve, reject };
+    const load = { controller, promise, resolve, reject, started: false };
+    inFlight.set(chunkIndex, load);
+    return load;
   }
 
   type PendingLoad = ReturnType<typeof registerLoad>;
@@ -95,6 +91,7 @@ export function createChunkRequests(
     enqueue?: (chunkIndex: number, data: Uint8Array) => Promise<void>,
   ): Promise<void> {
     const { signal } = load.controller;
+    load.started = true;
     try {
       const data = await fetchChunk(chunkIndex, signal);
       if (data !== null && !isDisposed() && !signal.aborted) {
@@ -109,8 +106,7 @@ export function createChunkRequests(
       load.reject(error);
     } finally {
       // Cancellation can already have installed a replacement request.
-      if (inFlight.get(chunkIndex) === load.promise) inFlight.delete(chunkIndex);
-      if (abortControllers.get(chunkIndex) === load.controller) abortControllers.delete(chunkIndex);
+      if (inFlight.get(chunkIndex) === load) inFlight.delete(chunkIndex);
     }
   }
 
@@ -142,7 +138,7 @@ export function createChunkRequests(
 
     // De-duplicate concurrent requests.
     const existing = inFlight.get(chunkIndex);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) return existing.promise;
 
     const load = registerLoad(chunkIndex);
     void doFetch(chunkIndex, load);
@@ -162,7 +158,7 @@ export function createChunkRequests(
     }
 
     const pending: Promise<void>[] = [];
-    const fresh: number[] = [];
+    const queued: number[] = [];
     const { chunkMap } = store.getSnapshot().pieceTable;
     for (const chunkIndex of unique) {
       if (chunkMap.has(chunkIndex)) {
@@ -170,10 +166,10 @@ export function createChunkRequests(
         continue;
       }
       const existing = inFlight.get(chunkIndex);
-      if (existing !== undefined) pending.push(existing);
-      else fresh.push(chunkIndex);
+      if (existing?.started) pending.push(existing.promise);
+      else queued.push(chunkIndex);
     }
-    if (fresh.length === 0 && pending.length === 0) return Promise.resolve();
+    if (queued.length === 0 && pending.length === 0) return Promise.resolve();
     // Until the call settles, no eviction pass evicts a chunk it asked for,
     // the ones already in memory too.
     const release = holdRequested(unique);
@@ -204,14 +200,16 @@ export function createChunkRequests(
           });
         }
       });
-    if (fresh.length === 0) return settle(pending);
+    if (queued.length === 0) return settle(pending);
 
     // Register every chunk before the first worker calls the loader.
     const loads = new Map<number, PendingLoad>();
-    for (const chunkIndex of fresh) {
-      const load = registerLoad(chunkIndex);
+    for (const chunkIndex of queued) {
+      const existing = inFlight.get(chunkIndex);
+      const load = existing ?? registerLoad(chunkIndex);
       loads.set(chunkIndex, load);
       pending.push(load.promise);
+      if (existing) continue;
       // Settle a canceled chunk even when all workers are busy and none
       // has reached this chunk yet.
       load.controller.signal.addEventListener("abort", () => load.resolve(), { once: true });
@@ -241,11 +239,15 @@ export function createChunkRequests(
     }
 
     let cursor = 0;
-    for (let worker = 0; worker < Math.min(maxConcurrentFetches, fresh.length); worker++) {
+    for (let worker = 0; worker < Math.min(maxConcurrentFetches, queued.length); worker++) {
       void (async () => {
-        while (cursor < fresh.length) {
-          const chunkIndex = fresh[cursor++]!;
-          await doFetch(chunkIndex, loads.get(chunkIndex)!, enqueue);
+        while (cursor < queued.length) {
+          const chunkIndex = queued[cursor++]!;
+          const load = loads.get(chunkIndex)!;
+          // A new viewport can start a queued prefetch even if the original
+          // batch's workers are busy. The first worker claims it synchronously.
+          if (load.started || load.controller.signal.aborted) continue;
+          await doFetch(chunkIndex, load, enqueue);
         }
       })();
     }
@@ -267,11 +269,10 @@ export function createChunkRequests(
     if (isDisposed()) return;
     const retained = new Set(chunkIndices);
     const canceled: AbortController[] = [];
-    for (const [chunkIndex, controller] of abortControllers) {
+    for (const [chunkIndex, { controller }] of inFlight) {
       if (!retained.has(chunkIndex)) {
         // Detach before abort callbacks run so a retry gets a fresh request.
         inFlight.delete(chunkIndex);
-        abortControllers.delete(chunkIndex);
         canceled.push(controller);
       }
     }
@@ -280,10 +281,9 @@ export function createChunkRequests(
   }
 
   function abortAll(): void {
-    for (const controller of abortControllers.values()) {
+    for (const { controller } of inFlight.values()) {
       controller.abort();
     }
-    abortControllers.clear();
     inFlight.clear();
   }
 

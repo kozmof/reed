@@ -63,10 +63,12 @@ export interface StreamingDocumentLoader {
    *
    * - All viewport chunks are loaded before the returned Promise resolves.
    * - The surrounding prefetch window is pinned against LRU eviction.
-   * - Chunks just outside the window are prefetched in the background.
+   * - Chunks inside the window but outside the viewport are prefetched in the background.
    * - Chunks further away are subject to LRU eviction by the ChunkManager.
    *
-   * Each setViewport call supersedes the previous call.
+   * Each setViewport call supersedes the previous call. A newly visible chunk
+   * can start on a viewport worker while a prefetch worker is busy. The
+   * "queue" strategy still serializes all loader calls.
    */
   setViewport(startChunkIndex: ChunkIndex, endChunkIndex: ChunkIndex): Promise<void>;
 
@@ -175,11 +177,10 @@ export function createStreamingDocumentLoader(
 
   // Validate and construct the manager before mutating the store. A configuration
   // error must leave metadata and subscribers untouched.
-  const derivedMax = 1 + 2 * prefetchWindowSize + 4;
-  const cmConfig: ChunkManagerConfig = {
-    maxLoadedChunks: derivedMax,
-    ...config.chunkManagerConfig,
-  };
+  const cmConfig: ChunkManagerConfig = { ...config.chunkManagerConfig };
+  if (cmConfig.maxLoadedChunks === undefined) {
+    cmConfig.maxLoadedChunks = 1 + 2 * prefetchWindowSize + 4;
+  }
   const manager = createChunkManager(store, loader, cmConfig);
 
   // Declare all chunk metadata upfront so the store can answer total line-count
