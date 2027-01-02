@@ -73,8 +73,9 @@ interface RemoteRange {
 }
 
 /**
- * Transform intermediate ranges into final document coordinates in expected
- * O(m log m) time and O(m) space. Two randomized treaps hold starts and ends.
+ * Move each affected span through subsequent edits in expected O(m log m)
+ * time and O(m) space. Deletions retain their pre-delete extent, so an end
+ * can exceed the final length. Two randomized treaps hold starts and ends.
  * Lazy suffix shifts and interval clamps avoid replaying edits per endpoint.
  * Starts have right affinity, ends left affinity. If a range collapses, its
  * right-affinity start wins over its end when producing the final range.

@@ -11,9 +11,16 @@
  */
 
 import { describe, it, expect, beforeAll } from "vitest";
-import { createDocumentStore, createDocumentStoreFromCheckpoint } from "./store.js";
+import {
+  createDocumentStore,
+  createDocumentStoreFromCheckpoint,
+  createDocumentStoreWithEvents,
+  withTransaction,
+} from "./store.js";
 import { createCheckpoint, encodeCheckpoint, decodeCheckpoint } from "./checkpoint.js";
+import { getUndoCount } from "./history.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
+import { exportTable } from "./table-export.js";
 import { createInitialState, withLineIndexState } from "../core/state.js";
 import { DocumentActions } from "./actions.js";
 import { byteOffset } from "../../types/branded.js";
@@ -22,7 +29,12 @@ import { rebuildLineIndex, getLineStartOffset, getCharStartOffset } from "../cor
 import { reconcileViewport } from "../core/reconcile.js";
 import { getText } from "../core/piece-table.js";
 import type { LineIndexState } from "../../types/state.js";
-import { generateLargeContent, makeDeterministicRng } from "../../../test-utils/large-content.js";
+import type { RowRef } from "../../types/table.js";
+import {
+  generateLargeContent,
+  makeDeterministicRng,
+  randomInt,
+} from "../../../test-utils/large-content.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -904,6 +916,246 @@ describe("Checkpoint capture and restore", () => {
 
     assertPerf(`encode + decode (${LINES_MD.toLocaleString()} lines)`, ms, 1_000);
     expect(decodeCheckpoint(json).lineIndex.lineCount).toBe(state.lineIndex.lineCount);
+    store.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Attentions and tables
+// ---------------------------------------------------------------------------
+
+describe("Attentions and tables", () => {
+  it.each([1_000, 10_000])("200 inserts with %i attentions", (count) => {
+    const ITERS = 200;
+    const store = createDocumentStore({ content: content_sm });
+    const rng = makeDeterministicRng(43);
+    const position = () => Math.floor(rng() * (content_sm.length - 50));
+    for (let i = 0; i < count; i++) {
+      const start = position();
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 20)));
+    }
+    const ms = bench(() => {
+      store.dispatch(DocumentActions.insert(byteOffset(position()), "x"));
+    }, ITERS);
+    assertPerf(`insert × ${ITERS}, ${count} attentions`, ms, 3_000, ITERS);
+    expect(store.getSnapshot().attention.attentions.size).toBe(count);
+    store.dispose();
+  });
+
+  it.each([1, 2_000])("changes the columns of 50 000 rows with %i attentions", (count) => {
+    const rows = 50_000;
+    const store = createDocumentStore({ content: "aa\u001fbb\n".repeat(rows), table: {} });
+    for (let i = 0; i < count; i++) {
+      const start = i * 24 + 3;
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 2)));
+    }
+    const insertMs = bench(() => store.table.insertColumn(1, { value: "N" }));
+    assertPerf(`insert a column, ${count} attentions`, insertMs, 1_500);
+    const undoMs = bench(() => void store.dispatch(DocumentActions.undo()));
+    assertPerf(`undo it, ${count} attentions`, undoMs, 1_500);
+    const cells = Array.from({ length: rows }, () => ["x"]);
+    const pasteMs = bench(() => store.table.pasteCells(0, 0, cells));
+    assertPerf(`paste ${rows} cells, ${count} attentions`, pasteMs, 2_000);
+    store.dispose();
+  });
+
+  it("inserts 5 000 rows one at a time", () => {
+    const rows = 50_000;
+    const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });
+    const rng = makeDeterministicRng(7);
+    const ms = bench(() => {
+      for (let i = 0; i < 5_000; i++) store.table.insertRow(randomInt(rng, 0, rows - 1), ["x"]);
+    });
+    assertPerf("insert × 5000 at scattered rows", ms, 7_500, 5_000);
+    expect(query.getRowCount(store.getSnapshot()).resident).toBe(rows + 5_000);
+    store.dispose();
+  });
+
+  it("changes rows and columns of a table with 1 000 columns", () => {
+    const [rows, columns] = [500, 1_000];
+    const store = createDocumentStore({
+      content: `${"cell\u001f".repeat(columns - 1)}cell\n`.repeat(rows),
+      table: {},
+    });
+    store.table.insertColumn(0);
+    const changes = [
+      () => store.table.deleteRow(0, rows),
+      () => store.table.deleteColumn(1, columns / 2),
+    ];
+    for (const [i, change] of changes.entries()) {
+      const ms = bench(() => {
+        change();
+        store.dispatch(DocumentActions.undo());
+      });
+      assertPerf(`${i === 0 ? "delete all rows" : "delete 500 columns"} and undo`, ms, 1_000, 1);
+    }
+    expect(query.getColumnCount(store.getSnapshot())).toBe(columns + 1);
+    store.dispose();
+  });
+
+  it("reads mixed table history events after a wide paste", () => {
+    const width = 2_000;
+    const store = createDocumentStoreWithEvents({
+      content: "a\u001f".repeat(width) + "b\n",
+      table: {},
+      reconcileMode: "none",
+    });
+    withTransaction(
+      store,
+      () => {
+        store.table.pasteCells(0, 0, [Array<string>(width).fill("xx")]);
+        store.dispatch(DocumentActions.insert(byteOffset(3 * width), "x"));
+      },
+      { groupHistory: true },
+    );
+    let count = 0;
+    store.addEventListener("table-change", (event) => {
+      count += event.changes.length;
+    });
+    const ms = bench(() => {
+      store.dispatch(DocumentActions.undo());
+      store.dispatch(DocumentActions.redo());
+    });
+    expect(count).toBe(2 * (width + 1));
+    assertPerf("mixed table history events after a wide paste", ms, 1_000);
+    store.dispose();
+  });
+
+  it("takes remote text with a long history", () => {
+    const rows = 2_000;
+    const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });
+    for (let i = 0; i < 100; i++) {
+      store.table.pasteCells(
+        0,
+        0,
+        Array.from({ length: rows }, () => [String(i)]),
+      );
+    }
+    const ITERS = 500;
+    const ms = bench(() => {
+      const change = { type: "insert", start: byteOffset(0), text: "x" } as const;
+      store.dispatch(DocumentActions.applyRemote([change]));
+    }, ITERS);
+    assertPerf("remote insert after 100 pastes", ms, 1_000, ITERS);
+    expect(getUndoCount(store.getSnapshot())).toBe(100);
+    store.dispose();
+  });
+
+  it("tells listeners which of 12 000 rows were deleted", () => {
+    const rows = 12_000;
+    const store = createDocumentStoreWithEvents({
+      content: "a\u001fb\n".repeat(rows),
+      table: {},
+    });
+    let ranges = 0;
+    store.addEventListener("content-change", ({ affectedRanges }) => {
+      ranges = affectedRanges.length;
+    });
+    const odd = Array.from({ length: rows / 2 }, (_, i) => ({
+      first: [0, 2 * i + 1] as const,
+      count: 1,
+    }));
+    const ms = bench(() => {
+      store.dispatch(
+        DocumentActions.applyTableChanges([{ type: "row-delete", id: "odd", rows: odd }]),
+      );
+    });
+    assertPerf("delete every other row, with a listener", ms, 1_500);
+    expect(ranges).toBe(rows / 2);
+    store.dispose();
+  });
+
+  it.each([
+    ["rows of the file, with 1 000 attentions", 1_000, false],
+    ["rows of one insert", 0, true],
+  ] as const)("deletes every other one of 32 000 %s", (name, count, inserted) => {
+    const rows = 32_000;
+    const store = createDocumentStore({
+      content: "a\u001fb\n".repeat(inserted ? 1 : rows),
+      table: {},
+    });
+    if (inserted) {
+      const cells = Array.from({ length: rows }, () => ["x"]);
+      store.table.insertRows(0, cells, { side: "after" });
+    }
+    for (let i = 0; i < count; i++) {
+      const start = i * 128;
+      store.dispatch(DocumentActions.createAttention(byteOffset(start), byteOffset(start + 3)));
+    }
+    const [source] = query.getRowRef(store.getSnapshot(), 1)!;
+    const ranges = Array.from({ length: rows / 2 }, (_, i) => ({
+      first: [source, 2 * i] as unknown as RowRef,
+      count: 1,
+    }));
+    const before = query.getRowCount(store.getSnapshot()).resident;
+    const change = { type: "row-delete", id: "odd", rows: ranges } as const;
+    const ms = bench(() => void store.dispatch(DocumentActions.applyTableChanges([change])));
+    assertPerf(`delete scattered ${name}`, ms, 3_000);
+    expect(query.getRowCount(store.getSnapshot()).resident).toBe(before - rows / 2);
+    const undoMs = bench(() => void store.dispatch(DocumentActions.undo()));
+    assertPerf("undo it", undoMs, 3_000);
+    expect(query.getRowCount(store.getSnapshot()).resident).toBe(before);
+    store.dispose();
+  });
+
+  it("exports 4 000 chunks before any of them is loaded", async () => {
+    const chunks = 4_000;
+    const store = createDocumentStore({ chunked: true, table: {}, totalFileSize: 4 * chunks });
+    const metadata = Array.from({ length: chunks }, (_, chunkIndex) => ({
+      chunkIndex,
+      byteLength: 4,
+      lineCount: 1,
+    }));
+    store.dispatch(DocumentActions.declareChunkMetadata(metadata, 2));
+    const data = utf8Encoder.encode("a\u001fb\n");
+    const restored = createDocumentStoreFromCheckpoint(createCheckpoint(store.getEagerSnapshot()), {
+      table: {},
+    });
+    for (const [name, { getSnapshot }] of Object.entries({ declared: store, restored })) {
+      let length = 0;
+      const start = performance.now();
+      for await (const piece of exportTable(getSnapshot(), "csv", { loadChunk: () => data })) {
+        length += piece.length;
+      }
+      assertPerf(`export of ${chunks} chunks, ${name}`, performance.now() - start, 2_000);
+      expect(length).toBe(4 * chunks);
+    }
+  });
+
+  it("pastes into 6 000 rows between deleted ones, and edits each in one group", () => {
+    const rows = 12_000;
+    const store = createDocumentStore({ content: "a\u001fb\n".repeat(rows), table: {} });
+    const every = (rest: number) =>
+      Array.from({ length: rows / 2 }, (_, i) => ({
+        first: [0, 2 * i + rest] as const,
+        count: 1,
+      }));
+    store.table.setCell(1, 0, "edited");
+    const deleteMs = bench(() => {
+      store.dispatch(
+        DocumentActions.applyTableChanges([{ type: "row-delete", id: "odd", rows: every(1) }]),
+      );
+    });
+    assertPerf("delete every other row", deleteMs, 1_500);
+    const pasteMs = bench(() => {
+      store.table.pasteCells(
+        0,
+        0,
+        Array.from({ length: rows / 2 }, () => ["x"]),
+      );
+    });
+    assertPerf("paste between deleted rows", pasteMs, 1_000);
+    const groupMs = bench(() => {
+      withTransaction(
+        store,
+        () => {
+          for (let row = 0; row < rows / 2; row++) store.table.setCell(row, 1, "y");
+        },
+        { groupHistory: true },
+      );
+    });
+    assertPerf("set cells one by one in a group", groupMs, 2_000);
+    expect(query.getCellText(store.getSnapshot(), rows / 2 - 1, 1)).toBe("y");
     store.dispose();
   });
 });

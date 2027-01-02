@@ -34,9 +34,9 @@ describe("getVisibleLineRange", () => {
 
     // First visible line: 200 / 20 = 10
     // Visible lines: 400 / 20 = 20
-    // With overscan 5: lines 5-35
+    // With overscan 5: lines 5-34
     expect(result.startLine).toBe(5);
-    expect(result.endLine).toBe(35);
+    expect(result.endLine).toBe(34);
   });
 
   it("should clamp to document bounds", () => {
@@ -61,10 +61,10 @@ describe("getVisibleLineRange", () => {
 
     const result = getVisibleLineRange(scroll, 50, 10);
 
-    // First visible: 5, last visible: 15
-    // With overscan 10: lines 0-25
+    // First visible: 5, last visible: 14
+    // With overscan 10: lines 0-24
     expect(result.startLine).toBe(0); // Clamped
-    expect(result.endLine).toBe(25);
+    expect(result.endLine).toBe(24);
   });
 
   it("should handle zero scroll", () => {
@@ -77,7 +77,7 @@ describe("getVisibleLineRange", () => {
     const result = getVisibleLineRange(scroll, 1000, 5);
 
     expect(result.startLine).toBe(0);
-    expect(result.endLine).toBe(10); // 5 visible + 5 overscan
+    expect(result.endLine).toBe(9); // 5 visible + 5 overscan
   });
 
   it("should return a finite top range for invalid line height", () => {
@@ -103,8 +103,25 @@ describe("getVisibleLineRange", () => {
 
     const result = getVisibleLineRange(scroll, 100, -3);
 
-    expect(result).toEqual({ startLine: 0, endLine: 5 });
+    expect(result).toEqual({ startLine: 0, endLine: 4 });
   });
+
+  it.each([
+    [0, 100, 0, 4],
+    [0.5, 100, 0, 5],
+    [25, 15, 1, 1],
+    [25, 15.5, 1, 2],
+    [25, 0, 0, -1],
+    [25, -1, 0, -1],
+  ])(
+    "uses the visible pixels at top %i and height %i",
+    (scrollTop, viewportHeight, startLine, endLine) => {
+      expect(getVisibleLineRange({ scrollTop, viewportHeight, lineHeight: 20 }, 100, 0)).toEqual({
+        startLine,
+        endLine,
+      });
+    },
+  );
 
   it("should return an empty range when totalLines is zero", () => {
     const scroll: ScrollPosition = {
@@ -118,6 +135,18 @@ describe("getVisibleLineRange", () => {
 });
 
 describe("getVisibleLines", () => {
+  it("returns an empty viewport for invalid line bounds even with overscan", () => {
+    const state = createInitialState({ content: "a\nb\nc" });
+    const view = { startLine: 0, visibleLineCount: 1, overscan: 1 };
+    for (const key of Object.keys(view)) {
+      for (const value of [NaN, Infinity, -Infinity, 0.5]) {
+        const result = getVisibleLines(state, { ...view, [key]: value });
+        expect(result.lines).toEqual([]);
+        expect([result.firstLine, result.lastLine]).toEqual([0, -1]);
+      }
+    }
+  });
+
   it("should return sentinel line for empty document", () => {
     const state = createInitialState();
     const result = getVisibleLines(state, {
@@ -412,6 +441,99 @@ describe("estimateTotalHeight", () => {
     };
 
     expect(estimateTotalHeight(state, config)).toBe(20);
+  });
+});
+
+describe("chunked UTF-8 rendering", () => {
+  function load(...chunks: Uint8Array[]) {
+    return documentReducer(
+      createInitialState({ chunked: true }),
+      DocumentActions.loadChunks(chunks.map((data, chunkIndex) => ({ chunkIndex, data }))),
+    );
+  }
+
+  it("uses the bytes consumed by replacements, including incomplete sequences across chunks", () => {
+    const state = load(
+      Uint8Array.of(0xff, 0x61, 0xe2),
+      Uint8Array.of(0x82, 0x62, 0xef, 0xbf, 0xbd, 0x63),
+    );
+    // The three replacement characters in "�a�b�c" consume one, two and three bytes.
+    for (const [column, position] of [0, 1, 2, 4, 5, 8, 9].entries()) {
+      expect(lineColumnToPosition(state, 0, column)).toBe(position);
+      expect(positionToLineColumn(state, byteOffset(position))).toEqual({ line: 0, column });
+    }
+    expect(charOffsetsToSelection(state, { anchor: charOffset(1), head: charOffset(3) })).toEqual({
+      anchor: 1,
+      head: 4,
+    });
+    expect(
+      getVisibleLines(state, {
+        startLine: 0,
+        visibleLineCount: 1,
+        startColumn: 1,
+        maxColumns: 3,
+      }).lines[0],
+    ).toMatchObject({ content: "a�b", contentStartColumn: 1 });
+  });
+
+  it("advances through multiple blocks of stray continuation bytes", () => {
+    const run = new Uint8Array(8193).fill(0x80);
+    const state = load(run, Uint8Array.of(0x61));
+    expect(positionToLineColumn(state, byteOffset(run.length))).toEqual({
+      line: 0,
+      column: run.length,
+    });
+    expect(lineColumnToPosition(state, 0, 1)).toBe(run.length);
+    expect(
+      charOffsetsToSelection(state, { anchor: charOffset(0), head: charOffset(4096) }),
+    ).toEqual({ anchor: 0, head: run.length });
+    expect(
+      getVisibleLines(state, {
+        startLine: 0,
+        visibleLineCount: 1,
+        startColumn: 4095,
+        maxColumns: 2,
+      }).lines[0],
+    ).toMatchObject({ content: "��", contentStartColumn: 4095 });
+  });
+
+  it("round-trips editable byte boundaries in randomly fragmented text", () => {
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    let seed = 817;
+    function randomByte() {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed >>> 24;
+    }
+    for (let round = 0; round < 20; round++) {
+      const bytes = Uint8Array.from({ length: 100 }, randomByte);
+      bytes.set([0xef, 0xbb, 0xbf, 0x0d, 0x0a, 0xf0, 0x9f, 0x98, 0x80, 0xff], 0);
+      const chunks: Uint8Array[] = [];
+      for (let i = 0; i < bytes.length; ) {
+        const size = 1 + (randomByte() % 13);
+        chunks.push(bytes.slice(i, i + size));
+        i += size;
+      }
+      const state = load(...chunks);
+      for (let i = 0; i <= bytes.length; i++) {
+        if (i < bytes.length && (bytes[i]! & 0xc0) === 0x80) continue;
+        const column = charOffset(decoder.decode(bytes.subarray(0, i)).length);
+        const chars = { anchor: column, head: column };
+        const selection = { anchor: byteOffset(i), head: byteOffset(i) };
+        expect(selectionToCharOffsets(state, selection)).toEqual(chars);
+        expect(charOffsetsToSelection(state, chars)).toEqual(selection);
+      }
+    }
+  });
+
+  it("keeps a surrogate pair intact across both a block and a chunk boundary", () => {
+    const state = load(
+      new TextEncoder().encode("x".repeat(4095)),
+      Uint8Array.of(0xf0, 0x9f),
+      Uint8Array.of(0x98, 0x80, 0x61),
+    );
+    expect(lineColumnToPosition(state, 0, 4096)).toBe(4099);
+    expect(lineColumnToPosition(state, 0, 4097)).toBe(4099);
+    expect(positionToLineColumn(state, byteOffset(4099))).toEqual({ line: 0, column: 4097 });
   });
 });
 

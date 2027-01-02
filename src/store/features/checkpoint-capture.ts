@@ -1,14 +1,12 @@
 /** Capture an eager document state as a JSON-safe checkpoint. */
 import type {
   DocumentState,
-  PieceTableState,
   PieceNode,
   LineIndexState,
   SelectionState,
   HistoryState,
   HistoryEntry,
   HistoryChange,
-  HistorySelectionState,
   DocumentMetadata,
   ChunkMetadata,
 } from "../../types/state.js";
@@ -29,7 +27,9 @@ import type {
   CheckpointHistory,
   CheckpointHistoryEntry,
   CheckpointHistoryChange,
+  CheckpointCellSelection,
   CheckpointHistorySelection,
+  CheckpointLogicalChange,
   CheckpointMetadata,
   CheckpointAttention,
   CheckpointAttentionLayer,
@@ -42,6 +42,13 @@ import { resolveAllAttentions } from "../core/attention.js";
 import { encodeBase64 } from "../core/base64.js";
 import { unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
 import { scanPieceLines } from "../core/decoded-metrics.js";
+import {
+  captureCellSelection,
+  captureLogicalChange,
+  captureTable,
+  fileBytesOfChunk,
+} from "./checkpoint-table.js";
+import { isTextChange } from "./history-entry.js";
 
 function fail(code: CheckpointErrorCode, message: string): never {
   throw new CheckpointError(code, message);
@@ -66,10 +73,10 @@ function capturePiece(piece: PieceNode): CheckpointPiece {
   }
 }
 
-function captureChunks(chunkMap: ReadonlyMap<number, ReadonlyUint8Array>): CheckpointChunk[] {
+function captureChunks(state: DocumentState): CheckpointChunk[] {
   const chunks: CheckpointChunk[] = [];
-  for (const [chunkIndex, bytes] of chunkMap) {
-    chunks.push([chunkIndex, encodeBase64(unwrapReadonlyUint8Array(bytes))]);
+  for (const chunkIndex of state.pieceTable.chunkMap.keys()) {
+    chunks.push([chunkIndex, encodeBase64(fileBytesOfChunk(state, chunkIndex))]);
   }
   return chunks.sort((a, b) => a[0] - b[0]);
 }
@@ -87,7 +94,8 @@ function captureChunkMetadata(
   return entries.sort((a, b) => a[0] - b[0]);
 }
 
-function capturePieceTable(pieceTable: PieceTableState): CheckpointPieceTable {
+function capturePieceTable(state: DocumentState): CheckpointPieceTable {
+  const { pieceTable } = state;
   return {
     nextPieceID: pieceTable.nextPieceID,
     totalLength: pieceTable.totalLength,
@@ -97,7 +105,7 @@ function capturePieceTable(pieceTable: PieceTableState): CheckpointPieceTable {
     nextExpectedChunk: pieceTable.nextExpectedChunk,
     totalFileSize: pieceTable.totalFileSize,
     loadedChunks: [...pieceTable.loadedChunks].sort((a, b) => a - b),
-    chunks: captureChunks(pieceTable.chunkMap),
+    chunks: captureChunks(state),
     chunkMetadata: captureChunkMetadata(pieceTable.chunkMetadata),
     pieces: collectPieces(pieceTable.root).map(capturePiece),
   };
@@ -125,8 +133,10 @@ function captureSelection(selection: SelectionState): CheckpointSelection {
 }
 
 /** Capture a history selection, whose key -1 means no chunk (see `HistoryAnchor`). */
-function captureHistorySelection(selection: HistorySelectionState): CheckpointHistorySelection {
-  return captureRanges(selection, -1);
+function captureHistorySelection(
+  selection: HistoryEntry["selectionBefore"],
+): CheckpointHistorySelection | CheckpointCellSelection {
+  return "ranges" in selection ? captureRanges(selection, -1) : captureCellSelection(selection);
 }
 
 /**
@@ -167,7 +177,10 @@ function captureBytes(bytes: ReadonlyUint8Array | undefined): string | undefined
   return bytes === undefined ? undefined : encodeBase64(unwrapReadonlyUint8Array(bytes));
 }
 
-function captureHistoryChange(change: HistoryChange): CheckpointHistoryChange {
+function captureHistoryChange(
+  change: HistoryChange,
+): CheckpointHistoryChange | CheckpointLogicalChange {
+  if (!isTextChange(change)) return captureLogicalChange(change);
   const bytes = captureBytes(change.bytes);
   switch (change.type) {
     case "insert":
@@ -220,9 +233,19 @@ function captureMetadata(metadata: DocumentMetadata): CheckpointMetadata {
   };
 }
 
-function captureAttention(attention: AttentionLayerState): CheckpointAttentionLayer {
+/**
+ * The attentions that resolve. One is left without a piece when the document becomes
+ * empty, and stays so. Restore rejects such an attention, so it is not captured.
+ */
+function captureAttention(
+  root: PieceNode | null,
+  attention: AttentionLayerState,
+): CheckpointAttentionLayer {
   const attentions: CheckpointAttention[] = [];
+  if (attention.attentions.size === 0) return { nextID: attention.nextID, attentions };
+  const resolved = resolveAllAttentions(root, attention);
   for (const entry of attention.attentions.values()) {
+    if (!resolved.has(entry.id)) continue;
     attentions.push([
       entry.id,
       entry.start.pieceID,
@@ -244,6 +267,12 @@ function captureNormalizedCheckpoint(state: DocumentState<"eager">): DocumentChe
     fail(
       "CHUNKED_NORMALIZE",
       "normalized capture is not available for chunked documents: flattening a partially-loaded file to text would drop its unloaded ranges",
+    );
+  }
+  if (state.table !== undefined && state.table.operations.size > 0) {
+    fail(
+      "TABLE_NORMALIZE",
+      "normalized capture is not available for a table with row or column operations: rows and columns are named by their place in the file",
     );
   }
 
@@ -296,6 +325,7 @@ function captureNormalizedCheckpoint(state: DocumentState<"eager">): DocumentChe
     history: captureHistory(state.history),
     metadata: captureMetadata(state.metadata),
     attention: { nextID: state.attention.nextID, attentions },
+    ...(state.table !== undefined && { table: captureTable(state) }),
   };
 }
 
@@ -309,7 +339,8 @@ function captureNormalizedCheckpoint(state: DocumentState<"eager">): DocumentChe
  * @param state - Fully reconciled state to capture
  * @param options - Capture fidelity and add-buffer compaction
  * @throws CheckpointError with code `CHUNKED_NORMALIZE` for a normalized capture
- *         of a chunked document
+ *         of a chunked document, or `TABLE_NORMALIZE` for one of a table with row or
+ *         column operations
  */
 export function createCheckpoint(
   state: DocumentState<"eager">,
@@ -338,12 +369,13 @@ export function createCheckpoint(
     mode,
     revision: source.revision,
     selectionRevision: source.selectionRevision,
-    pieceTable: capturePieceTable(source.pieceTable),
+    pieceTable: capturePieceTable(source),
     lineIndex: captureLineIndex(source.lineIndex),
     selection: captureSelection(source.selection),
     history: captureHistory(source.history),
     metadata: captureMetadata(source.metadata),
-    attention: captureAttention(source.attention),
+    attention: captureAttention(source.pieceTable.root, source.attention),
+    ...(source.table !== undefined && { table: captureTable(source) }),
   };
 }
 

@@ -51,7 +51,7 @@ import {
   type RootToLeafInsertPath,
 } from "./rb-tree.js";
 import { textEncoder, textDecoder, contentDecoder, isContinuationByte } from "./encoding.js";
-import { GrowableBuffer } from "./growable-buffer.js";
+import { GrowableBuffer, readAddBuffer } from "./growable-buffer.js";
 import {
   NO_CHUNK,
   asFittedKey,
@@ -68,44 +68,6 @@ import { inOrderPieces } from "./piece-table-stream.js";
 export { getValueStream, inOrderPieces } from "./piece-table-stream.js";
 export { residentStartIsFileStart } from "./chunk-anchor.js";
 export type { DocumentChunk, StreamOptions } from "./piece-table-stream.js";
-
-// =============================================================================
-// Chunk Integrity
-// =============================================================================
-
-/**
- * Validate that a chunk's byte length is consistent with the declared file
- * geometry. A chunk with declared metadata must have the declared length. With
- * a declared layout, only a chunk in the layout is accepted. Without one, a
- * chunk with no metadata only has to fit in a known `totalFileSize`.
- *
- * Loading and checkpoint restore share this check, so every chunk that loads
- * also restores.
- */
-export function isChunkByteLengthValid(
-  pieceTable: Pick<PieceTableState, "chunkOffsets" | "totalFileSize" | "chunkMetadata">,
-  chunkIndex: number,
-  byteLength: number,
-): boolean {
-  const { chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
-  const declared = chunkMetadata.get(chunkIndex);
-  if (declared !== undefined) return byteLength === declared.byteLength;
-  return chunkOffsets === null && (totalFileSize === 0 || byteLength <= totalFileSize);
-}
-
-/** The declared geometry `isChunkByteLengthValid` checks a chunk against, for messages. */
-export function describeChunkGeometry(
-  pieceTable: Parameters<typeof isChunkByteLengthValid>[0],
-  chunkIndex: number,
-): string {
-  const { chunkOffsets, totalFileSize, chunkMetadata } = pieceTable;
-  const declared = chunkMetadata.get(chunkIndex);
-  return [
-    ...(chunkOffsets !== null ? [`declared chunks=${chunkOffsets.length - 1}`] : []),
-    ...(declared !== undefined ? [`declared byteLength=${declared.byteLength}`] : []),
-    ...(totalFileSize > 0 ? [`totalFileSize=${totalFileSize}`] : []),
-  ].join(", ");
-}
 
 // =============================================================================
 // In-Order Traversal Helpers
@@ -191,7 +153,7 @@ export function getBufferSlice(state: PieceTableState, ref: BufferReference): Ui
         ref.start + ref.length,
       );
     case "add":
-      return state.addBuffer.rawSubarray(ref.start, ref.start + ref.length).slice();
+      return state.addBuffer.rawSubarray(ref.start, ref.start + ref.length);
     case "chunk": {
       const chunk = state.chunkMap.get(ref.chunkIndex);
       if (chunk === undefined) throw new Error(`Chunk ${ref.chunkIndex} is not loaded`);
@@ -243,7 +205,7 @@ function getPieceBufferRaw(
         piece.start + end,
       );
     case "add":
-      return state.addBuffer.rawSubarray(piece.start + start, piece.start + end);
+      return readAddBuffer(state.addBuffer, piece.start + start, piece.start + end);
     case "chunk": {
       const chunk = state.chunkMap.get(piece.chunkIndex);
       if (chunk === undefined) throw new Error(`Chunk ${piece.chunkIndex} is not loaded`);
@@ -1111,7 +1073,8 @@ export interface PieceTableEdit {
  * in ascending order, and they must not overlap. `inserted` holds the bytes they
  * insert, one edit after the other.
  *
- * Attention points are not migrated, so only use this when there are none.
+ * Attention points are not migrated. The caller does that for the pieces that the edits
+ * touch (see `attentionEndsTouched`). Every other piece keeps its ID.
  *
  * Each subtree takes the edits that fall in it and is returned as it is without
  * any, so k edits in m pieces cost O(k log(m/k + 1)) instead of copying a whole
@@ -1249,7 +1212,7 @@ function decoderFromStart(state: PieceTableState): TextDecoder {
 }
 
 /**
- * Get the entire document content as a string.
+ * Get the resident document content as a string. Unloaded chunks are omitted.
  *
  * A byte order mark at the start of the file is stripped. In chunk mode, while
  * a chunk before the first resident byte is not loaded, a U+FEFF that starts

@@ -40,6 +40,9 @@ const tailOwners = new WeakMap<Uint8Array, GrowableBuffer>();
 const flatViews = new WeakMap<GrowableBuffer, ReadonlyUint8Array>();
 const MAX_TAIL_BYTES = 65536;
 
+/** Internal zero-copy access for piece readers. Never expose the result to callers. */
+export let readAddBuffer: (buffer: GrowableBuffer, start: number, end: number) => Uint8Array;
+
 /** Append-only segments share immutable prefixes across snapshot branches. */
 export class GrowableBuffer {
   #prefix: Segment | null = null;
@@ -57,7 +60,7 @@ export class GrowableBuffer {
 
   /**
    * Where the segment that holds the newest bytes starts. A range from here on
-   * lies in one segment, so `rawSubarray` reads it without copying.
+   * lies in one segment, so `readAddBuffer` reads it without copying.
    */
   get lastSegmentStart(): number {
     return this.#prefix?.length ?? 0;
@@ -153,6 +156,16 @@ export class GrowableBuffer {
       };
   }
 
+  /** Return an independent, writable copy of the requested bytes. */
+  rawSubarray(start: number, end: number): Uint8Array {
+    return new Uint8Array(this.#rawSubarray(start, end));
+  }
+
+  // Keep borrowed views off the snapshot and its prototype.
+  static {
+    readAddBuffer = (buffer, start, end) => buffer.#rawSubarray(start, end);
+  }
+
   /**
    * Raw view for internal read paths that unwrap immediately. Avoids the
    * generator walk and readonly proxies of `subarray`, which dominate per-piece
@@ -161,7 +174,7 @@ export class GrowableBuffer {
    * in one segment. Cross-segment ranges copy the requested bytes.
    * Callers must not mutate the result.
    */
-  rawSubarray(start: number, end: number): Uint8Array {
+  #rawSubarray(start: number, end: number): Uint8Array {
     if (start < 0 || end > this.length || start > end) {
       throw new Error(
         `GrowableBuffer: out-of-bounds read [${start}, ${end}) exceeds valid length ${this.length}`,

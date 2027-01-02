@@ -18,7 +18,7 @@ import { getRedoCount, getUndoCount } from "./history.js";
 import { HISTORY_CHANGE_OVERHEAD, HISTORY_ENTRY_OVERHEAD } from "./history-group.js";
 import { getValue } from "../core/piece-table.js";
 import { byteOffset } from "../../types/branded.js";
-import type { DocumentStoreConfigBase } from "../../types/state.js";
+import type { DocumentStoreConfigBase, HistoryTextChange } from "../../types/state.js";
 import type { DocumentStore, ReconcilableDocumentStore } from "../../types/store.js";
 import type { ContentChangeEvent, HistoryDropEvent } from "./events.js";
 
@@ -172,8 +172,13 @@ describe.each(factories)("groupHistory with %s", (_, create) => {
     const late = store.getSnapshot();
     insert(store, 0, "3");
     store.commitTransaction();
-    expect(early.history.undoStack!.last.changes.map((c) => c.text)).toEqual(["1"]);
-    expect(late.history.undoStack!.last.changes.map((c) => c.text)).toEqual(["1", "2"]);
+    expect(early.history.undoStack!.last.changes.map((c) => (c as HistoryTextChange).text)).toEqual(
+      ["1"],
+    );
+    expect(late.history.undoStack!.last.changes.map((c) => (c as HistoryTextChange).text)).toEqual([
+      "1",
+      "2",
+    ]);
   });
 
   it("starts a new entry after UNDO inside the group", () => {

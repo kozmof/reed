@@ -2,7 +2,15 @@ import type { ReadonlyUint8Array } from "../../types/branded.js";
 
 const READONLY_UINT8_ARRAY_ERROR = "Cannot mutate a read-only Uint8Array";
 
-const UINT8_ARRAY_MUTATORS = new Set(["copyWithin", "fill", "reverse", "set", "sort"]);
+const UINT8_ARRAY_MUTATORS = new Set([
+  "copyWithin",
+  "fill",
+  "reverse",
+  "set",
+  "setFromBase64",
+  "setFromHex",
+  "sort",
+]);
 
 const UINT8_ARRAY_CALLBACKS = new Set([
   "forEach",
@@ -21,6 +29,14 @@ const UINT8_ARRAY_CALLBACKS = new Set([
 const rawBytesByReadonly = new WeakMap<ReadonlyUint8Array, Uint8Array>();
 const readonlyBytesByRaw = new WeakMap<Uint8Array, ReadonlyUint8Array>();
 
+// Read the intrinsic typed-array tag across realms, ignoring any tag supplied
+// by a caller. Reed's proxies have no typed-array slots of their own.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+export function isUint8Array(value: unknown): value is ReadonlyUint8Array {
+  const raw = rawBytesByReadonly.get(value as ReadonlyUint8Array) ?? value;
+  return Reflect.get(typedArrayPrototype, Symbol.toStringTag, raw) === "Uint8Array";
+}
+
 const rawMapByReadonly = new WeakMap<ReadonlyMap<object, unknown>, Map<object, unknown>>();
 const readonlyMapByRaw = new WeakMap<Map<object, unknown>, ReadonlyMap<object, unknown>>();
 
@@ -34,7 +50,7 @@ function throwReadonlyUint8ArrayMutation(): never {
 /**
  * Wrap `bytes` in a proxy that refuses mutation.
  *
- * Each `.buffer` access copies the view's bytes with `target.slice().buffer`.
+ * Each `.buffer` access copies only the view's bytes, starting at byte offset zero.
  * The copy is not cached. Avoid repeated reads, especially inside piece loops.
  *
  * Use {@link unwrapReadonlyUint8Array} for internal reads through a trusted
@@ -54,8 +70,9 @@ export function asReadonlyUint8Array(bytes: Uint8Array | ReadonlyUint8Array): Re
   proxy = new Proxy(raw, {
     get(target, prop) {
       if (prop === "buffer") {
-        return target.slice().buffer;
+        return new Uint8Array(target).buffer;
       }
+      if (prop === "byteOffset") return 0;
 
       if (prop === "subarray") {
         return (begin?: number, end?: number) => asReadonlyUint8Array(target.subarray(begin, end));

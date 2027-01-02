@@ -10,7 +10,12 @@
 import type { DocumentAction } from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { DocumentActions } from "./actions.js";
-import { utf8ByteLength } from "../core/encoding.js";
+import {
+  isSurrogatePairAt,
+  normalizeLineEndings,
+  splitsCRLF,
+  utf8ByteLength,
+} from "../core/encoding.js";
 import { charToByteOffset } from "../core/piece-table-offset-convert.js";
 import { $beginCost, $proveCtx, type LinearCost, type QuadCost } from "../../types/cost-doc.js";
 
@@ -420,11 +425,13 @@ function consolidateEdits(edits: DiffEdit[]): DiffEdit[] {
  *
  * @param oldContent - The current document content
  * @param newContent - The desired new content
+ * @param lineEnding - When the reducer normalizes inserts, use its line ending for offsets
  * @returns Array of DocumentActions to apply
  */
 export function computeSetValueActions(
   oldContent: string,
   newContent: string,
+  lineEnding?: "lf" | "crlf" | "cr",
 ): QuadCost<DocumentAction[]> {
   if (oldContent === newContent) {
     return $proveCtx($beginCost("O(n^2)"), []);
@@ -441,70 +448,64 @@ export function computeSetValueActions(
   if (containsSurrogateCodeUnit(oldContent) || containsSurrogateCodeUnit(newContent)) {
     return $proveCtx(
       $beginCost("O(n^2)"),
-      computeSetValueActionsOptimized(oldContent, newContent) as DocumentAction[],
+      singleReplacement(oldContent, newContent, lineEnding !== undefined) as DocumentAction[],
     );
   }
 
   const diffResult = diff(oldContent, newContent);
   const actions: DocumentAction[] = [];
 
-  // Collect operations at their original UTF-16 offsets. Track the byte
-  // offset changes when applying them in document order below.
-  interface PendingOp {
-    type: "insert" | "delete";
-    position: number; // UTF-16 offset in the original content.
-    text: string;
-  }
+  const edits =
+    lineEnding !== undefined && diffResult.edits.some((edit) => splitsCRLF(newContent, edit.newPos))
+      ? wholeLineEndings(diffResult.edits, oldContent, newContent)
+      : diffResult.edits;
 
-  const ops: PendingOp[] = [];
-
-  for (const edit of diffResult.edits) {
+  // Walk the bytes of the result in order. A deletion leaves the cursor in
+  // place, while an insertion advances it by what the reducer actually writes.
+  let cursor = 0;
+  for (const edit of edits) {
     if (edit.type === "delete") {
-      ops.push({
-        type: "delete",
-        position: edit.oldPos,
-        text: edit.text,
-      });
-    } else if (edit.type === "insert") {
-      ops.push({
-        type: "insert",
-        position: edit.oldPos,
-        text: edit.text,
-      });
-    }
-  }
-
-  // Retain offsets only for edit boundaries, not every character in the document.
-  const positions = [...new Set(ops.map((op) => op.position))].sort((a, b) => a - b);
-  const charToByteMap = new Map<number, number>();
-  let previousPosition = 0;
-  let bytes = 0;
-  for (const position of positions) {
-    bytes += utf8ByteLength(oldContent.slice(previousPosition, position));
-    charToByteMap.set(position, bytes);
-    previousPosition = position;
-  }
-
-  // Process operations, adjusting byte positions as earlier edits change the document.
-  let byteOffsetDelta = 0;
-
-  for (const op of ops) {
-    // Convert string position to byte position using the pre-built map (O(1))
-    const bytePos = charToByteMap.get(op.position)! + byteOffsetDelta;
-
-    if (op.type === "delete") {
-      const deleteByteLen = utf8ByteLength(op.text);
       actions.push(
-        DocumentActions.delete(byteOffset(bytePos), byteOffset(bytePos + deleteByteLen)),
+        DocumentActions.delete(byteOffset(cursor), byteOffset(cursor + utf8ByteLength(edit.text))),
       );
-      byteOffsetDelta -= deleteByteLen;
-    } else if (op.type === "insert") {
-      actions.push(DocumentActions.insert(byteOffset(bytePos), op.text));
-      byteOffsetDelta += utf8ByteLength(op.text);
+    } else if (edit.type === "insert") {
+      actions.push(DocumentActions.insert(byteOffset(cursor), edit.text));
+      cursor += utf8ByteLength(
+        lineEnding === undefined ? edit.text : normalizeLineEndings(edit.text, lineEnding),
+      );
+    } else {
+      cursor += utf8ByteLength(edit.text);
     }
   }
-
   return $proveCtx($beginCost("O(n^2)"), actions);
+}
+
+/**
+ * Keep unchanged runs between edits, trimming any half of a target CRLF
+ * from their edges so the reducer normalizes the pair in a single insert.
+ */
+function* wholeLineEndings(
+  edits: readonly DiffEdit[],
+  oldText: string,
+  newText: string,
+): Generator<Pick<DiffEdit, "type" | "text">> {
+  let oldStart = 0;
+  let newStart = 0;
+  for (const { type, text, oldPos, newPos } of edits) {
+    if (type !== "equal") continue;
+    const start = splitsCRLF(newText, newPos) ? 1 : 0;
+    const end = text.length - (splitsCRLF(newText, newPos + text.length) ? 1 : 0);
+    if (start >= end) continue;
+    if (oldStart < oldPos + start)
+      yield { type: "delete", text: oldText.slice(oldStart, oldPos + start) };
+    if (newStart < newPos + start)
+      yield { type: "insert", text: newText.slice(newStart, newPos + start) };
+    yield { type, text: text.slice(start, end) };
+    oldStart = oldPos + end;
+    newStart = newPos + end;
+  }
+  if (oldStart < oldText.length) yield { type: "delete", text: oldText.slice(oldStart) };
+  if (newStart < newText.length) yield { type: "insert", text: newText.slice(newStart) };
 }
 
 /**
@@ -519,24 +520,10 @@ function stringIndexToByteIndex(str: string, index: number): number {
   return charToByteOffset(str, index);
 }
 
-/**
- * Check if a character code is a low surrogate (second half of surrogate pair).
- */
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/**
- * Check if a character code is a high surrogate (first half of surrogate pair).
- */
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
 function containsSurrogateCodeUnit(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
-    if (isHighSurrogate(code) || isLowSurrogate(code)) return true;
+    if (code >= 0xd800 && code <= 0xdfff) return true;
   }
   return false;
 }
@@ -548,6 +535,14 @@ function containsSurrogateCodeUnit(text: string): boolean {
 export function computeSetValueActionsOptimized(
   oldContent: string,
   newContent: string,
+): LinearCost<DocumentAction[]> {
+  return singleReplacement(oldContent, newContent, false);
+}
+
+function singleReplacement(
+  oldContent: string,
+  newContent: string,
+  normalize: boolean,
 ): LinearCost<DocumentAction[]> {
   if (oldContent === newContent) {
     return $proveCtx($beginCost("O(n)"), []);
@@ -563,13 +558,10 @@ export function computeSetValueActionsOptimized(
     start++;
   }
 
-  // Keep surrogate pairs intact. If the boundary falls on a paired low surrogate, back
-  // up. A lone low surrogate is already a character on its own, and backing up over it could land
-  // inside the pair that precedes it.
+  // The last shared code unit can be paired in only one of the two strings.
   if (
     start > 0 &&
-    isLowSurrogate(oldContent.charCodeAt(start)) &&
-    isHighSurrogate(oldContent.charCodeAt(start - 1))
+    (isSurrogatePairAt(oldContent, start - 1) || isSurrogatePairAt(newContent, start - 1))
   ) {
     start--;
   }
@@ -581,21 +573,19 @@ export function computeSetValueActionsOptimized(
     newEnd--;
   }
 
-  // Don't split surrogate pairs at the end either. Extend only when the high surrogate we
-  // stopped after is paired with the code unit at the end index. Treat a lone
-  // high surrogate as its own character to avoid extending into the next pair.
+  // Shorten the shared suffix on both sides together. Otherwise a low
+  // surrogate paired on just one side can be dropped or duplicated.
   if (
-    oldEnd < oldContent.length &&
-    isHighSurrogate(oldContent.charCodeAt(oldEnd - 1)) &&
-    isLowSurrogate(oldContent.charCodeAt(oldEnd))
+    (oldEnd > 0 && isSurrogatePairAt(oldContent, oldEnd - 1)) ||
+    (newEnd > 0 && isSurrogatePairAt(newContent, newEnd - 1))
   ) {
     oldEnd++;
+    newEnd++;
   }
-  if (
-    newEnd < newContent.length &&
-    isHighSurrogate(newContent.charCodeAt(newEnd - 1)) &&
-    isLowSurrogate(newContent.charCodeAt(newEnd))
-  ) {
+
+  if (normalize && splitsCRLF(newContent, start)) start--;
+  if (normalize && splitsCRLF(newContent, newEnd)) {
+    oldEnd++;
     newEnd++;
   }
 

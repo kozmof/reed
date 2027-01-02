@@ -22,6 +22,115 @@ import { createChunkManager } from "./chunk-manager.js";
 import { createDocumentStore, createDocumentStoreFromCheckpoint } from "./store.js";
 import { createStreamingDocumentLoader } from "./streaming-loader.js";
 
+describe("chunk integer bounds", () => {
+  it("reserves the resident lines when accumulating declared line counts", () => {
+    const warn = vi.fn();
+    const store = createDocumentStore({ chunked: true, logger: { warn } });
+    const max = Number.MAX_SAFE_INTEGER;
+    const first = { chunkIndex: 0, byteLength: max - 1, lineCount: max - 1 };
+    const second = { chunkIndex: 1, byteLength: 1, lineCount: 1 };
+    const before = store.getSnapshot();
+    expect(store.dispatch(DocumentActions.declareChunkMetadata([first, second]))).toBe(before);
+    const exact = store.dispatch(DocumentActions.declareChunkMetadata([first, first]));
+    expect(query.getLineCount(exact)).toBe(max);
+    expect(store.dispatch(DocumentActions.declareChunkMetadata([second]))).toBe(exact);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(query.getLineCount(restoreCheckpoint(createCheckpoint(store.getEagerSnapshot())))).toBe(
+      max,
+    );
+    store.dispose();
+  });
+
+  it("checks added line counts against resident text before installing a loader", () => {
+    const store = createDocumentStore({ chunked: true });
+    const loaded = store.dispatch(DocumentActions.loadChunk(0, encode("a\n")));
+    const max = Number.MAX_SAFE_INTEGER;
+    expect(() =>
+      createStreamingDocumentLoader(store, loaderFor(CHUNKS), [
+        { chunkIndex: 0, byteLength: 2 },
+        { chunkIndex: 1, byteLength: max - 1, lineCount: max - 1 },
+      ]),
+    ).toThrow(/line count/);
+    expect(store.getSnapshot()).toBe(loaded);
+    store.dispose();
+  });
+
+  it("keeps totals safe when edits or undeclared chunks add lines later", () => {
+    const warn = vi.fn();
+    const store = createDocumentStore({ chunked: true, logger: { warn } });
+    const lineCount = Number.MAX_SAFE_INTEGER - 1;
+    const before = store.dispatch(
+      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: lineCount, lineCount }]),
+    );
+    expect(() => store.dispatch(DocumentActions.insert(byteOffset(0), "\n"))).toThrow(/line count/);
+    expect(store.dispatch(DocumentActions.loadChunk(1, encode("\n")))).toBe(before);
+    expect(warn.mock.calls[0]![0]).toContain("line count");
+    store.dispose();
+  });
+
+  it("refuses eviction when bringing back a declared count would overflow", () => {
+    const store = createDocumentStore({ chunked: true });
+    store.dispatch(DocumentActions.loadChunk(0, encode("a")));
+    store.dispatch(
+      DocumentActions.declareChunkMetadata([
+        { chunkIndex: 0, byteLength: 1, lineCount: Number.MAX_SAFE_INTEGER - 1 },
+      ]),
+    );
+    const loaded = store.dispatch(DocumentActions.loadChunk(1, encode("\n")));
+    expect(store.dispatch(DocumentActions.evictChunk(0))).toBe(loaded);
+    expect(query.getLineCount(loaded)).toBe(2);
+    store.dispose();
+  });
+
+  it("checks declared counts on restore even for resident chunks", () => {
+    const store = createDocumentStore({ chunked: true });
+    store.dispatch(DocumentActions.loadChunk(0, encode("a")));
+    const saved = createCheckpoint(store.getEagerSnapshot());
+    const pieceTable = { ...saved.pieceTable, chunkMetadata: [[0, 1, Number.MAX_SAFE_INTEGER]] };
+    expect(() => restoreCheckpoint({ ...saved, pieceTable })).toThrow(/line count/);
+    store.dispose();
+  });
+
+  it("rejects indices without a safe successor and unsafe metadata before committing", () => {
+    const store = createDocumentStore({ chunked: true });
+    const before = store.getSnapshot();
+    const chunkIndex = Number.MAX_SAFE_INTEGER;
+    const data = encode("a");
+    for (const action of [
+      DocumentActions.loadChunk(chunkIndex, data),
+      DocumentActions.loadChunks([
+        { chunkIndex: 0, data },
+        { chunkIndex, data },
+      ]),
+      DocumentActions.declareChunkMetadata([{ chunkIndex, byteLength: 1 }]),
+      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 2 ** 53 }]),
+      DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 1, lineCount: 2 ** 53 }]),
+    ]) {
+      expect(validateAction(action).valid).toBe(false);
+      expect(store.dispatch(action)).toBe(before);
+    }
+    store.dispose();
+  });
+
+  it("rejects checkpoint metadata for an index without a safe successor", () => {
+    const store = createDocumentStore({ chunked: true });
+    const saved = createCheckpoint(store.getEagerSnapshot());
+    const pieceTable = { ...saved.pieceTable, chunkMetadata: [[Number.MAX_SAFE_INTEGER, 1]] };
+    expect(() => restoreCheckpoint({ ...saved, pieceTable })).toThrow(/safe integer successor/);
+    store.dispose();
+  });
+
+  it("round-trips a chunk with the largest safe successor", () => {
+    const store = createDocumentStore({ chunked: true });
+    const index = Number.MAX_SAFE_INTEGER - 1;
+    store.dispatch(DocumentActions.loadChunk(index, encode("a")));
+    const restored = decodeCheckpoint(encodeCheckpoint(store.getEagerSnapshot()));
+    expect(restored.pieceTable.nextExpectedChunk).toBe(Number.MAX_SAFE_INTEGER);
+    expect(getValue(restored.pieceTable)).toBe("a");
+    store.dispose();
+  });
+});
+
 const CHUNKS = ["id,name\n", "1,a long row\n2,b\n", "3,c\n"];
 const encode = (text: string) => new TextEncoder().encode(text);
 const bytes = (texts: readonly string[]) => texts.reduce((sum, text) => sum + text.length, 0);
@@ -67,6 +176,22 @@ describe("the chunked option", () => {
 });
 
 describe("declaring a layout", () => {
+  it("reserves a byte for each gap and accepts exact fits in any order", () => {
+    const { store, warn } = layoutStore(["a", "b", "c", "d"]);
+    const declare = (chunkIndex: number, byteLength: number) =>
+      store.dispatch(DocumentActions.declareChunkMetadata([{ chunkIndex, byteLength }]));
+    const before = store.getSnapshot();
+    expect(declare(1, 4)).toBe(before);
+    expect(declare(3, 2)).toBe(before);
+    const partial = declare(2, 2);
+    expect(declare(0, 2)).toBe(partial);
+    expect(warn).toHaveBeenCalledTimes(3);
+    declare(1, 1);
+    expect(declare(0, 1).pieceTable.chunkOffsets).toEqual([0, 1, 2, 4]);
+    expect([...partial.pieceTable.chunkMetadata.keys()]).toEqual([2]);
+    store.dispose();
+  });
+
   it("loads chunks of varying length", () => {
     const { store, warn } = layoutStore();
     store.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)));
@@ -189,6 +314,15 @@ describe("planFixedChunks", () => {
 });
 
 describe("checkpoints of a declared layout", () => {
+  it("rejects partial declarations without room for the missing chunks", () => {
+    const { store } = layoutStore(["a", "b", "c"]);
+    store.dispatch(DocumentActions.declareChunkMetadata([{ chunkIndex: 2, byteLength: 1 }]));
+    const saved = createCheckpoint(store.getEagerSnapshot());
+    const pieceTable = { ...saved.pieceTable, totalFileSize: 2 };
+    expect(() => restoreCheckpoint({ ...saved, pieceTable })).toThrow(/missing chunk/);
+    store.dispose();
+  });
+
   it("keep the layout, the history and the unloaded line counts", () => {
     const { store } = layoutStore();
     store.dispatch(DocumentActions.declareChunkMetadata(metadataOf(CHUNKS)));

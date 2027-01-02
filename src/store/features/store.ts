@@ -3,15 +3,8 @@
  * Factory function that creates a DocumentStore with encapsulated state.
  */
 
-import {
-  advanceMaintenance,
-  reconcileIncrementally,
-  compactIncrementally,
-  createCompactionWorkspace,
-  type CompactionWorkspace,
-  type ReconciliationCache,
-} from "../core/incremental-maintenance.js";
-
+import { assertValidReconcileOptions, validateScheduler } from "../../types/reconciliation.js";
+import { createStoreMaintenance } from "./store-maintenance.js";
 import type {
   DocumentState,
   DocumentStoreConfig,
@@ -20,18 +13,18 @@ import type {
 } from "../../types/state.js";
 import type { CheckpointRestoreOptions } from "../../types/checkpoint.js";
 import type { DocumentAction } from "../../types/actions.js";
+import type { TableConfig } from "../../types/table.js";
 import type {
   DocumentStore,
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
-  StoreListener,
+  TableStore,
   TransactionOptions,
-  Unsubscribe,
 } from "../../types/store.js";
 import {
-  assertValidDocumentStoreRuntimeConfig,
   assertValidHistoryEvictionPolicy,
   assertValidHistoryMaxBytes,
+  assertValidTableConfig,
   createInitialState,
   withState,
 } from "../core/state.js";
@@ -39,26 +32,20 @@ import { restoreCheckpoint } from "./checkpoint.js";
 import { closeHistoryGroup, openHistoryGroup } from "./history-group.js";
 import { reduceDocument, type DocumentTransition } from "./reducer.js";
 import { reconcileFull, reconcileViewport } from "../core/line-index.js";
-import { getBufferStats, compactAddBuffer } from "../core/piece-table.js";
 import { createTransactionManager, makeBatch, type CommitResult } from "./transaction.js";
 import {
   evictionWarnSinkFor,
-  MAX_OBSERVER_REENTRANT_STEPS,
   reportCaughtError,
   warnSafely,
   type WarnSink,
 } from "./diagnostics.js";
 import { withEvents } from "./event-store.js";
-import {
-  createReconciliationScheduler,
-  type ReconciliationSchedulerOptions,
-} from "./reconciliation-scheduler.js";
-
-// Automatically compact the add buffer when more than this fraction of allocated bytes
-// are unreferenced and the buffer exceeds AUTO_COMPACT_MIN_BYTES.
-// Checked after each mutation in the idle callback, alongside reconciliation.
-const AUTO_COMPACT_WASTE_RATIO = 0.5;
-const AUTO_COMPACT_MIN_BYTES = 16384; // 16 KB
+import { createStoreListeners } from "./store-listeners.js";
+import { createTableApi } from "./table-api.js";
+import { openRestoredState } from "./table-restore.js";
+import { DEFAULT_MAX_COLUMNS } from "../core/table-state.js";
+import { chunkFormatProblem } from "./chunk-actions.js";
+import { createReconciliationScheduler } from "./reconciliation-scheduler.js";
 
 /**
  * Create a document store with private listeners and transaction state.
@@ -66,8 +53,19 @@ const AUTO_COMPACT_MIN_BYTES = 16384; // 16 KB
  * @param config - Optional configuration for the store
  * @returns A new DocumentStore instance
  */
+export function createDocumentStore(
+  config: DocumentStoreConfig & { readonly table: TableConfig },
+): ReconcilableDocumentStore & TableStore;
+export function createDocumentStore(config?: DocumentStoreConfig): ReconcilableDocumentStore;
 export function createDocumentStore(config: DocumentStoreConfig = {}): ReconcilableDocumentStore {
-  return createStoreFromConfig(config).store;
+  return withTableApi(createStoreFromConfig(config).store);
+}
+
+/** `store`, with `table` functions when it edits a table. */
+function withTableApi<T extends DocumentStore>(store: T): T {
+  return store.getSnapshot().table === undefined
+    ? store
+    : Object.assign(store, { table: createTableApi(store) });
 }
 
 function createStoreFromConfig(config: DocumentStoreConfig): StoreCore {
@@ -128,26 +126,16 @@ interface EvictionWarning {
  */
 function createStoreOverState(
   initialState: DocumentState,
-  config: DocumentStoreRuntimeConfig,
+  config: DocumentStoreRuntimeConfig & Pick<DocumentStoreConfig, "table">,
 ): StoreCore {
   // Internal mutable state
   let state = initialState;
-  const whenReconciledWaiters: Array<{
-    resolve(state: DocumentState<"eager">): void;
-    reject(error: Error): void;
-  }> = [];
   const reconcileMode = config.reconcileMode ?? "idle";
+  const manual = config.scheduler === undefined && reconcileMode === "none";
   const logger = config.logger;
+  const validateOnLoad = config.table?.validateOnLoad === "eager";
   let disposed = false;
-  // Clone the listeners array when it changes during notification so the active
-  // iteration keeps its snapshot. Otherwise, mutate it in place. Adding a listener
-  // takes O(1), and removing one takes O(n) for n listeners.
-  let listeners: StoreListener[] = [];
-  let notifying = false;
-  // A dispatch from inside a listener cannot recurse through the listener list,
-  // but its notification must not be lost. The active notification drains this
-  // flag in a follow-up pass after its current listener snapshot completes.
-  let notificationPending = false;
+  const { subscribe, notifyListeners, disposeListeners } = createStoreListeners(logger);
   const transaction = createTransactionManager();
   // Warnings of history lost to evictions committed inside a transaction
   // (see `evictionWarning`), each with the depth that holds it. The outermost
@@ -160,219 +148,26 @@ function createStoreOverState(
    */
   function setState(nextState: DocumentState): void {
     if (nextState !== state) {
-      if (lineJob && lineJob.source !== nextState.lineIndex) lineJob = null;
-      if (compactJob && compactJob.source !== nextState.pieceTable) compactJob = null;
+      maintenance.invalidate(nextState);
       state = nextState;
     }
-    resolveWhenReconciledIfReady();
+    maintenance.resolveWaiters();
   }
 
-  function resolveWhenReconciledIfReady(): void {
-    if (state.lineIndex.rebuildPending || whenReconciledWaiters.length === 0) return;
-
-    const eagerState = state as DocumentState<"eager">;
-    const waiters = whenReconciledWaiters.splice(0);
-    for (const waiter of waiters) {
-      waiter.resolve(eagerState);
-    }
-  }
-
-  function rejectWhenReconciledWaiters(error: Error): void {
-    if (whenReconciledWaiters.length === 0) return;
-    const waiters = whenReconciledWaiters.splice(0);
-    for (const waiter of waiters) {
-      waiter.reject(error);
-    }
-  }
-
-  function needsCompaction(): boolean {
-    const stats = getBufferStats(state.pieceTable);
-    return (
-      stats.wasteRatio > AUTO_COMPACT_WASTE_RATIO && stats.addBufferSize > AUTO_COMPACT_MIN_BYTES
-    );
-  }
-
-  function applyCompactionIfNeeded(): void {
-    if (!needsCompaction()) return;
-    const newPieceTable = compactAddBuffer(state.pieceTable, AUTO_COMPACT_WASTE_RATIO);
-    if (newPieceTable !== state.pieceTable) {
-      setState(withState(state, { pieceTable: newPieceTable }));
+  const maintenance = createStoreMaintenance({
+    getSnapshot,
+    publish(next) {
+      setState(next);
       notifyListeners();
-    }
-  }
-
-  let lineJob: {
-    source: DocumentState["lineIndex"];
-    work: ReturnType<typeof reconcileIncrementally>;
-  } | null = null;
-  let compactJob: {
-    source: DocumentState["pieceTable"];
-    work: ReturnType<typeof compactIncrementally>;
-  } | null = null;
-
-  let lineCache: ReconciliationCache = new WeakMap();
-  let compactWorkspace: CompactionWorkspace | null = null;
-  let preferCompaction = false;
-
-  /** Advance one maintenance job by one bounded step batch, alternating jobs. */
-  function runMaintenanceSlice(shouldYield: () => boolean): void {
-    const compactPending = needsCompaction();
-    if (!compactPending) {
-      compactJob = null;
-      compactWorkspace = null;
-    }
-    const runCompaction = compactPending && (preferCompaction || !state.lineIndex.rebuildPending);
-    preferCompaction = !runCompaction;
-    if (state.lineIndex.rebuildPending && !runCompaction) {
-      if (!lineJob || lineJob.source !== state.lineIndex) {
-        lineJob = {
-          source: state.lineIndex,
-          work: reconcileIncrementally(state.lineIndex, state.revision, lineCache),
-        };
-      }
-      const job = lineJob;
-      const result = advanceMaintenance(job.work, shouldYield);
-      if (result.done && job.source === state.lineIndex) {
-        lineJob = null;
-        lineCache = new WeakMap();
-        setState(withState(state, { lineIndex: result.value }));
-        notifyListeners();
-      }
-    } else if (runCompaction) {
-      if (!compactJob || compactJob.source !== state.pieceTable) {
-        // Interrupted jobs can reserve spans later deleted by an edit.
-        // Bound retained scratch space before resuming on the new tree.
-        const used = state.pieceTable.root?.subtreeAddLength ?? 0;
-        if (
-          compactWorkspace &&
-          (compactWorkspace.length > Math.max(used * 2, 65536) ||
-            compactWorkspace.pages.length * 65536 > Math.max(used * 4, 65536))
-        )
-          compactWorkspace = null;
-        compactWorkspace ??= createCompactionWorkspace(state.pieceTable);
-        compactJob = {
-          source: state.pieceTable,
-          work: compactIncrementally(state.pieceTable, compactWorkspace),
-        };
-      }
-      const job = compactJob;
-      const result = advanceMaintenance(job.work, shouldYield);
-      if (result.done && job.source === state.pieceTable) {
-        compactJob = null;
-        compactWorkspace = null;
-        setState(withState(state, { pieceTable: result.value }));
-        notifyListeners();
-      }
-    }
-  }
-
-  const schedulerOptions: ReconciliationSchedulerOptions = {
-    hasPendingWork: () => !disposed && (state.lineIndex.rebuildPending || needsCompaction()),
-    shouldDefer: () => transaction.isActive,
-    performWork(shouldYield) {
-      if (shouldYield) {
-        // A slice stops at advanceMaintenance's step cap, often after about
-        // 1 ms. Keep slicing until the time budget is spent, so each callback
-        // is not followed by a timer gap after a fraction of its budget.
-        do {
-          runMaintenanceSlice(shouldYield);
-        } while (schedulerOptions.hasPendingWork() && !transaction.isActive && !shouldYield());
-        return schedulerOptions.hasPendingWork();
-      }
-      lineJob = null;
-      compactJob = null;
-      lineCache = new WeakMap();
-      compactWorkspace = null;
-      if (state.lineIndex.rebuildPending) {
-        const newLineIndex = reconcileFull(state.lineIndex, state.revision);
-        if (newLineIndex !== state.lineIndex) {
-          setState(withState(state, { lineIndex: newLineIndex }));
-          notifyListeners();
-        }
-      }
-      applyCompactionIfNeeded();
     },
-  };
+    shouldDefer: () => transaction.isActive,
+    isDisposed: () => disposed,
+  });
+  const { schedulerOptions } = maintenance;
   const scheduler =
     typeof config.scheduler === "function"
-      ? config.scheduler(schedulerOptions)
+      ? validateScheduler(config.scheduler(schedulerOptions))
       : (config.scheduler ?? createReconciliationScheduler(reconcileMode, schedulerOptions));
-
-  /**
-   * Notify all listeners of state change.
-   * Only called when not in a transaction.
-   *
-   * Re-entrant notifications are coalesced into a follow-up pass. This avoids
-   * recursive listener execution while ensuring subscribers that ran before a
-   * nested dispatch are notified of the resulting state.
-   *
-   * Subscriptions added or removed during notification clone the listeners
-   * array first. The active iteration keeps its original snapshot.
-   */
-  function notifyListeners(): void {
-    if (notifying) {
-      notificationPending = true;
-      return;
-    }
-    notifying = true;
-    let deliveryPasses = 0;
-    try {
-      do {
-        notificationPending = false;
-        for (const listener of listeners) {
-          try {
-            listener();
-          } catch (error) {
-            // Don't let one listener's error affect others
-            reportCaughtError(logger, "Store listener threw an error", error);
-          }
-        }
-        deliveryPasses++;
-        if (notificationPending && deliveryPasses >= MAX_OBSERVER_REENTRANT_STEPS) {
-          notificationPending = false;
-          reportCaughtError(
-            logger,
-            "Store listener notification cycle exceeded the re-entrancy limit",
-            new Error(
-              `A listener requested more than ${MAX_OBSERVER_REENTRANT_STEPS} synchronous notification passes`,
-            ),
-          );
-        }
-      } while (notificationPending);
-    } finally {
-      notifying = false;
-    }
-  }
-
-  /**
-   * Subscribe to state changes.
-   * @param listener - Function to call when state changes
-   * @returns Unsubscribe function
-   */
-  function subscribe(listener: StoreListener): Unsubscribe {
-    if (disposed) return () => {};
-    // Preserve the active notification snapshot by cloning before adding a
-    // listener. Outside notification, append in place in O(1).
-    if (notifying) {
-      listeners = [...listeners, listener];
-    } else {
-      listeners.push(listener);
-    }
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      const idx = listeners.indexOf(listener);
-      if (idx === -1) return;
-      if (notifying) {
-        // Preserve the active iteration snapshot while removing only this
-        // subscription when the same callback was registered more than once.
-        listeners = [...listeners.slice(0, idx), ...listeners.slice(idx + 1)];
-      } else {
-        listeners.splice(idx, 1);
-      }
-    };
-  }
 
   /**
    * Get current immutable state snapshot.
@@ -416,7 +211,14 @@ function createStoreOverState(
   function commit(action: DocumentAction): DocumentTransition {
     if (disposed) return { state, historyDropped: null, chunkRejected: null };
     const from = state.pieceTable;
-    const transition = reduceDocument(state, action);
+    const formatProblem =
+      validateOnLoad && (action.type === "LOAD_CHUNK" || action.type === "LOAD_CHUNKS")
+        ? chunkFormatProblem(state, action)
+        : null;
+    const transition =
+      formatProblem === null
+        ? reduceDocument(state, action)
+        : { state, historyDropped: null, chunkRejected: formatProblem };
     const changed = transition.state !== state;
     if (changed) setState(transition.state);
     // A refused load changes nothing a rollback could undo, so warn at once
@@ -446,25 +248,38 @@ function createStoreOverState(
         else logWarnings([warning]);
       }
     }
-    if (changed && !transaction.isActive) afterCommit();
+    if (changed && !transaction.isActive) publishChange();
     return transition;
   }
 
   /**
-   * Notify listeners of a committed change and schedule reconciliation.
+   * Publish a committed change or a restored snapshot. A transaction may
+   * have canceled scheduled work or reconciled only its temporary state.
    *
    * The change has already committed, so neither step may throw: a listener's
    * error is reported by `notifyListeners`, and a scheduler's error here. A
    * caller can then rely on a throw from `dispatch` or `commitTransaction`
    * meaning the change did not take effect.
    */
-  function afterCommit(): void {
+  function publishChange(): void {
+    if (
+      manual &&
+      maintenance.hasWaiters() &&
+      state.lineIndex.rebuildPending &&
+      !transaction.isActive
+    ) {
+      // No background worker will service a request deferred by this transaction.
+      reconcileInPlace();
+      return;
+    }
+    maintenance.resolveWaiters();
     notifyListeners();
     try {
-      if (state.lineIndex.rebuildPending || needsCompaction()) {
+      if (!transaction.isActive && schedulerOptions.hasPendingWork()) {
         scheduleReconciliation();
       }
     } catch (error) {
+      maintenance.rejectWaiters(error);
       reportCaughtError(logger, "Reconciliation scheduler threw after a commit", error);
     }
   }
@@ -492,7 +307,7 @@ function createStoreOverState(
    * Notifies listeners and schedules reconciliation when the outermost transaction completes.
    * On throw (invariant violation) the store calls emergencyReset before rethrowing,
    * so a throw means the transaction did not commit. Errors after the commit
-   * are reported instead (see `afterCommit`).
+   * are reported instead (see `publishChange`).
    * Do not attempt rollback if `commitTransaction` throws.
    */
   function commitTransaction(): void {
@@ -516,7 +331,7 @@ function createStoreOverState(
       const warnings = deferredWarnings;
       deferredWarnings = [];
       logWarnings(warnings);
-      afterCommit();
+      publishChange();
     } else {
       // The enclosing level now holds what this one committed.
       for (const entry of deferredWarnings) {
@@ -554,9 +369,7 @@ function createStoreOverState(
     if (result.snapshot) {
       setState(result.snapshot);
     }
-    if (result.isOutermost) {
-      notifyListeners();
-    }
+    if (result.isOutermost) publishChange();
   }
 
   /** Whether a transaction is open. A disposed store has none. */
@@ -589,7 +402,7 @@ function createStoreOverState(
     if (earliest) {
       setState(earliest);
     }
-    notifyListeners();
+    publishChange();
     return earliest ?? null;
   }
 
@@ -601,16 +414,22 @@ function createStoreOverState(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    scheduler.cancel();
-    lineJob = null;
-    compactJob = null;
-    lineCache = new WeakMap();
-    compactWorkspace = null;
-    listeners = [];
+    // Release every saved snapshot without rolling back or notifying subscribers.
+    transaction.emergencyReset();
+    state = closeHistoryGroup(state);
+    maintenance.reset();
+    disposeListeners();
     deferredWarnings = [];
-    rejectWhenReconciledWaiters(
+    maintenance.rejectWaiters(
       new Error("DocumentStore was disposed before reconciliation completed"),
     );
+    // Finish cleanup before calling consumer code. A throwing scheduler must
+    // neither strand waiters nor prevent an idempotent disposal.
+    try {
+      scheduler.cancel();
+    } catch (error) {
+      reportCaughtError(logger, "Reconciliation scheduler threw during disposal", error);
+    }
   }
 
   /**
@@ -631,7 +450,6 @@ function createStoreOverState(
         notifyListeners();
       }
     }
-    resolveWhenReconciledIfReady();
     return eagerSnapshot;
   }
 
@@ -653,7 +471,9 @@ function createStoreOverState(
    * `lineIndex.rebuildPending`, not compare revision numbers.
    */
   function reconcileNow(): DocumentState<"eager"> {
-    scheduler.cancel();
+    // The same callback also compacts the add buffer. Keep it queued when
+    // resolving offsets alone would leave that work pending.
+    if (!maintenance.needsCompaction(state)) scheduler.cancel();
     return reconcileInPlace();
   }
 
@@ -666,30 +486,13 @@ function createStoreOverState(
     return reconcileNow();
   }
 
-  /**
-   * Return a Promise that resolves once the line index is fully reconciled.
-   * Resolve immediately if rebuildPending is false, or wait until a store state
-   * update leaves the index clean.
-   * In reconcileMode 'none', this performs an immediate synchronous reconcile
-   * because there is no background scheduler to make forward progress.
-   */
   function whenReconciled(): Promise<DocumentState<"eager">> {
-    if (disposed) {
-      return Promise.reject(new Error("DocumentStore has been disposed"));
+    if (disposed) return Promise.reject(new Error("DocumentStore has been disposed"));
+    if (!transaction.isActive) {
+      if (!state.lineIndex.rebuildPending) return Promise.resolve(state as DocumentState<"eager">);
+      if (manual) return Promise.resolve(reconcileNow());
     }
-    if (!state.lineIndex.rebuildPending) {
-      return Promise.resolve(state as DocumentState<"eager">);
-    }
-    if (config.scheduler === undefined && reconcileMode === "none") {
-      return Promise.resolve(reconcileNow());
-    }
-    return new Promise<DocumentState<"eager">>((resolve, reject) => {
-      whenReconciledWaiters.push({ resolve, reject });
-      // Register the waiter first because a custom scheduler is allowed to
-      // reconcile synchronously from schedule(), in which case setState() must
-      // be able to observe and resolve this waiter during the same call stack.
-      scheduleReconciliation();
-    });
+    return maintenance.waitForReconciliation(scheduleReconciliation);
   }
 
   /**
@@ -738,7 +541,8 @@ function createStoreOverState(
  * Wraps a base store to automatically emit typed events on dispatch.
  *
  * Events are emitted after state changes:
- * - 'content-change': On INSERT, DELETE, REPLACE, APPLY_REMOTE
+ * - 'content-change': On INSERT, DELETE, REPLACE, APPLY_EDITS, APPLY_TABLE_CHANGES, APPLY_REMOTE
+ * - 'table-change': On the same actions, and UNDO and REDO, in a store with `table`
  * - 'selection-change': On SET_SELECTION, and when INSERT, DELETE, REPLACE, APPLY_REMOTE, UNDO,
  *   REDO, or a chunk load or eviction moves the selection. An edit moves it past the edit, so
  *   typing at the cursor fires it, and so does a remote edit before the cursor
@@ -772,10 +576,16 @@ function createStoreOverState(
  * @returns A DocumentStoreWithEvents instance
  */
 export function createDocumentStoreWithEvents(
+  config: DocumentStoreConfig & { readonly table: TableConfig },
+): DocumentStoreWithEvents & TableStore;
+export function createDocumentStoreWithEvents(
+  config?: DocumentStoreConfig,
+): DocumentStoreWithEvents;
+export function createDocumentStoreWithEvents(
   config: DocumentStoreConfig = {},
 ): DocumentStoreWithEvents {
   const { store, commit } = createStoreFromConfig(config);
-  return withEvents(store, commit, config.logger);
+  return withTableApi(withEvents(store, commit, config.logger));
 }
 
 /**
@@ -802,7 +612,7 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
   );
   if (offending.length > 0) {
     throw new Error(
-      `createDocumentStoreFromCheckpoint: ${offending.join(", ")} describe${offending.length === 1 ? "s" : ""} state and come${offending.length === 1 ? "s" : ""} from the checkpoint; only logger, reconcileMode/scheduler, historyEvictionPolicy, and historyMaxBytes may be configured`,
+      `createDocumentStoreFromCheckpoint: ${offending.join(", ")} describe${offending.length === 1 ? "s" : ""} state and come${offending.length === 1 ? "s" : ""} from the checkpoint; only logger, reconcileMode/scheduler, historyEvictionPolicy, historyMaxBytes, and table may be configured`,
     );
   }
 }
@@ -817,6 +627,8 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
  * chunk layout, and the rest of the state-bearing options come from the
  * checkpoint. `historyEvictionPolicy` and `historyMaxBytes` are the exceptions: when
  * given, they replace the checkpoint's values (see `DocumentStoreRestoreConfig`).
+ * Pass `table` to edit the document as a table. The store that was saved need not have
+ * edited one, but a checkpoint that holds changes of a table restores only with it.
  * The new store starts with empty listener and transaction state and a fresh reconciliation scheduler. A caller restoring a
  * chunked document rebuilds its `ChunkManager` as well.
  *
@@ -835,10 +647,20 @@ function assertRuntimeOnlyConfig(config: DocumentStoreRestoreConfig): void {
  */
 export function createDocumentStoreFromCheckpoint(
   checkpoint: unknown,
+  config: DocumentStoreRestoreConfig & { readonly table: TableConfig },
+  restoreOptions?: CheckpointRestoreOptions,
+): ReconcilableDocumentStore & TableStore;
+export function createDocumentStoreFromCheckpoint(
+  checkpoint: unknown,
+  config?: DocumentStoreRestoreConfig,
+  restoreOptions?: CheckpointRestoreOptions,
+): ReconcilableDocumentStore;
+export function createDocumentStoreFromCheckpoint(
+  checkpoint: unknown,
   config: DocumentStoreRestoreConfig = {},
   restoreOptions: CheckpointRestoreOptions = {},
 ): ReconcilableDocumentStore {
-  return restoreStoreCore(checkpoint, config, restoreOptions).store;
+  return withTableApi(restoreStoreCore(checkpoint, config, restoreOptions).store);
 }
 
 function restoreStoreCore(
@@ -846,11 +668,17 @@ function restoreStoreCore(
   config: DocumentStoreRestoreConfig,
   restoreOptions: CheckpointRestoreOptions,
 ): StoreCore {
-  assertValidDocumentStoreRuntimeConfig(config);
+  assertValidReconcileOptions(config);
   assertValidHistoryEvictionPolicy(config.historyEvictionPolicy);
   assertValidHistoryMaxBytes(config.historyMaxBytes);
+  assertValidTableConfig(config.table);
   assertRuntimeOnlyConfig(config);
-  const restored = restoreCheckpoint(checkpoint, restoreOptions);
+  const maxColumns =
+    config.table === undefined ? undefined : (config.table.maxColumns ?? DEFAULT_MAX_COLUMNS);
+  const restored = openRestoredState(
+    restoreCheckpoint(checkpoint, restoreOptions, maxColumns),
+    config.table,
+  );
   const { historyEvictionPolicy: evictionPolicy, historyMaxBytes: maxBytes } = config;
   const state =
     evictionPolicy === undefined && maxBytes === undefined
@@ -879,80 +707,24 @@ function restoreStoreCore(
  */
 export function createDocumentStoreWithEventsFromCheckpoint(
   checkpoint: unknown,
+  config: DocumentStoreRestoreConfig & { readonly table: TableConfig },
+  restoreOptions?: CheckpointRestoreOptions,
+): DocumentStoreWithEvents & TableStore;
+export function createDocumentStoreWithEventsFromCheckpoint(
+  checkpoint: unknown,
+  config?: DocumentStoreRestoreConfig,
+  restoreOptions?: CheckpointRestoreOptions,
+): DocumentStoreWithEvents;
+export function createDocumentStoreWithEventsFromCheckpoint(
+  checkpoint: unknown,
   config: DocumentStoreRestoreConfig = {},
   restoreOptions: CheckpointRestoreOptions = {},
 ): DocumentStoreWithEvents {
   const { store, commit } = restoreStoreCore(checkpoint, config, restoreOptions);
-  return withEvents(store, commit, config.logger);
+  return withTableApi(withEvents(store, commit, config.logger));
 }
 
-/**
- * Execute a callback within a transaction boundary on the given store.
- *
- * The callback must be synchronous. Promise and thenable results are rejected
- * and synchronous changes are rolled back. Complete asynchronous work before
- * entering the transaction. Already-started asynchronous work cannot be cancelled.
- *
- * Provides the same error-handling resilience as `batch`: the callback runs
- * inside a beginTransaction / commitTransaction bracket. On any exception from
- * the callback a rollback is attempted, falling back to `emergencyReset` if
- * rollback itself throws.
- *
- * If commitTransaction throws (invariant violation), the store has already called
- * emergencyReset internally, so no further rollback is attempted.
- *
- * If a transaction is already active, begin an inner transaction.
- * Only completion of the outermost transaction notifies listeners.
- *
- * @param store - The store to transact against
- * @param fn - Callback whose return value is forwarded to the caller
- * @param options - Pass `groupHistory` to record the edits as one undo entry
- * @returns The value returned by `fn`
- *
- * @example
- * ```ts
- * const newState = withTransaction(store, (s) => {
- *   s.dispatch(DocumentActions.insert(byteOffset(0), 'Hello'));
- *   s.dispatch(DocumentActions.insert(byteOffset(5), ' World'));
- *   return s.getSnapshot();
- * });
- * ```
- */
-export function withTransaction<T>(
-  store: ReconcilableDocumentStore,
-  fn: (
-    store: ReconcilableDocumentStore,
-  ) => T & (Extract<T, { then: (...args: never[]) => unknown }> extends never ? unknown : never),
-  options?: TransactionOptions,
-): T {
-  if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
-    throw new TypeError("withTransaction requires a synchronous callback");
-  }
-  store.beginTransaction(options);
-  let result: T;
-  try {
-    result = fn(store);
-    if (
-      result !== null &&
-      (typeof result === "object" || typeof result === "function") &&
-      typeof (result as { then?: unknown }).then === "function"
-    ) {
-      // Observe rejection while rejecting this unsupported callback and rolling back.
-      void Promise.resolve(result).catch(() => {});
-      throw new TypeError("withTransaction requires a synchronous callback");
-    }
-  } catch (e) {
-    try {
-      store.rollbackTransaction();
-    } catch {
-      store.emergencyReset();
-    }
-    throw e;
-  }
-  // Commit after the callback succeeds. Commit handles failures with emergencyReset.
-  store.commitTransaction();
-  return result;
-}
+export { withTransaction } from "./transaction.js";
 
 /**
  * Check if a value is a DocumentStore.

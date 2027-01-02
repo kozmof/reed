@@ -8,7 +8,7 @@ Reed is an immutable text engine built from state snapshots, a reducer, and a st
 - Line model: separate line-index tree (`src/store/core/line-index.ts`)
 - State transition: pure reducer (`src/store/features/reducer.ts`)
 - Runtime orchestration: store factory + transaction manager (`src/store/features/store.ts`)
-- Background maintenance: reconciliation scheduler + add-buffer compaction (`src/store/features/reconciliation-scheduler.ts`)
+- Background maintenance: reconciliation scheduler + add-buffer compaction (`src/store/features/reconciliation-scheduler.ts` and `src/store/features/store-maintenance.ts`)
 - Public runtime access: `store/query/scan/events/rendering/history/diff/position/attention/checkpoint` namespaces (`src/api/*`)
 
 The piece table and line index remain independent structures. Piece nodes do not store line metadata. Initial loading encodes the content once and shares those UTF-8 bytes while building both structures.
@@ -80,6 +80,9 @@ The result is the same as applying the edits from the last to the first.
   edits touch, and when an edit adds, removes, or follows a line break character
   that it could affect.
 
+`APPLY_TABLE_CHANGES` changes the rows, columns and cells of a table store. See
+[tables](12-tables.md#6-table-operations).
+
 ### 3.2 Undo/redo
 
 `UNDO` and `REDO` replay inverse or forward changes through the lazy edit pipeline. Aggregate-based queries remain accurate. Reconcile explicitly when cached node offsets are needed.
@@ -102,11 +105,23 @@ The result is the same as applying the edits from the last to the first.
 
 `store.withTransaction(store, fn, options?)` provides scoped transaction execution with rollback safety.
 
-The store handles transaction control actions (`TRANSACTION_START/COMMIT/ROLLBACK`).
+Transactions use the methods on `TransactionControl`. Each level saves its starting snapshot.
+An inner rollback restores that snapshot and leaves the parent transaction open.
+When the outermost transaction closes, the store notifies subscribers and resumes pending
+maintenance on the committed or restored snapshot.
 
 `store.createDocumentStoreWithEvents()` wraps the base store with typed event emission.
 
-Idle maintenance runs in resumable batches with a 5 ms cooperative budget and a cap of 1,024 work units per callback. Compaction copies at most 64 KiB per copy step. Native buffer allocation and garbage collection can exceed the time budget. Completed results are published only if their source state is still current. Transactions defer maintenance, and disposal releases unfinished jobs.
+Each idle callback has a cooperative budget of 5 ms. With at most 1 ms left,
+the scheduler defers work up to three consecutive times. The next callback
+starts one work unit even if the budget is exhausted. Open transactions
+still defer all maintenance. A callback can run several batches
+of up to 1,024 work units each while time remains. Compaction copies at most
+64 KiB per copy step. Native buffer allocation and garbage collection can exceed
+the time budget. The store publishes completed work only while the source index
+or piece table is still current. Transactions defer maintenance. Disposal clears
+unfinished jobs and saved transaction snapshots, closes any open history group
+and retains the current edits without notifying subscribers.
 
 Explicit synchronous reconciliation and custom schedulers that call `performWork()` without a yield predicate retain blocking behavior. Custom schedulers can pass a yield predicate and resume when `performWork` returns `true`.
 

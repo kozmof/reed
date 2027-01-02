@@ -9,8 +9,8 @@ Reed validates actions and isolates failures at store boundaries. This document 
 - Edit positions are clamped to document bounds. Positions that split UTF-8 code points throw `RangeError`.
 - Invalid ranges (`start > end`) become no-op edits.
 - The trusted reducer treats non-finite positions as `0`. Unknown external input
-  should go through `store.dispatchValidated()`, which rejects non-finite and
-  non-integer positions.
+  should go through `store.dispatchValidated()`, which requires safe integer positions. Chunk indices must also be nonnegative and
+  less than `Number.MAX_SAFE_INTEGER` because Reed stores the next chunk number.
 
 ### 1.2 Subscriber and event isolation
 
@@ -51,7 +51,7 @@ Reed validates actions and isolates failures at store boundaries. This document 
 
 ### 1.5 Runtime configuration validation
 
-- Store creation rejects unsupported reconciliation modes and malformed scheduler objects.
+- Store creation and checkpoint restore reject unsupported reconciliation modes and malformed scheduler objects, including objects returned by custom factories.
 - Store creation rejects invalid runtime content and line-ending normalization values.
 - `createChunkManager` rejects unsupported fetch strategies.
 - `createReconciliationScheduler` rejects unsupported modes when called directly.

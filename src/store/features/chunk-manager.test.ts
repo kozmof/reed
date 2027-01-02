@@ -136,6 +136,54 @@ describe("ChunkManager.ensureLoaded", () => {
     manager.dispose();
   });
 
+  it("starts a directly requested chunk while its batch worker is busy", async () => {
+    const store = makeStore();
+    let finish!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const loadChunk = vi.fn(async (index: number) => {
+      if (index === 0) await slow;
+      return makeBytes(index === 0 ? "A" : "B");
+    });
+    const manager = createChunkManager(store, { loadChunk }, { maxConcurrentFetches: 1 });
+    const batch = manager.ensureLoadedMany([0, 1]);
+    try {
+      expect(loadChunk.mock.calls.map(([index]) => index)).toEqual([0]);
+      const direct = manager.ensureLoaded(1);
+      expect(manager.ensureLoaded(1)).toBe(direct);
+      await Promise.resolve();
+      expect(loadChunk.mock.calls.map(([index]) => index)).toEqual([0, 1]);
+      await direct;
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("B");
+      finish();
+      await batch;
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("AB");
+      expect(loadChunk).toHaveBeenCalledTimes(2);
+    } finally {
+      finish();
+      manager.dispose();
+      store.dispose();
+    }
+  });
+
+  it("shares a request when the loader synchronously requests the same chunk", async () => {
+    const store = makeStore();
+    let nested: Promise<void> | undefined;
+    const loadChunk = vi.fn(async (): Promise<Uint8Array> => {
+      if (loadChunk.mock.calls.length === 1) nested = manager.ensureLoaded(0);
+      return makeBytes("aaaabbbb");
+    });
+    const manager = createChunkManager(store, { loadChunk });
+    const first = manager.ensureLoaded(0);
+    await Promise.all([first, nested]);
+    expect(loadChunk).toHaveBeenCalledTimes(1);
+    expect(nested).toBe(first);
+    expect(getValue(store.getSnapshot().pieceTable)).toBe("aaaabbbb");
+    manager.dispose();
+    store.dispose();
+  });
+
   it("loads chunks out-of-order (random access)", async () => {
     const store = makeStore();
     const loader = makeLoader({ 0: "aaaabbbb", 2: "ccccdddd" });
@@ -180,14 +228,15 @@ describe("ChunkManager.ensureLoaded", () => {
     manager.dispose();
   });
 
-  it("rejects negative chunk indices before fetching", async () => {
+  it("rejects negative chunk indices and indices without a safe successor before fetching", async () => {
     const store = makeStore();
     const loader = makeLoader({ 0: "aaaabbbb" });
     const manager = createChunkManager(store, loader);
 
     await expect(manager.ensureLoaded(-1)).rejects.toThrow(
-      "Chunk index must be a non-negative integer: -1",
+      /Chunk index must be a non-negative integer .*got -1/,
     );
+    await expect(manager.ensureLoaded(Number.MAX_SAFE_INTEGER)).rejects.toThrow(/Chunk index/);
     expect(loader.loadChunk).not.toHaveBeenCalled();
     manager.dispose();
   });
@@ -217,6 +266,37 @@ describe("ChunkManager.ensureLoaded", () => {
     expect(loader.loadChunk).not.toHaveBeenCalled();
     manager.dispose();
   });
+
+  it.each([
+    { layoutCount: 2, loaderCount: 3 },
+    { layoutCount: 3, loaderCount: 2 },
+  ])(
+    "checks both chunk counts before fetching ($layoutCount declared, $loaderCount in loader)",
+    async ({ layoutCount, loaderCount }) => {
+      const totalFileSize = CHUNK_SIZE * layoutCount;
+      const store = createDocumentStore({ chunked: true, totalFileSize });
+      const loader = {
+        ...makeLoader({ 1: "aaaabbbb", 2: "ccccdddd" }),
+        totalChunkCount: loaderCount,
+      };
+      const manager = createChunkManager(store, loader);
+      try {
+        store.dispatch(
+          DocumentActions.declareChunkMetadata(planFixedChunks(totalFileSize, CHUNK_SIZE)),
+        );
+        const error = "Chunk index 2 is out of range for 2 chunks";
+        await expect(manager.ensureLoaded(2)).rejects.toThrow(error);
+        await expect(manager.ensureLoadedMany([1, 2])).rejects.toThrow(error);
+        manager.prefetch(2);
+        expect(loader.loadChunk).not.toHaveBeenCalled();
+        await manager.ensureLoaded(1);
+        expect(loader.loadChunk).toHaveBeenCalledTimes(1);
+      } finally {
+        manager.dispose();
+        store.dispose();
+      }
+    },
+  );
 
   it("rejects immediately when the store is not configured for chunked mode", async () => {
     const store = createDocumentStore();
@@ -2656,7 +2736,7 @@ describe("ChunkManager eviction after another path evicted a chunk", () => {
 
 describe("ChunkManager bytes identity of resident chunks", () => {
   // Managers tell the chunks they own by the bytes object the store holds for
-  // each (see `chunkOwners` in chunk-manager.ts). These tests pin the store
+  // each (see `chunkOwners` in chunk-ownership.ts). These tests pin the store
   // behavior that relies on: if one fails, managers silently stop evicting
   // the chunks they loaded, or evict chunks the app loaded.
   const four = { 0: "aaaaaaa\n", 1: "bbbbbbb\n", 2: "ccccccc\n", 3: "ddddddd\n" };
@@ -2936,6 +3016,212 @@ describe("ChunkManager batch commit", () => {
       "Chunk 0 was fetched but the store did not load it on LOAD_CHUNK dispatch",
     );
     expect(store.getSnapshot().pieceTable.chunkMap.has(0)).toBe(false);
+    manager.dispose();
+  });
+});
+
+describe("ChunkManager with a table", () => {
+  const US = "\u001f";
+  const good = ["a", "b", "c"].map((name) => `${name}${US}1\n`);
+
+  it.each([
+    ["the wrong number of rows", "b\nx\n", "lazy", 2, "chunk 1 has 2 rows, but 1 are declared"],
+    ["a row with a missing cell", "bxx\n", "eager", 2, "Chunk 1 was fetched"],
+  ] as const)(
+    "loads the other chunks when one has %s",
+    async (_, bad, validateOnLoad, columns, message) => {
+      const warnings: string[] = [];
+      const store = createDocumentStore({
+        chunked: true,
+        totalFileSize: 12,
+        table: { validateOnLoad },
+        logger: { warn: (text: string) => warnings.push(text), error: () => {} },
+      });
+      store.dispatch(
+        DocumentActions.declareChunkMetadata(
+          good.map((text, chunkIndex) => ({ chunkIndex, byteLength: text.length, lineCount: 1 })),
+          columns,
+        ),
+      );
+      const manager = createChunkManager(store, makeLoader({ 0: good[0]!, 1: bad, 2: good[2]! }));
+      await expect(manager.ensureLoadedMany([0, 1, 2])).rejects.toThrow(message);
+      expect([...store.getSnapshot().pieceTable.chunkMap.keys()].sort()).toEqual([0, 2]);
+      expect(warnings.at(-1)).toContain("chunk 1");
+      await expect(manager.ensureLoaded(1)).rejects.toThrow(message);
+      manager.dispose();
+    },
+  );
+
+  const tableStore = (chunks: number) => {
+    const rows = Array.from({ length: chunks }, (_, i) => `${i}${US}x\n`);
+    const store = createDocumentStore({
+      chunked: true,
+      totalFileSize: 4 * chunks,
+      undoGroupTimeout: 0,
+      table: {},
+    });
+    store.dispatch(
+      DocumentActions.declareChunkMetadata(
+        rows.map((_, chunkIndex) => ({ chunkIndex, byteLength: 4, lineCount: 1 })),
+        2,
+      ),
+    );
+    return { store, loader: makeLoader({ ...rows }) };
+  };
+  const loadedIn = (store: DocumentStore) =>
+    [...store.getSnapshot().pieceTable.chunkMap.keys()].sort((a, b) => a - b);
+
+  it.each(["cancel", "dispose"])(
+    "stops retrying canceled chunks on %s during batch recovery",
+    async (mode) => {
+      const { store } = tableStore(4);
+      // Chunk 3 rejects the whole batch. The first individual retry notifies the listener.
+      const manager = createChunkManager(
+        store,
+        makeLoader({
+          0: good[0]!,
+          1: good[1]!,
+          2: good[2]!,
+          3: "b\nx\n",
+        }),
+      );
+      const unsubscribe = store.subscribe(() => {
+        unsubscribe();
+        if (mode === "dispose") manager.dispose();
+        else manager.cancelPendingOutside([0, 2]);
+      });
+      try {
+        await manager.ensureLoadedMany([0, 1, 2, 3]);
+        expect(loadedIn(store)).toEqual(mode === "dispose" ? [0] : [0, 2]);
+        if (mode === "cancel") {
+          await manager.ensureLoaded(1);
+          expect(loadedIn(store)).toEqual([0, 1, 2]);
+        }
+      } finally {
+        unsubscribe();
+        manager.dispose();
+        store.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["insertColumn", 0, 0],
+    ["deleteColumn", 0, 0],
+    ["insertColumn", 1, 0],
+    ["deleteColumn", 1, 0],
+    ["insertColumn", 1, 1],
+    ["deleteColumn", 1, 1],
+  ] as const)(
+    "evicts chunks that %s rewrote, with %i undo and %i redo",
+    async (edit, undo, redo) => {
+      const { store, loader } = tableStore(6);
+      const manager = createChunkManager(store, loader, { maxLoadedChunks: 3 });
+      await manager.ensureLoadedMany([0, 1, 2]);
+      const before = store.getSnapshot().pieceTable.chunkMap.get(0);
+      store.table[edit](1);
+      if (undo) store.dispatch(DocumentActions.undo());
+      if (redo) store.dispatch(DocumentActions.redo());
+      expect(store.getSnapshot().pieceTable.chunkMap.get(0)).not.toBe(before);
+      await manager.ensureLoadedMany([3, 4, 5]);
+      expect(loadedIn(store)).toEqual([3, 4, 5]);
+      manager.dispose();
+    },
+  );
+
+  it("leaves chunks that a column operation rewrote with their owner", async () => {
+    const { store, loader } = tableStore(6);
+    const first = createChunkManager(store, loader, { maxLoadedChunks: 6 });
+    await first.ensureLoadedMany([0, 1]);
+    store.table.insertColumn(0);
+    const second = createChunkManager(store, loader, { maxLoadedChunks: 1 });
+    // No manager evicts a chunk that the app loads itself.
+    store.dispatch(DocumentActions.loadChunk(2, makeBytes(`2${US}x\n`)));
+    store.table.insertColumn(0);
+    await second.ensureLoaded(3);
+    await second.ensureLoaded(4);
+    expect(loadedIn(store)).toEqual([0, 1, 2, 4]);
+    // The second manager takes over what the first one leaves.
+    first.dispose();
+    await second.ensureLoaded(5);
+    expect(loadedIn(store)).toEqual([2, 5]);
+    second.dispose();
+  });
+
+  describe("over maxLoadedBytes after a column operation", () => {
+    const wide = { value: "0123456789" };
+    const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const opened = async (maxLoadedBytes: number) => {
+      const { store, loader } = tableStore(3);
+      const manager = createChunkManager(store, loader, { maxLoadedBytes });
+      await manager.ensureLoadedMany([0, 1, 2]);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      return { store, manager };
+    };
+
+    it("evicts down to the limit, least recently used first", async () => {
+      const { store, manager } = await opened(30);
+      await manager.ensureLoaded(0);
+      store.table.insertColumn(0, wide);
+      // Each chunk has 15 bytes now.
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 2]);
+      manager.dispose();
+    });
+
+    it("evicts after undo and redo too", async () => {
+      const { store, manager } = await opened(30);
+      store.table.insertColumn(0, wide);
+      store.dispatch(DocumentActions.undo());
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      store.dispatch(DocumentActions.redo());
+      await nextTask();
+      expect(loadedIn(store)).toEqual([1, 2]);
+      manager.dispose();
+    });
+
+    it("waits for a transaction, and does nothing when it is rolled back", async () => {
+      const { store, manager } = await opened(30);
+      store.beginTransaction();
+      store.table.insertColumn(0, wide);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      store.rollbackTransaction();
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      store.beginTransaction();
+      store.table.insertColumn(0, wide);
+      store.commitTransaction();
+      await nextTask();
+      expect(loadedIn(store)).toEqual([1, 2]);
+      manager.dispose();
+    });
+
+    it("evicts nothing within the limit, for typing, or once disposed", async () => {
+      const { store, manager } = await opened(45);
+      store.table.insertColumn(0, wide);
+      store.dispatch(DocumentActions.insert(byteOffset(0), "typed text"));
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+      manager.dispose();
+      store.table.insertColumn(0, wide);
+      await nextTask();
+      expect(loadedIn(store)).toEqual([0, 1, 2]);
+    });
+  });
+
+  it("keeps the owner of a chunk when a column operation is rolled back", async () => {
+    const { store, loader } = tableStore(3);
+    const manager = createChunkManager(store, loader, { maxLoadedChunks: 1 });
+    await manager.ensureLoaded(0);
+    store.beginTransaction();
+    store.table.insertColumn(0);
+    store.rollbackTransaction();
+    await manager.ensureLoaded(1);
+    expect(loadedIn(store)).toEqual([1]);
     manager.dispose();
   });
 });

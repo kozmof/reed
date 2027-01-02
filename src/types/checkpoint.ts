@@ -10,6 +10,7 @@
  */
 
 import type { HistoryEvictionPolicy } from "./state.js";
+import type { ColumnRef, KeyDeltas, RowRef } from "./table.js";
 
 /** Envelope discriminator. Present on every checkpoint. */
 export const CHECKPOINT_FORMAT = "reed-checkpoint";
@@ -157,6 +158,33 @@ export type CheckpointHistoryChange =
     ];
 
 /**
+ * A change of a table in history, tagged `'o'` for a row or column operation and
+ * `'c'` for a replaced cell.
+ */
+export type CheckpointLogicalChange =
+  | readonly [kind: "o", operation: string, keyDeltas: KeyDeltas, keptBytes: number]
+  | readonly [
+      kind: "c",
+      row: RowRef,
+      column: ColumnRef,
+      before: string,
+      after: string,
+      keyDeltas: KeyDeltas,
+    ];
+
+/** A place in a cell, as bytes from the start of its text. */
+export type CheckpointCellPosition = readonly [row: RowRef, column: ColumnRef, offset: number];
+
+/** A history selection of a table. Null stands for the end of the text. */
+export interface CheckpointCellSelection {
+  readonly cells: readonly (readonly [
+    anchor: CheckpointCellPosition | null,
+    head: CheckpointCellPosition | null,
+  ])[];
+  readonly primaryIndex: number;
+}
+
+/**
  * A history selection. Ranges are `[anchor, head]` anchored positions,
  * followed by both placement keys unless both are -1.
  */
@@ -170,9 +198,9 @@ export interface CheckpointHistorySelection {
 
 /** Serialized `HistoryEntry`. */
 export interface CheckpointHistoryEntry {
-  readonly changes: readonly CheckpointHistoryChange[];
-  readonly selectionBefore: CheckpointHistorySelection;
-  readonly selectionAfter: CheckpointHistorySelection;
+  readonly changes: readonly (CheckpointHistoryChange | CheckpointLogicalChange)[];
+  readonly selectionBefore: CheckpointHistorySelection | CheckpointCellSelection;
+  readonly selectionAfter: CheckpointHistorySelection | CheckpointCellSelection;
   readonly timestamp: number;
 }
 
@@ -215,6 +243,38 @@ export interface CheckpointAttentionLayer {
   /** Allocator cursor. Must exceed every numeric suffix in `attentions`. */
   readonly nextID: number;
   readonly attentions: readonly CheckpointAttention[];
+}
+
+/**
+ * Serialized `TableState`. Present in the checkpoint of a store with `table`.
+ *
+ * It holds rows and columns that are hidden, so undo can bring them back. Chunks
+ * are saved with the bytes of the file, whatever columns they were rewritten for.
+ */
+export interface CheckpointTable {
+  /** Columns of the file, or null before its chunks are declared. */
+  readonly fileColumns: number | null;
+  /** Row and column operations. Undone ones have `reverted` set. */
+  readonly operations: readonly (readonly [id: string, reverted: boolean])[];
+  /** Every column in order, with what its cells start as and what deletes it. */
+  readonly columns: readonly (readonly [
+    ref: ColumnRef,
+    value: string,
+    deletedBy: readonly string[],
+  ])[];
+  /** Rows of the blocks that operations changed (see `TableState.blocks`). */
+  readonly blocks: readonly (readonly [
+    block: number,
+    rows: readonly (readonly [first: RowRef, count: number, deletedBy: readonly string[]])[],
+  ])[];
+  /** Edited values of hidden rows and columns, by block. */
+  readonly hidden: readonly (readonly [
+    block: number,
+    rows: readonly (readonly [row: RowRef, columns: readonly ColumnRef[], text: string])[],
+    cells: readonly (readonly [row: RowRef, column: ColumnRef, text: string])[],
+  ])[];
+  /** The columns in the text of each loaded chunk that does not have those of the file. */
+  readonly chunkColumns: readonly (readonly [chunkIndex: number, columns: readonly ColumnRef[]])[];
 }
 
 /**
@@ -262,6 +322,7 @@ export interface DocumentCheckpoint {
   readonly history: CheckpointHistory;
   readonly metadata: CheckpointMetadata;
   readonly attention: CheckpointAttentionLayer;
+  readonly table?: CheckpointTable;
 }
 
 /** Options for `createCheckpoint` / `encodeCheckpoint`. */
@@ -339,6 +400,10 @@ export type CheckpointErrorCode =
   | "ATTENTION_DANGLING"
   /** `'normalized'` capture was requested for a chunked document. */
   | "CHUNKED_NORMALIZE"
+  /** `'normalized'` capture was requested for a table with row or column operations. */
+  | "TABLE_NORMALIZE"
+  /** The checkpoint holds changes of a table, so its store needs the `table` option. */
+  | "TABLE_REQUIRED"
   /** A configured restore resource limit was exceeded. */
   | "RESOURCE_LIMIT";
 

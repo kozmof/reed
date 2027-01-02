@@ -2,7 +2,7 @@ import type { PieceTableState } from "../../types/state.js";
 import type { DocumentAction } from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { pieceByteRanges } from "../core/decoded-metrics.js";
-import { isSurrogatePairAt, textEncoder, utf8ByteLength } from "../core/encoding.js";
+import { isSurrogatePairAt, splitsCRLF, textEncoder, utf8ByteLength } from "../core/encoding.js";
 import { isUtf8Boundary } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
 
@@ -90,7 +90,11 @@ function commonSuffix(ranges: readonly ByteRange[], text: string, limit: number)
  * over buffer ranges. Char positions are found by walking only from the chunk
  * where the prefix ended.
  */
-export function streamingReplacement(state: PieceTableState, text: string): DocumentAction[] {
+export function streamingReplacement(
+  state: PieceTableState,
+  text: string,
+  normalize = false,
+): DocumentAction[] {
   const length = utf8ByteLength(text);
   const delta = state.totalLength - length;
   const ranges: ByteRange[] = [];
@@ -132,6 +136,16 @@ export function streamingReplacement(state: PieceTableState, text: string): Docu
     if (previous > 0 && isSurrogatePairAt(text, previous - 1)) previous--;
     byteStart -= utf8ByteLength(text.slice(previous, charStart));
     charStart = previous;
+  }
+  // Normalizing half a CRLF would add a second break beside the retained half.
+  // Each shared character occupies one byte in both strings.
+  if (normalize && splitsCRLF(text, charStart)) {
+    charStart--;
+    byteStart--;
+  }
+  if (normalize && splitsCRLF(text, charEnd)) {
+    charEnd++;
+    byteEnd++;
   }
   const start = byteOffset(byteStart);
   const end = byteOffset(byteEnd + delta);

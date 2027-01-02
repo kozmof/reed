@@ -1,7 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { anchorSelection } from "./history-anchor.js";
 import { byteOffset } from "../../types/branded.js";
-import { pstackPush, type HistoryEntry, type LineIndexNode } from "../../types/state.js";
+import {
+  pstackPush,
+  type HistoryEntry,
+  type HistoryTextChange,
+  type LineIndexNode,
+} from "../../types/state.js";
 import { createInitialState, withState } from "../core/state.js";
 import { iterateLineRange } from "../core/line-index-query.js";
 import * as pieces from "../core/piece-table.js";
@@ -10,8 +15,22 @@ import { historyPush, makeInsertChange } from "./edit.js";
 import { setValue, setValueWithDiff } from "./set-value.js";
 import { documentReducer } from "./reducer.js";
 import { DocumentActions } from "./actions.js";
+import { recordSelection, restoreSelection } from "./table-selection.js";
 
 afterEach(() => vi.restoreAllMocks());
+
+it("reuses a wide row's cell boundaries across selection endpoints", () => {
+  const state = createInitialState({ content: "x\u001f".repeat(4096) + "end\n", table: {} });
+  const range = { anchor: byteOffset(8188), head: byteOffset(8194) };
+  const selection = recordSelection(state, {
+    ranges: [range, ...Array(30).fill(range)],
+    primaryIndex: 0,
+  });
+  const reads = vi.spyOn(pieces, "getBytes");
+  const restored = restoreSelection(state, selection);
+  expect(restored.ranges).toEqual(Array(31).fill(range));
+  expect(reads.mock.calls.length).toBe(0);
+});
 
 it.each([1, 120])(
   "estimates %i long lines without decoding their contents",
@@ -123,8 +142,8 @@ it("shares a large history prefix across coalescing while preserving snapshot ar
   const latest = state.history.undoStack!.top.changes;
   expect(latest.length).toBe(10000);
   expect(latest[0]).toBe(change);
-  expect(latest[9999]!.text).toBe("x" + "y".repeat(100));
-  expect(snapshot.history.undoStack!.top.changes[9999]!.text).toBe("xy");
+  expect((latest[9999] as HistoryTextChange).text).toBe("x" + "y".repeat(100));
+  expect((snapshot.history.undoStack!.top.changes[9999] as HistoryTextChange).text).toBe("xy");
   expect(Object.isFrozen(latest)).toBe(true);
   expect(state.history.undoStack!.top.changes).toBe(latest);
 });

@@ -4,15 +4,17 @@
  */
 
 import type { SelectionRange } from "../../types/state.js";
-import type { ByteOffset, ReadonlyUint8Array } from "../../types/branded.js";
+import type { ByteOffset, ChunkIndex, ReadonlyUint8Array } from "../../types/branded.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 import type {
   DocumentAction,
+  ContentChangeAction,
   InsertAction,
   DeleteAction,
   ReplaceAction,
   TextEdit,
   ApplyEditsAction,
+  ApplyTableChangesAction,
   SetSelectionAction,
   UndoAction,
   RedoAction,
@@ -30,9 +32,11 @@ import type {
   DeclareChunkMetadataAction,
 } from "../../types/actions.js";
 import type { AttentionID } from "../../types/branded.js";
+import type { ColumnRef, RowRef, TableEdit } from "../../types/table.js";
 import type { ChunkMetadata } from "../../types/state.js";
 import { isDocumentAction } from "../../types/actions.js";
 import { asReadonlyUint8Array, unwrapReadonlyUint8Array } from "../core/runtime-readonly.js";
+import { copyChunkMetadata } from "../core/chunk-layout.js";
 import { encodeBase64, decodeBase64 } from "../core/base64.js";
 
 function freezeSelection(
@@ -43,12 +47,26 @@ function freezeSelection(
     throw new TypeError("Selection ranges must be non-empty");
   }
   return Object.freeze(
-    selection.map((range) => Object.freeze({ ...range })),
+    selection.map(({ anchor, head, anchorAfterChunk, headAfterChunk }) =>
+      Object.freeze({
+        anchor,
+        head,
+        ...(anchorAfterChunk !== undefined && { anchorAfterChunk }),
+        ...(headAfterChunk !== undefined && { headAfterChunk }),
+      }),
+    ),
   ) as unknown as NonEmptyReadonlyArray<SelectionRange>;
 }
 
 function freezeRemoteChanges(changes: readonly RemoteChange[]): readonly RemoteChange[] {
-  return Object.freeze(changes.map((change) => Object.freeze({ ...change })));
+  return Object.freeze(
+    changes.map((change) => {
+      const { type, start } = change;
+      return type === "insert"
+        ? Object.freeze({ type, start, text: change.text })
+        : Object.freeze({ type, start, length: change.length });
+    }),
+  );
 }
 
 function freezeTextEdits(edits: readonly TextEdit[]): readonly TextEdit[] {
@@ -56,36 +74,109 @@ function freezeTextEdits(edits: readonly TextEdit[]): readonly TextEdit[] {
 }
 
 function freezeChunkMetadata(metadata: readonly ChunkMetadata[]): readonly ChunkMetadata[] {
-  return Object.freeze(metadata.map((entry) => Object.freeze({ ...entry })));
+  return Object.freeze(metadata.map(copyChunkMetadata));
 }
 
-function withOptionalTimestamp<
-  T extends InsertAction | DeleteAction | ReplaceAction | ApplyEditsAction,
->(action: T, timestamp: number | undefined): T {
-  return timestamp === undefined
-    ? action
-    : (Object.freeze({ ...action, timestamp }) as unknown as T);
+const freezeRow = (row: RowRef): RowRef => Object.freeze([...row] as const);
+const freezeColumn = (column: ColumnRef): ColumnRef =>
+  typeof column === "number" ? column : Object.freeze([...column] as const);
+
+/** Copy only the fields of the edit. Extra caller metadata may contain cycles. */
+function freezeTableEdit(edit: TableEdit): TableEdit {
+  const { type } = edit;
+  switch (type) {
+    case "cell-set":
+      return Object.freeze({
+        type,
+        row: freezeRow(edit.row),
+        column: freezeColumn(edit.column),
+        value: edit.value,
+      });
+    case "row-insert":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        anchor: edit.anchor === null ? null : freezeRow(edit.anchor),
+        side: edit.side,
+        afterChunk: edit.afterChunk,
+        columns: Object.freeze(edit.columns.map(freezeColumn)),
+        rows: Object.freeze([...edit.rows]),
+      });
+    case "row-delete":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        rows: Object.freeze(
+          edit.rows.map(({ first, count }) => Object.freeze({ first: freezeRow(first), count })),
+        ),
+      });
+    case "column-insert":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        before: edit.before === null ? null : freezeColumn(edit.before),
+        count: edit.count,
+        ...(edit.value !== undefined && { value: edit.value }),
+      });
+    case "column-delete":
+      return Object.freeze({
+        type,
+        id: edit.id,
+        columns: Object.freeze(edit.columns.map(freezeColumn)),
+      });
+  }
 }
 
-function normalizeDeserializedAction(action: DocumentAction): DocumentAction {
+// Only new edits get wall-clock time. An absent timestamp on an existing
+// action tells the reducer to use the revision, including during replay.
+function editOptions(timestamp?: number, selection?: NonEmptyReadonlyArray<SelectionRange>) {
+  const ranges = freezeSelection(selection);
+  return {
+    ...(timestamp !== undefined && { timestamp }),
+    ...(ranges && { selection: ranges }),
+  };
+}
+
+// A caller can freeze just the outer object. Only skip copying nested edits
+// when Reed itself built the action and owns all its fields.
+const ownedEdits = new WeakSet<ContentChangeAction>();
+
+function freezeEdit<T extends ContentChangeAction>(action: T): T {
+  ownedEdits.add(action);
+  return Object.freeze(action);
+}
+
+export function snapshotEdit(action: ContentChangeAction): DocumentAction {
+  return ownedEdits.has(action) ? action : normalizeAction(action);
+}
+
+/** Own the payload of a validated external action, including for deferred events. */
+export function normalizeAction(action: DocumentAction): DocumentAction {
   switch (action.type) {
-    case "INSERT":
-      return withOptionalTimestamp(
-        DocumentActions.insert(action.start, action.text, action.selection),
-        action.timestamp,
-      );
-    case "DELETE":
-      return withOptionalTimestamp(
-        DocumentActions.delete(action.start, action.end, action.selection),
-        action.timestamp,
-      );
-    case "REPLACE":
-      return withOptionalTimestamp(
-        DocumentActions.replace(action.start, action.end, action.text, action.selection),
-        action.timestamp,
-      );
+    case "INSERT": {
+      const { type, start, text, timestamp, selection } = action;
+      return freezeEdit({ type, start, text, ...editOptions(timestamp, selection) });
+    }
+    case "DELETE": {
+      const { type, start, end, timestamp, selection } = action;
+      return freezeEdit({ type, start, end, ...editOptions(timestamp, selection) });
+    }
+    case "REPLACE": {
+      const { type, start, end, text, timestamp, selection } = action;
+      return freezeEdit({ type, start, end, text, ...editOptions(timestamp, selection) });
+    }
     case "APPLY_EDITS":
-      return withOptionalTimestamp(DocumentActions.applyEdits(action.edits), action.timestamp);
+      return freezeEdit({
+        type: action.type,
+        edits: freezeTextEdits(action.edits),
+        ...editOptions(action.timestamp),
+      });
+    case "APPLY_TABLE_CHANGES":
+      return freezeEdit({
+        type: action.type,
+        changes: Object.freeze(action.changes.map(freezeTableEdit)),
+        ...editOptions(action.timestamp),
+      });
     case "SET_SELECTION":
       return DocumentActions.setSelection(action.ranges);
     case "UNDO":
@@ -115,7 +206,7 @@ function normalizeDeserializedAction(action: DocumentAction): DocumentAction {
         action.maxLoadedBytes,
       );
     case "DECLARE_CHUNK_METADATA":
-      return DocumentActions.declareChunkMetadata(action.metadata);
+      return DocumentActions.declareChunkMetadata(action.metadata, action.columns);
   }
 }
 
@@ -136,7 +227,7 @@ export const DocumentActions = {
     timestamp: number = Date.now(),
   ): InsertAction {
     const frozenSelection = freezeSelection(selection);
-    return Object.freeze({
+    return freezeEdit({
       type: "INSERT",
       start,
       text,
@@ -157,7 +248,7 @@ export const DocumentActions = {
     timestamp: number = Date.now(),
   ): DeleteAction {
     const frozenSelection = freezeSelection(selection);
-    return Object.freeze({
+    return freezeEdit({
       type: "DELETE",
       start,
       end,
@@ -180,7 +271,7 @@ export const DocumentActions = {
     timestamp: number = Date.now(),
   ): ReplaceAction {
     const frozenSelection = freezeSelection(selection);
-    return Object.freeze({
+    return freezeEdit({
       type: "REPLACE",
       start,
       end,
@@ -195,7 +286,22 @@ export const DocumentActions = {
    * @param edits - Edits in ascending order, with offsets into the current document
    */
   applyEdits(edits: readonly TextEdit[], timestamp: number = Date.now()): ApplyEditsAction {
-    return Object.freeze({ type: "APPLY_EDITS", edits: freezeTextEdits(edits), timestamp });
+    return freezeEdit({ type: "APPLY_EDITS", edits: freezeTextEdits(edits), timestamp });
+  },
+
+  /**
+   * Create an action that changes the rows, columns and cells of a table.
+   * @param changes - Changes, each to the table that those before it left
+   */
+  applyTableChanges(
+    changes: readonly TableEdit[],
+    timestamp: number = Date.now(),
+  ): ApplyTableChangesAction {
+    return freezeEdit({
+      type: "APPLY_TABLE_CHANGES",
+      changes: Object.freeze(changes.map(freezeTableEdit)),
+      timestamp,
+    });
   },
 
   /**
@@ -233,6 +339,7 @@ export const DocumentActions = {
   /**
    * Record a successful save.
    *
+   * Reports success for the current state. Use `store.saveText` for async text writes.
    * Dispatch after persisting the document. Reed performs no I/O. Clears `metadata.isDirty` and stamps
    * `metadata.lastSaved`, which makes an event store emit `save` and, when the
    * document was dirty, `dirty-change`.
@@ -280,7 +387,7 @@ export const DocumentActions = {
    * @param changes - Remote changes from collaboration
    */
   applyRemote(changes: readonly RemoteChange[]): ApplyRemoteAction {
-    return Object.freeze({ type: "APPLY_REMOTE", changes: freezeRemoteChanges(changes) });
+    return freezeEdit({ type: "APPLY_REMOTE", changes: freezeRemoteChanges(changes) });
   },
 
   /**
@@ -311,7 +418,7 @@ export const DocumentActions = {
    * @param chunkIndex - Index of the chunk
    * @param data - Chunk data
    */
-  loadChunk(chunkIndex: number, data: ReadonlyUint8Array): LoadChunkAction {
+  loadChunk(chunkIndex: ChunkIndex, data: ReadonlyUint8Array): LoadChunkAction {
     return Object.freeze({
       type: "LOAD_CHUNK",
       chunkIndex,
@@ -347,7 +454,7 @@ export const DocumentActions = {
    *   policy, evict even when undo or redo history points inside the chunk,
    *   discarding that history. Without it such an eviction is refused.
    */
-  evictChunk(chunkIndex: number, overLimit?: boolean): EvictChunkAction {
+  evictChunk(chunkIndex: ChunkIndex, overLimit?: boolean): EvictChunkAction {
     return Object.freeze(
       overLimit === undefined
         ? { type: "EVICT_CHUNK", chunkIndex }
@@ -365,7 +472,7 @@ export const DocumentActions = {
    * @param maxLoadedBytes - Most bytes of loaded chunks to leave. Omit for no limit.
    */
   evictChunks(
-    chunkIndices: readonly number[],
+    chunkIndices: readonly ChunkIndex[],
     maxLoaded: number,
     maxLoadedBytes?: number,
   ): EvictChunksAction {
@@ -382,11 +489,16 @@ export const DocumentActions = {
    * Allows getLineCountFromIndex to include unloaded chunk line counts.
    * Does not increment state.revision and does not emit a content-change event.
    * @param metadata - Array of chunk metadata entries
+   * @param columns - How many columns the file has, for a store with `table`
    */
-  declareChunkMetadata(metadata: readonly ChunkMetadata[]): DeclareChunkMetadataAction {
+  declareChunkMetadata(
+    metadata: readonly ChunkMetadata[],
+    columns?: number,
+  ): DeclareChunkMetadataAction {
     return Object.freeze({
       type: "DECLARE_CHUNK_METADATA",
       metadata: freezeChunkMetadata(metadata),
+      ...(columns !== undefined && { columns }),
     });
   },
 };
@@ -444,5 +556,5 @@ export function deserializeAction(json: string): DocumentAction {
   if (!isDocumentAction(decoded)) {
     throw new Error(`Invalid deserialized action: ${JSON.stringify(decoded)}`);
   }
-  return normalizeDeserializedAction(decoded);
+  return normalizeAction(decoded);
 }

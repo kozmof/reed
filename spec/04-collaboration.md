@@ -42,3 +42,13 @@ With `store.createDocumentStoreWithEvents`:
 
 - `APPLY_REMOTE` emits `content-change`, and `selection-change` when it moves the selection.
 - `dirty-change` is emitted when remote edits transition dirty state.
+
+The `content-change` event lists `affectedRanges` in action order, one per effective
+change. Each insertion starts with its span in the text just after the insertion.
+Each deletion starts with the span it removed from the text just before the deletion.
+Later changes in the batch move the endpoints of earlier ranges.
+
+These ranges can overlap or extend beyond the final text. For example, inserting
+`X` before `abc` and then deleting all four bytes gives `[[0, 0], [0, 4]]` and an
+empty document. Use the ranges to invalidate cached content. Check bounds and
+UTF-8 boundaries before reading text from a snapshot.

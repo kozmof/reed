@@ -35,6 +35,14 @@ import {
   getColumnCount,
   getRowCount,
 } from "../store/core/cell-index.js";
+import {
+  findColumn,
+  findRow,
+  getColumnRef,
+  getOperationTargets,
+  getRowRef,
+  getRowRefAtFileRow,
+} from "../store/core/table-query.js";
 import { asEagerLineIndex } from "../store/core/state.js";
 import type { QueryApi } from "./interfaces.js";
 
@@ -217,20 +225,50 @@ export const query: QueryApi = {
    *
    * Returns null when the line does not exist, or when an unloaded chunk before
    * its end has no declared line count.
-   * @complexity O(log n) — the first call after a declaration also sums its line counts
+   * @complexity O(log n) with indexed counts. Building the chunk count indexes
+   * costs O(k log k) for k chunks.
    */
   toFileLine,
   /**
    * The first resident line that holds part of a file line, or null when no part of
    * it is resident or an unloaded chunk before it has no declared line count.
-   * @complexity O(log k * log n) for k unloaded chunks
+   * @complexity O(log k * log n) for k chunks with indexed counts. Building
+   * the chunk count indexes costs O(k log k).
    */
   toResidentLine,
+  // The functions below name rows and columns of a store with `table`. The names hold
+  // for as long as the document does. Without a table record they return null. Rows
+  // inserted into or deleted from a chunk add to the time for that chunk.
+  /**
+   * Null when there is no such row in memory.
+   * @complexity O(log n + log s) with a cached index for the block's s row segments.
+   * Rebuilding the index also visits all s segments and checks their visibility.
+   */
+  getRowRef,
+  /** Null when there is no such column. @complexity O(1) */
+  getColumnRef,
+  /**
+   * Works for rows that are not loaded too.
+   * @complexity O(log k * log n) for k chunks, plus a scan of the target block's
+   * row segments and their visibility checks. Cold chunk counts cost O(k log k) to index.
+   */
+  getRowRefAtFileRow,
+  /**
+   * Where a row is, or was before it was deleted.
+   * @complexity O(log n + log s) with cached indexes for s row segments in the block.
+   * Cold lookups can also scan all s segments, check visibility, index inserted rows
+   * and build chunk count indexes in O(k log k) for k chunks.
+   */
+  findRow,
+  /** Where a column is, or was. @complexity O(1) for cached visible columns, O(c) on the first lookup or a miss */
+  findColumn,
+  /** The rows and columns an operation inserted or deleted. @complexity O(log k) for k recorded operations */
+  getOperationTargets,
   // The functions below read text in the canonical form of a table, where each line
   // is a row. The first read of a row also scans it, in O(row length).
   /** @complexity O(log n) — rows without the empty line after the last LF */
   getRowCount,
-  /** @complexity O(log n) — cells of the first row, or 0 without rows */
+  /** @complexity O(1) with a table record, else O(log n) for the cells of the first row */
   getColumnCount,
   /** Null when there is no such row. @complexity O(log n) */
   getCellCount,

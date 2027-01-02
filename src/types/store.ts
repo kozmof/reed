@@ -3,6 +3,7 @@
  */
 
 import type { DocumentState } from "./state.js";
+import type { TableRowIndex, TableColumnIndex } from "./branded.js";
 import type { DocumentAction } from "./actions.js";
 import type {
   EventHandler,
@@ -182,7 +183,11 @@ export interface ReconcilableDocumentStore extends DocumentStore, TransactionCon
   /**
    * Return a Promise that resolves with an eager (fully-reconciled) state.
    *
-   * Resolves immediately when `lineIndex.rebuildPending` is already false.
+   * Pending calls wait for the outermost transaction to commit or roll back.
+   * Close the transaction before awaiting this promise. Use getEagerSnapshot()
+   * for a synchronous read of provisional edits.
+   *
+   * Outside a transaction, resolves immediately when the line index is clean.
    * Otherwise wait for a state update with `rebuildPending` false after
    * background reconciliation or a `reconcileNow()` call. In `reconcileMode: "none"`,
    * Reed reconciles immediately because no background scheduler exists.
@@ -195,14 +200,15 @@ export interface ReconcilableDocumentStore extends DocumentStore, TransactionCon
    * const range = query.getLineRange(eager, 0);
    * ```
    *
-   * Rejects if `dispose()` is called before reconciliation completes.
+   * Rejects on disposal or if scheduling the requested reconciliation fails.
    */
   whenReconciled(): Promise<DocumentState<"eager">>;
 
   /**
    * Cancel any pending background maintenance owned by this store.
    * Call when permanently discarding a store instance.
-   * Pending `whenReconciled()` callers are rejected during disposal.
+   * Pending `whenReconciled()` callers are rejected during disposal. A custom
+   * scheduler cancellation error is reported through the diagnostics sink.
    */
   dispose(): void;
 }
@@ -274,6 +280,68 @@ export interface DocumentStoreWithEvents extends ReconcilableDocumentStore {
    * store's logger and dropped.
    */
   readonly events: StoreEventEmitter;
+}
+
+/** Where `insertRow` puts rows. */
+export interface InsertRowOptions {
+  /**
+   * The side of the given row (default: `"before"`). The two differ from the rows
+   * next to it when an unloaded chunk lies between.
+   */
+  readonly side?: "before" | "after";
+}
+
+export interface InsertColumnOptions {
+  /** How many columns (default: 1). */
+  readonly count?: number;
+  /** What every new cell holds (default: empty). Rows that load later get it too. */
+  readonly value?: string;
+  /**
+   * What the new cells of each row hold, one array for each row with at most `count`
+   * values. Needs every row in memory.
+   */
+  readonly values?: readonly (readonly string[])[];
+}
+
+/**
+ * Functions that edit a table. Each is one undo entry. Rows are counted in memory,
+ * as lines are (see `query.toResidentLine`), and values are plain text, which the
+ * functions encode.
+ *
+ * A row or column that is not there throws a RangeError, and nothing changes.
+ */
+export interface TableApi {
+  setCell(row: TableRowIndex, col: TableColumnIndex, value: string): void;
+  /** Set cells from `row` and `col` on. Every one of them has to be there. */
+  pasteCells(
+    row: TableRowIndex,
+    col: TableColumnIndex,
+    cells: readonly (readonly string[])[],
+  ): void;
+  /**
+   * Insert a row. Missing values are empty. Use row 0 when there are no rows.
+   * If the table also has no columns, call `insertColumn(0)` first.
+   */
+  insertRow(row: TableRowIndex, values?: readonly string[], options?: InsertRowOptions): void;
+  /** Like `insertRow`, requires at least one column before inserting the first row. */
+  insertRows(
+    row: TableRowIndex,
+    rows: readonly (readonly string[])[],
+    options?: InsertRowOptions,
+  ): void;
+  deleteRow(row: TableRowIndex, count?: number): void;
+  /**
+   * Insert columns before column `col`, or at the end with the number of columns.
+   * Chunks that are not loaded get them when they load.
+   */
+  insertColumn(col: TableColumnIndex, options?: InsertColumnOptions): void;
+  /** Delete columns from `col` on. A table keeps at least one. */
+  deleteColumn(col: TableColumnIndex, count?: number): void;
+}
+
+/** What a store created with `table` has besides the functions of every store. */
+export interface TableStore {
+  readonly table: TableApi;
 }
 
 // ReadTextFn and DeleteBoundaryContext are defined in types/operations.ts.

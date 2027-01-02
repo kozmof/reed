@@ -6,6 +6,10 @@ import {
   charOffset,
   lineNumber,
   columnNumber,
+  tableRowIndex,
+  tableFileRowIndex,
+  tableColumnIndex,
+  chunkIndex,
   isValidOffset,
   isValidLineNumber,
   addByteOffset,
@@ -61,6 +65,10 @@ export const position = {
   charOffset,
   lineNumber,
   columnNumber,
+  tableRowIndex,
+  tableFileRowIndex,
+  tableColumnIndex,
+  chunkIndex,
 
   // Validators
   isValidOffset,

@@ -18,7 +18,7 @@ import type {
   SelectionState,
 } from "../../types/state.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
-import { pstackSize, pstackTrimToSize } from "../../types/state.js";
+import { pstackJoin, pstackPop, pstackSize, pstackTrimToSize } from "../../types/state.js";
 import type { ByteOffset } from "../../types/branded.js";
 import { byteOffset } from "../../types/branded.js";
 import type { FittedKey, GapSide, KeyLayout, LoadedNode } from "../core/chunk-anchor.js";
@@ -43,6 +43,7 @@ import {
   changeDelta,
   discardedGroup,
   forEachHistoryChange,
+  isTextChange,
   removedLength,
   someHistoryChange,
   someHistoryChangeBackward,
@@ -130,10 +131,15 @@ function freezeSelection<R extends SelectionRange | HistorySelectionRange>(
  * A cursor takes the side text typed there takes, so it stays next to that
  * text. A range's start stays with the content after it and its end with the
  * content before it, so a chunk that loads at either edge lands outside the
- * range (see `GapSide`).
+ * range (see `GapSide`). With `rowAligned`, a cursor stays with the line that
+ * starts at the gap, as text typed there does.
  */
-export function endpointSides(anchor: number, head: number): readonly [GapSide, GapSide] {
-  if (anchor === head) return ["before", "before"];
+export function endpointSides(
+  anchor: number,
+  head: number,
+  rowAligned: boolean,
+): readonly [GapSide, GapSide] {
+  if (anchor === head) return rowAligned ? ["after", "after"] : ["before", "before"];
   return anchor < head ? ["after", "before"] : ["before", "after"];
 }
 
@@ -160,7 +166,7 @@ export function selectionRange(
   if (pieceTable.nextExpectedChunk === 0 || (anchorKey === undefined && headKey === undefined)) {
     return Object.freeze({ anchor, head });
   }
-  const [anchorSide, headSide] = endpointSides(anchor, head);
+  const [anchorSide, headSide] = endpointSides(anchor, head, pieceTable.rowAligned);
   const keep = (offset: number, key: number | undefined, side: GapSide): key is number =>
     key !== undefined &&
     endpointKeyFitsAt(pieceTable, offset, key) &&
@@ -270,6 +276,8 @@ export function insertionKey(
   offset: number,
 ): FittedKey {
   if (pieceTable.nextExpectedChunk === 0) return asFittedKey(NO_CHUNK);
+  // The text goes into the line at `offset`, wherever the caret came from.
+  if (pieceTable.rowAligned) return placementKey(pieceTable, offset, undefined, "after");
   // The primary range first: it is the one an edit usually comes from.
   let key = endpointKeyAt(pieceTable, selection.ranges[selection.primaryIndex], offset);
   for (let i = 0; key === undefined && i < selection.ranges.length; i++) {
@@ -670,6 +678,7 @@ export class RemoteBatchSelection implements RemoteSelectionTracker {
   /** The placement key for text inserted at `offset` (see `insertionKey`). */
   insertionKey(pieceTable: PieceTableState, offset: number): FittedKey {
     if (pieceTable.nextExpectedChunk === 0) return asFittedKey(NO_CHUNK);
+    if (pieceTable.rowAligned) return placementKey(pieceTable, offset, undefined, "after");
     // Each range once: a caret has both endpoints at the offset.
     const stamp = ++this.#stamp;
     const candidates: number[] = [];
@@ -920,7 +929,7 @@ function anchorChunkedUncached(
 ): HistorySelectionState {
   return freezeSelection(
     selection.ranges.map((range): HistorySelectionRange => {
-      const [anchorSide, headSide] = endpointSides(range.anchor, range.head);
+      const [anchorSide, headSide] = endpointSides(range.anchor, range.head, layout.rowAligned);
       const anchorKey = placementKey(layout, range.anchor, range.anchorAfterChunk, anchorSide);
       const headKey = placementKey(layout, range.head, range.headAfterChunk, headSide);
       return Object.freeze({
@@ -961,8 +970,8 @@ export function deferAnchorSelection(
   selection: SelectionState,
 ): () => HistorySelectionState {
   if (pieceTable.nextExpectedChunk === 0) return () => anchorUnchunked(selection);
-  const { root, totalLength, nextExpectedChunk } = pieceTable;
-  const layout: KeyLayout = { root, totalLength, nextExpectedChunk };
+  const { root, totalLength, nextExpectedChunk, rowAligned } = pieceTable;
+  const layout: KeyLayout = { root, totalLength, nextExpectedChunk, rowAligned };
   const loaded = loadedChunkLengths(pieceTable);
   return () => anchorChunked(layout, loaded, selection);
 }
@@ -1256,6 +1265,10 @@ interface ChangeSummary {
   readonly minKey: number;
   readonly maxKey: number;
   readonly delta: number;
+  /** How many of them are row or column operations of a table. */
+  readonly operations: number;
+  /** How many of them change text at a position. */
+  readonly texts: number;
 }
 
 type StackNode = NonNullable<HistoryState["undoStack"]>;
@@ -1264,6 +1277,8 @@ const EMPTY_SUMMARY: ChangeSummary = {
   minKey: Infinity,
   maxKey: -Infinity,
   delta: 0,
+  operations: 0,
+  texts: 0,
 };
 const entrySummaryCache = new WeakMap<HistoryEntry, ChangeSummary>();
 // Stack nodes are shared between successive stacks, so a push or pop computes
@@ -1275,23 +1290,53 @@ function combineSummaries(a: ChangeSummary, b: ChangeSummary): ChangeSummary {
     minKey: Math.min(a.minKey, b.minKey),
     maxKey: Math.max(a.maxKey, b.maxKey),
     delta: a.delta + b.delta,
+    operations: a.operations + b.operations,
+    texts: a.texts + b.texts,
   };
 }
 
+/** Add `change` to `summary`, in place. */
+function addToSummary(
+  summary: { -readonly [K in keyof ChangeSummary]: ChangeSummary[K] },
+  change: HistoryChange,
+): void {
+  const include = (key: number) => {
+    summary.minKey = Math.min(summary.minKey, key);
+    summary.maxKey = Math.max(summary.maxKey, key);
+  };
+  if (isTextChange(change)) {
+    summary.texts++;
+    include(change.afterChunk);
+  } else {
+    if (change.type === "operation") summary.operations++;
+    for (const [key] of change.keyDeltas) include(key);
+  }
+  summary.delta += changeDelta(change);
+}
+
 function entrySummary(entry: HistoryEntry): ChangeSummary {
-  let summary = entrySummaryCache.get(entry);
-  if (summary !== undefined) return summary;
-  let minKey = Infinity;
-  let maxKey = -Infinity;
-  let delta = 0;
-  forEachHistoryChange(entry, (change) => {
-    minKey = Math.min(minKey, change.afterChunk);
-    maxKey = Math.max(maxKey, change.afterChunk);
-    delta += changeDelta(change);
-  });
-  summary = { minKey, maxKey, delta };
+  const known = entrySummaryCache.get(entry);
+  if (known !== undefined) return known;
+  const summary = { ...EMPTY_SUMMARY };
+  forEachHistoryChange(entry, (change) => addToSummary(summary, change));
   entrySummaryCache.set(entry, summary);
   return summary;
+}
+
+/**
+ * Keep the summary of `entry`, which holds the changes of `base` and then `added`, when
+ * that of `base` is known, so that a group entry is not read again each time it grows.
+ */
+export function extendEntrySummary(
+  entry: HistoryEntry,
+  base: HistoryEntry,
+  added: readonly HistoryChange[],
+): void {
+  const known = entrySummaryCache.get(base);
+  if (known === undefined) return;
+  const summary = { ...known };
+  for (const change of added) addToSummary(summary, change);
+  entrySummaryCache.set(entry, summary);
 }
 
 /** Summary of every change in the subtree rooted at `node`. */
@@ -1307,6 +1352,45 @@ function nodeSummary(node: StackNode | null): ChangeSummary {
   return summary;
 }
 
+/** How many row and column operations of a table the stacks of `history` hold. */
+export function countOperations({ undoStack, redoStack }: HistoryState): number {
+  return nodeSummary(undoStack).operations + nodeSummary(redoStack).operations;
+}
+
+/**
+ * `node` without its text changes, and without the entries that hold nothing else,
+ * which go to `discard`. Parts of the stack that have no text changes are kept as they
+ * are, so t entries with some in a stack of n cost O(t log n).
+ */
+export function withoutTextChanges(
+  node: HistoryState["undoStack"],
+  discard: (entry: HistoryEntry) => void,
+): HistoryState["undoStack"] {
+  if (node === null || nodeSummary(node).texts === 0) return node;
+  const older = withoutTextChanges(node.left, discard);
+  const newer = withoutTextChanges(node.right, discard);
+  const entry = node.value;
+  if (entrySummary(entry).texts === 0) return pstackJoin(older, entry, newer);
+  const changes = entry.changes.filter((change) => !isTextChange(change));
+  if (changes.length > 0) {
+    return pstackJoin(older, Object.freeze({ ...entry, changes: Object.freeze(changes) }), newer);
+  }
+  discard(entry);
+  if (older === null || newer === null) return older ?? newer;
+  const [last, rest] = pstackPop(older);
+  return pstackJoin(rest, last, newer);
+}
+
+/** Add the names of the row and column operations in `node` to `names`. */
+export function collectOperations(node: HistoryState["undoStack"], names: Set<string>): void {
+  if (node === null || nodeSummary(node).operations === 0) return;
+  collectOperations(node.left, names);
+  forEachHistoryChange(node.value, (change) => {
+    if (change.type === "operation") names.add(change.id);
+  });
+  collectOperations(node.right, names);
+}
+
 /**
  * The chunk being evicted, followed back through one history stack. `start` is
  * the anchored position, with key `key`, of the chunk's first byte in the
@@ -1315,6 +1399,8 @@ function nodeSummary(node: StackNode | null): ChangeSummary {
  */
 interface ChunkTrack {
   readonly key: number;
+  /** Text at the chunk's very start is inside it (see `PieceTableState.rowAligned`). */
+  readonly rowAligned: boolean;
   readonly direction: 1 | -1;
   start: number;
 }
@@ -1331,11 +1417,25 @@ interface ChunkTrack {
  * it resolves by counting the chunk's bytes, which eviction removes. A change
  * that removes bytes from the start on removes the chunk's own bytes, which
  * only a loaded chunk has.
+ *
+ * With `rowAligned`, text at the chunk's start went into its first line, which
+ * is gone without the chunk, so that is inside too.
+ *
+ * A replaced cell is inside the chunk of its row, wherever its text lies. Row and
+ * column operations are inside no chunk: they name what they changed.
  */
 function changeInsideChunk(change: HistoryChange, track: ChunkTrack): boolean {
+  if (!isTextChange(change)) {
+    if (change.type === "cell-set" && change.row[0] === track.key + 1) return true;
+    for (const [key, bytes] of change.keyDeltas) {
+      if (key <= track.key) track.start += track.direction * bytes;
+    }
+    return false;
+  }
   if (change.afterChunk > track.key) return false;
   if (change.afterChunk === track.key) {
     if (change.position > track.start) return true;
+    if (track.rowAligned && change.position === track.start) return true;
     const removed = removedLength(change, track.direction);
     if (removed > 0 && change.position + removed > track.start) return true;
   }
@@ -1372,6 +1472,7 @@ function firstInside(node: StackNode | null, firstIndex: number, track: ChunkTra
 /** Where each stack must be cut to evict a chunk (see `firstInside`). */
 interface EvictionCuts {
   readonly anchoredStart: number;
+  readonly rowAligned: boolean;
   readonly undoCut: number;
   readonly redoCut: number;
 }
@@ -1381,20 +1482,27 @@ interface EvictionCuts {
 // keeps the cache over its limit, ChunkManager offers the chunks it keeps
 // again after every load (it skips them only while the document is unchanged
 // since they were refused). The cuts depend only on the history, the chunk,
-// and the chunk's anchored start. Loading or evicting other chunks leaves the
+// the chunk's anchored start, and `rowAligned`, which differs when a document
+// is opened as a table with the history it had. Loading or evicting other chunks leaves the
 // anchored start unchanged, and every edit, undo, and redo replaces the
 // history object, so the cuts are kept per history object.
 const evictionCutCache = new WeakMap<HistoryState, Map<number, EvictionCuts>>();
 
-function evictionCuts(history: HistoryState, chunkIndex: number, anchoredStart: number) {
+function evictionCuts(
+  history: HistoryState,
+  chunkIndex: number,
+  anchoredStart: number,
+  rowAligned: boolean,
+) {
   let byChunk = evictionCutCache.get(history);
   const cached = byChunk?.get(chunkIndex);
-  if (cached !== undefined && cached.anchoredStart === anchoredStart) return cached;
+  if (cached?.anchoredStart === anchoredStart && cached.rowAligned === rowAligned) return cached;
   const key = chunkIndex - 1;
   const cut = (stack: HistoryState["undoStack"], direction: 1 | -1) =>
-    firstInside(stack, 0, { key, direction, start: anchoredStart });
+    firstInside(stack, 0, { key, direction, start: anchoredStart, rowAligned });
   const cuts: EvictionCuts = {
     anchoredStart,
+    rowAligned,
     undoCut: cut(history.undoStack, -1),
     redoCut: cut(history.redoStack, 1),
   };
@@ -1421,7 +1529,8 @@ function evictionCutsAt(
   start: number,
 ): { readonly undoCut: number; readonly redoCut: number } {
   if (history.undoStack === null && history.redoStack === null) return NO_CUTS;
-  return evictionCuts(history, chunkIndex, toAnchoredOffset(pieceTable, chunkIndex - 1, start));
+  const anchoredStart = toAnchoredOffset(pieceTable, chunkIndex - 1, start);
+  return evictionCuts(history, chunkIndex, anchoredStart, pieceTable.rowAligned);
 }
 
 /**
@@ -1432,7 +1541,7 @@ function evictionCutsAt(
  * and lies past the chunk's start in the document it applies to. Such a
  * position resolves by counting the chunk's bytes, so it cannot be resolved
  * once they are gone. The chunk's start is fine: it stays meaningful without
- * the chunk's bytes.
+ * the chunk's bytes, except with `rowAligned` (see `changeInsideChunk`).
  *
  * Each change records its position in the document it applies to, not in the
  * current one, and edits before the chunk move the chunk. The guard therefore

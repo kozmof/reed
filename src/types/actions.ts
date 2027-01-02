@@ -5,9 +5,18 @@
  */
 
 import type { SelectionRange, ChunkMetadata } from "./state.js";
-import type { ByteOffset, ByteLength, ReadonlyUint8Array, AttentionID } from "./branded.js";
+import type {
+  ByteOffset,
+  ByteLength,
+  ChunkIndex,
+  ReadonlyUint8Array,
+  AttentionID,
+} from "./branded.js";
+import { isValidChunkIndex } from "./branded.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
+import type { ColumnRef, RowRange, RowRef, TableEdit } from "./table.js";
 import { strEnum } from "./str-enum.js";
+import { isUint8Array } from "../store/core/runtime-readonly.js";
 
 // =============================================================================
 // Text Editing Actions
@@ -22,7 +31,7 @@ export interface InsertAction {
   readonly start: ByteOffset;
   /** Text to insert */
   readonly text: string;
-  /** Optional timestamp for deterministic history coalescing (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
   /**
    * Selection before the edit. Defaults to the current selection. The edit
@@ -41,7 +50,7 @@ export interface DeleteAction {
   readonly start: ByteOffset;
   /** End position of deletion (exclusive, byte offset) */
   readonly end: ByteOffset;
-  /** Optional timestamp for deterministic history coalescing (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
   /**
    * Selection before the edit. Defaults to the current selection. The edit
@@ -62,7 +71,7 @@ export interface ReplaceAction {
   readonly end: ByteOffset;
   /** New text to insert */
   readonly text: string;
-  /** Optional timestamp for deterministic history coalescing (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
   /**
    * Selection before the edit. Defaults to the current selection. The edit
@@ -80,6 +89,21 @@ export interface TextEdit {
 }
 
 /**
+ * Change the rows, columns and cells of a table as one change: one revision and one
+ * history entry. Only a store with `table` takes it, and its `table` functions
+ * dispatch it, so you rarely create one yourself.
+ *
+ * Each change applies to the table that those before it left. A change that names
+ * something that is not in the text throws a RangeError, and nothing is changed.
+ */
+export interface ApplyTableChangesAction {
+  readonly type: "APPLY_TABLE_CHANGES";
+  readonly changes: readonly TableEdit[];
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
+  readonly timestamp?: number;
+}
+
+/**
  * Apply several text edits as one change: one revision, one history entry, and
  * one `content-change`.
  */
@@ -92,7 +116,7 @@ export interface ApplyEditsAction {
    * where INSERT, DELETE, and REPLACE clamp them.
    */
   readonly edits: readonly TextEdit[];
-  /** Optional timestamp of the history entry (defaults to Date.now()) */
+  /** Action creators supply wall-clock time. When omitted, history uses the current revision. */
   readonly timestamp?: number;
 }
 
@@ -216,20 +240,21 @@ export interface DeleteAttentionAction {
 export interface LoadChunkAction {
   readonly type: "LOAD_CHUNK";
   /** Index of the chunk */
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   /** Read-only chunk data. Do not mutate the buffer after dispatch. */
   readonly data: ReadonlyUint8Array;
 }
 
 /** One entry in a batched chunk load. */
 export interface ChunkLoad {
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   readonly data: ReadonlyUint8Array;
 }
 
 /**
- * Load multiple chunks in one reducer transition. One chunk the store refuses
- * (see {@link LoadChunkAction}) refuses the whole action.
+ * Load multiple chunks in one reducer transition. Only the first occurrence
+ * of each missing chunk is considered. If the store refuses any of those
+ * chunks (see {@link LoadChunkAction}), it refuses the whole action.
  */
 export interface LoadChunksAction {
   readonly type: "LOAD_CHUNKS";
@@ -269,7 +294,7 @@ export interface LoadChunksAction {
 export interface EvictChunkAction {
   readonly type: "EVICT_CHUNK";
   /** Index of the chunk to evict */
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   /**
    * True when the caller is over its limit of loaded chunks and has nothing
    * else to evict. Under the `"pin-bounded"` history eviction policy, history
@@ -299,7 +324,7 @@ export interface EvictChunkAction {
 export interface EvictChunksAction {
   readonly type: "EVICT_CHUNKS";
   /** Chunks that may be evicted, in the order to try them */
-  readonly chunkIndices: readonly number[];
+  readonly chunkIndices: readonly ChunkIndex[];
   /** Most chunks to leave loaded */
   readonly maxLoaded: number;
   /**
@@ -329,6 +354,12 @@ export interface DeclareChunkMetadataAction {
    * values does nothing, and with a line count it lacked adds the count.
    */
   readonly metadata: readonly ChunkMetadata[];
+  /**
+   * How many columns the file has. A store with `table` requires it, together with
+   * every chunk and its line count. An empty file has no chunks and 0 columns. Other
+   * stores ignore it.
+   */
+  readonly columns?: number;
 }
 
 // =============================================================================
@@ -344,6 +375,7 @@ export type DocumentAction =
   | DeleteAction
   | ReplaceAction
   | ApplyEditsAction
+  | ApplyTableChangesAction
   | SetSelectionAction
   | UndoAction
   | RedoAction
@@ -370,6 +402,7 @@ export const DocumentActionTypes = strEnum([
   "DELETE",
   "REPLACE",
   "APPLY_EDITS",
+  "APPLY_TABLE_CHANGES",
   "SET_SELECTION",
   "UNDO",
   "REDO",
@@ -398,10 +431,71 @@ export type ContentChangeAction =
   | DeleteAction
   | ReplaceAction
   | ApplyEditsAction
+  | ApplyTableChangesAction
   | ApplyRemoteAction;
 
 function isInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value);
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+function isRowRef(value: unknown): value is RowRef {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    (typeof value[0] === "string" || isNonNegativeInteger(value[0])) &&
+    isNonNegativeInteger(value[1])
+  );
+}
+
+function isColumnRef(value: unknown): value is ColumnRef {
+  return isNonNegativeInteger(value) || (isRowRef(value) && typeof value[0] === "string");
+}
+
+function isListOf(value: unknown, is: (item: unknown) => boolean): value is readonly unknown[] {
+  if (!Array.isArray(value)) return false;
+  // Array.every skips holes, but the reducer reads each index.
+  for (let i = 0; i < value.length; i++) if (!is(value[i])) return false;
+  return true;
+}
+const isString = (value: unknown): boolean => typeof value === "string";
+const isPositiveInteger = (value: unknown): boolean => isNonNegativeInteger(value) && value > 0;
+
+/** Whether `value` has the shape of a table change. The reducer checks what it names. */
+function isTableEdit(value: unknown): value is TableEdit {
+  if (typeof value !== "object" || value === null) return false;
+  const change = value as { readonly [K in string]: unknown };
+  switch (change.type) {
+    case "row-insert":
+      return (
+        isString(change.id) &&
+        (change.anchor === null || isRowRef(change.anchor)) &&
+        (change.side === "before" || change.side === "after") &&
+        isInteger(change.afterChunk) &&
+        isListOf(change.columns, isColumnRef) &&
+        isListOf(change.rows, change.columns.length === 0 ? (text) => text === "" : isString)
+      );
+    case "row-delete":
+      return (
+        isString(change.id) &&
+        isListOf(change.rows, (range) => {
+          const { first, count } = (range ?? {}) as Partial<RowRange>;
+          return isRowRef(first) && isPositiveInteger(count);
+        })
+      );
+    case "column-insert":
+      return (
+        isString(change.id) &&
+        (change.before === null || isColumnRef(change.before)) &&
+        isPositiveInteger(change.count) &&
+        (change.value === undefined || isString(change.value))
+      );
+    case "column-delete":
+      return isString(change.id) && isListOf(change.columns, isColumnRef);
+    case "cell-set":
+      return isRowRef(change.row) && isColumnRef(change.column) && isString(change.value);
+    default:
+      return false;
+  }
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
@@ -439,7 +533,7 @@ function isSelectionRange(value: unknown): value is SelectionRange {
 }
 
 function isSelectionRangeArray(value: unknown): value is readonly SelectionRange[] {
-  return Array.isArray(value) && value.length > 0 && value.every(isSelectionRange);
+  return Array.isArray(value) && value.length > 0 && isListOf(value, isSelectionRange);
 }
 
 function isOptionalSelection(value: unknown): value is readonly SelectionRange[] | undefined {
@@ -487,7 +581,7 @@ export function isValidChunkMetadata(value: unknown): value is ChunkMetadata {
   if (typeof value !== "object" || value === null) return false;
   const metadata = value as Partial<ChunkMetadata>;
   return (
-    isNonNegativeInteger(metadata.chunkIndex) &&
+    isValidChunkIndex(metadata.chunkIndex) &&
     isNonNegativeInteger(metadata.byteLength) &&
     (metadata.lineCount === undefined || isNonNegativeInteger(metadata.lineCount))
   );
@@ -546,7 +640,8 @@ export interface ActionValidationResult {
  * Validate an action with detailed error messages.
  * Validates action shape and invariants that the reducer does not normalize away.
  *
- * The reducer clamps numeric edit positions to document bounds. The validator
+ * APPLY_EDITS must fit the supplied document length. For individual edits,
+ * the reducer clamps numeric positions to document bounds. The validator
  * accepts out-of-bounds positions but rejects non-integral, NaN, and infinite
  * values because those cannot be safely converted to branded offsets.
  *
@@ -661,10 +756,27 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
 
     case "APPLY_EDITS": {
       const editsAction = action as Partial<ApplyEditsAction>;
-      const error = textEditsError(editsAction.edits);
+      const error = textEditsError(editsAction.edits, documentLength);
       if (error !== null) errors.push(`APPLY_EDITS ${error.message}`);
       if (!isValidTimestamp(editsAction.timestamp)) {
         errors.push('APPLY_EDITS action "timestamp" must be a finite number when provided');
+      }
+      break;
+    }
+
+    case "APPLY_TABLE_CHANGES": {
+      const tableAction = action as Partial<ApplyTableChangesAction>;
+      if (!Array.isArray(tableAction.changes)) {
+        errors.push('APPLY_TABLE_CHANGES action requires an array "changes" property');
+      } else {
+        for (let i = 0; i < tableAction.changes.length; i++) {
+          if (!isTableEdit(tableAction.changes[i])) {
+            errors.push(`APPLY_TABLE_CHANGES changes[${i}] is not a change to a table`);
+          }
+        }
+      }
+      if (!isValidTimestamp(tableAction.timestamp)) {
+        errors.push('APPLY_TABLE_CHANGES action "timestamp" must be a finite number when provided');
       }
       break;
     }
@@ -746,10 +858,12 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
 
     case "LOAD_CHUNK": {
       const loadAction = action as Partial<LoadChunkAction>;
-      if (!isNonNegativeInteger(loadAction.chunkIndex)) {
-        errors.push('LOAD_CHUNK action requires a non-negative integer "chunkIndex" property');
+      if (!isValidChunkIndex(loadAction.chunkIndex)) {
+        errors.push(
+          'LOAD_CHUNK requires an integer "chunkIndex" from 0 through Number.MAX_SAFE_INTEGER - 1',
+        );
       }
-      if (!(loadAction.data instanceof Uint8Array)) {
+      if (!isUint8Array(loadAction.data)) {
         errors.push('LOAD_CHUNK action requires a Uint8Array "data" property');
       }
       break;
@@ -766,10 +880,12 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
             errors.push("LOAD_CHUNKS chunks[" + i + "] must be an object");
             continue;
           }
-          if (!isNonNegativeInteger(chunk.chunkIndex)) {
-            errors.push("LOAD_CHUNKS chunks[" + i + "].chunkIndex must be a non-negative integer");
+          if (!isValidChunkIndex(chunk.chunkIndex)) {
+            errors.push(
+              `LOAD_CHUNKS chunks[${i}].chunkIndex must be an integer from 0 through Number.MAX_SAFE_INTEGER - 1`,
+            );
           }
-          if (!(chunk.data instanceof Uint8Array)) {
+          if (!isUint8Array(chunk.data)) {
             errors.push("LOAD_CHUNKS chunks[" + i + "].data must be a Uint8Array");
           }
         }
@@ -779,8 +895,10 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
 
     case "EVICT_CHUNK": {
       const evictAction = action as Partial<EvictChunkAction>;
-      if (!isNonNegativeInteger(evictAction.chunkIndex)) {
-        errors.push('EVICT_CHUNK action requires a non-negative integer "chunkIndex" property');
+      if (!isValidChunkIndex(evictAction.chunkIndex)) {
+        errors.push(
+          'EVICT_CHUNK requires an integer "chunkIndex" from 0 through Number.MAX_SAFE_INTEGER - 1',
+        );
       }
       if (evictAction.overLimit !== undefined && typeof evictAction.overLimit !== "boolean") {
         errors.push('EVICT_CHUNK "overLimit" must be a boolean when present');
@@ -794,8 +912,10 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
         errors.push('EVICT_CHUNKS action requires an array "chunkIndices" property');
       } else {
         for (let i = 0; i < evictAction.chunkIndices.length; i++) {
-          if (!isNonNegativeInteger(evictAction.chunkIndices[i])) {
-            errors.push(`EVICT_CHUNKS chunkIndices[${i}] must be a non-negative integer`);
+          if (!isValidChunkIndex(evictAction.chunkIndices[i])) {
+            errors.push(
+              `EVICT_CHUNKS chunkIndices[${i}] must be an integer from 0 through Number.MAX_SAFE_INTEGER - 1`,
+            );
           }
         }
       }
@@ -820,10 +940,19 @@ export function validateAction(value: unknown, documentLength?: number): ActionV
           const m = declAction.metadata[i] as unknown;
           if (!isValidChunkMetadata(m)) {
             errors.push(
-              `DECLARE_CHUNK_METADATA metadata[${i}] must include non-negative integer chunkIndex and byteLength, and lineCount when given`,
+              `DECLARE_CHUNK_METADATA metadata[${i}] requires non-negative safe integers for chunkIndex, byteLength and optional lineCount, with chunkIndex below Number.MAX_SAFE_INTEGER`,
             );
           }
         }
+      }
+      if (
+        declAction.columns !== undefined &&
+        (!isNonNegativeInteger(declAction.columns) ||
+          (declAction.columns === 0 && declAction.metadata?.length !== 0))
+      ) {
+        errors.push(
+          'DECLARE_CHUNK_METADATA "columns" must be a positive integer when present, or 0 without chunks',
+        );
       }
       break;
     }

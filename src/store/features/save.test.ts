@@ -7,12 +7,113 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import { store } from "../../api/store.js";
 import { byteOffset } from "../../types/branded.js";
 import { DocumentActions } from "./actions.js";
 import { createDocumentStore, createDocumentStoreWithEvents, withTransaction } from "./store.js";
 import { documentReducer } from "./reducer.js";
 import { createInitialState } from "../core/state.js";
 import { validateAction } from "../../types/actions.js";
+
+describe("store.saveText", () => {
+  it("keeps a newer edit dirty when an earlier write finishes", async () => {
+    const doc = createDocumentStoreWithEvents({ content: "a" });
+    const saved = vi.fn();
+    doc.addEventListener("save", saved);
+    doc.dispatch(DocumentActions.insert(byteOffset(1), "b"));
+    let finish!: () => void;
+    const write = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const pending = store.saveText(doc, write);
+    expect(write).toHaveBeenCalledWith("ab");
+    doc.dispatch(DocumentActions.insert(byteOffset(2), "c"));
+    await expect(store.saveText(doc, write)).rejects.toThrow(/already in progress/);
+    expect(write).toHaveBeenCalledTimes(1);
+    const edited = doc.getSnapshot();
+    finish();
+    expect(await pending).toBe(false);
+    expect(doc.getSnapshot()).toBe(edited);
+    expect(edited.metadata.isDirty).toBe(true);
+    expect(saved).not.toHaveBeenCalled();
+    const retry = vi.fn();
+    expect(await store.saveText(doc, retry)).toBe(true);
+    expect(retry).toHaveBeenCalledWith("abc");
+    expect(saved).toHaveBeenCalledTimes(1);
+    expect(doc.getSnapshot().metadata.isDirty).toBe(false);
+    doc.dispose();
+  });
+
+  it("preserves a BOM and allows selection and line maintenance during a write", async () => {
+    const doc = createDocumentStore({ content: "\ufeffa\nb", reconcileMode: "none" });
+    doc.dispatch(DocumentActions.insert(byteOffset(3), "😀"));
+    const saved = await store.saveText(doc, (text) => {
+      expect(text).toBe("\ufeff😀a\nb");
+      doc.dispatch(DocumentActions.setSelection([{ anchor: byteOffset(3), head: byteOffset(3) }]));
+      doc.reconcileNow();
+    });
+    expect(saved).toBe(true);
+    expect(doc.getSnapshot().metadata.isDirty).toBe(false);
+    doc.dispose();
+  });
+
+  it("rejects failed writes and never saves provisional edits", async () => {
+    const doc = createDocumentStore();
+    doc.dispatch(DocumentActions.insert(byteOffset(0), "draft"));
+    const before = doc.getSnapshot();
+    await expect(
+      store.saveText(doc, async () => {
+        throw new Error("disk full");
+      }),
+    ).rejects.toThrow("disk full");
+    expect(doc.getSnapshot()).toBe(before);
+    const pending = store.saveText(doc, () => {});
+    doc.beginTransaction();
+    expect(await pending).toBe(false);
+    const write = vi.fn();
+    await expect(store.saveText(doc, write)).rejects.toThrow(/transaction/);
+    expect(write).not.toHaveBeenCalled();
+    doc.rollbackTransaction();
+    expect(doc.getSnapshot().metadata.isDirty).toBe(true);
+    doc.dispose();
+  });
+
+  it("requires a known layout and every chunk, even without line counts", async () => {
+    const doc = createDocumentStore({ chunked: true, totalFileSize: 4 });
+    const write = vi.fn();
+    const bytes = new TextEncoder().encode("😀");
+    doc.dispatch(DocumentActions.loadChunk(0, bytes.slice(0, 2)));
+    await expect(store.saveText(doc, write)).rejects.toThrow(/complete layout/);
+    doc.dispatch(
+      DocumentActions.declareChunkMetadata([
+        { chunkIndex: 0, byteLength: 2 },
+        { chunkIndex: 1, byteLength: 2 },
+      ]),
+    );
+    await expect(store.saveText(doc, write)).rejects.toThrow(/load every chunk/);
+    expect(write).not.toHaveBeenCalled();
+    doc.dispatch(DocumentActions.loadChunk(1, bytes.slice(2)));
+    expect(await store.saveText(doc, write)).toBe(true);
+    expect(write).toHaveBeenCalledWith("😀");
+    doc.dispose();
+  });
+
+  it("rejects table data and malformed UTF-8 before writing", async () => {
+    const table = createDocumentStore({ table: {}, content: "a\n" });
+    const doc = createDocumentStore({ chunked: true, totalFileSize: 1 });
+    doc.dispatch(DocumentActions.declareChunkMetadata([{ chunkIndex: 0, byteLength: 1 }]));
+    doc.dispatch(DocumentActions.loadChunk(0, new Uint8Array([0xff])));
+    const write = vi.fn();
+    await expect(store.saveText(table, write)).rejects.toThrow(/exportTable/);
+    await expect(store.saveText(doc, write)).rejects.toThrow();
+    expect(write).not.toHaveBeenCalled();
+    table.dispose();
+    doc.dispose();
+  });
+});
 
 describe("MARK_SAVED reducer", () => {
   it("clears the dirty flag and stamps the save time", () => {

@@ -30,8 +30,11 @@ Implemented in:
 
 - `src/store/features/reducer.ts`
 - `src/store/features/store.ts`
+- `src/store/features/store-listeners.ts`
 - `src/store/features/transaction.ts`
 - `src/store/features/history.ts`
+- `src/store/features/history-coalesce.ts`
+- `src/store/features/store-maintenance.ts`
 - `src/store/features/reconciliation-scheduler.ts`
 
 Includes immutable reducer transitions, undo/redo, nested transactions, batching, snapshot-gated reconciliation, `whenReconciled`, background maintenance scheduling, and emergency reset paths.
@@ -43,6 +46,7 @@ Local and remote text changes share one untracked structural edit path for piece
 Implemented in:
 
 - `src/store/features/checkpoint.ts`
+- `src/store/features/checkpoint-lines.ts`
 - `src/types/checkpoint.ts`
 - `src/api/checkpoint.ts`
 - `src/store/core/base64.ts`
@@ -90,7 +94,7 @@ Fully implemented:
 
 - Action types and creators: `LOAD_CHUNK`, `EVICT_CHUNK`, `DECLARE_CHUNK_METADATA`
 - Reducer handles both load and evict paths (byte decode, piece-table updates, line-index update)
-- `createChunkManager` runtime: async loading, in-flight deduplication, LRU eviction, chunk pinning
+- `createChunkManager` validates configuration and commits fetched bytes. In `src/store/features/`, `chunk-requests.ts` deduplicates requests and coordinates cancellation, and `chunk-fetcher.ts` schedules the underlying I/O. `chunk-ownership.ts` tracks chunk identities and recency across managers. `chunk-eviction.ts` handles pinning, cache limits and deferred eviction.
 - `createStreamingDocumentLoader` runtime: metadata declaration, viewport loading, pinned/prefetched windows
 - `chunked` and `totalFileSize` in config, and `planFixedChunks` for chunks of one size
 

@@ -3,6 +3,7 @@
  * works on the whole text at once.
  */
 
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { CELL_DELIMITER, decodeCell, encodeCell, TableFormatError } from "../core/cell-format.js";
 import { getValue } from "../core/piece-table.js";
@@ -245,6 +246,129 @@ describe("reading canonical text", () => {
 });
 
 describe("the plan", () => {
+  it("reads a byte array created in another realm, whole or as a piece", async () => {
+    const file: Uint8Array = runInNewContext("Uint8Array.of(97, 44, 98, 10)");
+    expect(file).not.toBeInstanceOf(Uint8Array);
+    for (const source of [file, [file]]) {
+      const plan = await planRowAlignedChunks(source, 4, { from: "csv" });
+      expect(convert(plan, file)).toEqual(["a\u001fb\n"]);
+    }
+  });
+
+  it("accepts Reed's read-only bytes as a source or a piece", async () => {
+    const file = DocumentActions.loadChunk(0, encode("a,b\n")).data;
+    for (const source of [file, [file]]) {
+      const plan = await planRowAlignedChunks(source, 4, { from: "csv" });
+      expect(plan.columns).toBe(2);
+      expect(decoder.decode(plan.transform(0, file))).toBe("a\u001fb\n");
+    }
+  });
+
+  it("rejects non-byte pieces instead of skipping them", async () => {
+    for (const source of [[1], new Uint16Array([1]), [new DataView(new ArrayBuffer(1))]]) {
+      await expect(
+        planRowAlignedChunks(source as unknown as TableSource, 4, { from: "csv" }),
+      ).rejects.toThrow(TypeError);
+    }
+  });
+
+  it.each(["csv", "tsv"] as const)(
+    "keeps malformed bytes apart across a closing %s quote",
+    async (from) => {
+      const file = Uint8Array.of(34, 0xc3, 34, 0xa9, 10, 34, 0xef, 0xbf, 34, 0xbd, 10);
+      for (let i = 0; i <= file.length; i++) {
+        const plan = await planRowAlignedChunks([file.slice(0, i), file.slice(i)], 7, { from });
+        expect(plan.invalidSequences).toBe(4);
+        expect(convert(plan, file)).toEqual(["��\n", "��\n"]);
+      }
+    },
+  );
+
+  it.each([
+    ["csv", "maxChunkBytes", 4, '"abcd'],
+    ["tsv", "maxTotalBytes", 6, "a\nbcde"],
+    ["canonical", "maxChunkBytes", 4, "abcd"],
+    ["csv", "maxColumns", 2, "a,b,"],
+    ["tsv", "maxRows", 1, "a\rb"],
+    ["csv", "maxTotalBytes", 6, "a\nb\nc,"],
+  ] as const)(
+    "stops reading %s as soon as an unfinished row exceeds %s",
+    async (from, limit, value, text) => {
+      async function* source() {
+        for (const byte of encode(text)) yield Uint8Array.of(byte);
+        throw new Error("read beyond limit");
+      }
+      await expect(planRowAlignedChunks(source(), 8, { from, [limit]: value })).rejects.toThrow(
+        limit,
+      );
+    },
+  );
+
+  it("counts escaped output and the final LF without charging source quotes or CRLF twice", async () => {
+    const file = encode('"a\n"\r\n');
+    const plan = await planRowAlignedChunks(
+      Array.from(file, (byte) => Uint8Array.of(byte)),
+      4,
+      {
+        from: "csv",
+        maxRows: 1,
+        maxChunkBytes: 4,
+        maxTotalBytes: 4,
+      },
+    );
+    expect(convert(plan, file)).toEqual(["a\u0010n\n"]);
+  });
+
+  it("keeps a quoted value intact across the 64 KiB conversion boundary", async () => {
+    // The two halves of a doubled quote fall in different blocks.
+    const prefix = "x".repeat(65_534);
+    const file = encode('"' + prefix + '""y"\r\n');
+    const size = prefix.length + 3;
+    const plan = await planRowAlignedChunks(file, size, {
+      from: "csv",
+      maxChunkBytes: size,
+      maxTotalBytes: size,
+    });
+    expect(convert(plan, file)).toEqual([prefix + '"y\n']);
+  });
+
+  it("checks combined row sizes once their chunk boundary is known", async () => {
+    async function* source() {
+      yield encode("a\nb\n");
+      throw new Error("read beyond limit");
+    }
+    await expect(
+      planRowAlignedChunks(source(), 4, { from: "csv", maxChunkBytes: 3 }),
+    ).rejects.toThrow("maxChunkBytes");
+    const file = encode("a\nb\n");
+    const plan = await planRowAlignedChunks([file.subarray(0, 3), file.subarray(3)], 3, {
+      from: "csv",
+      maxChunkBytes: 3,
+    });
+    expect(convert(plan, file)).toEqual(["a\n", "b\n"]);
+  });
+
+  it("checks the final width even when the widest row comes last", async () => {
+    const file = encode("a\nb\nc,d,e\n");
+    const limits = { maxRows: 3, maxColumns: 3, maxChunkBytes: 8, maxTotalBytes: 14 };
+    const plan = await planRowAlignedChunks(file, 6, { from: "csv", ...limits });
+    expect(convert(plan, file)).toEqual(["a\u001f\u001f\nb\u001f\u001f\n", "c\u001fd\u001fe\n"]);
+    for (const [name, limit] of Object.entries(limits)) {
+      for (const value of [limit - 1, 0, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+        const result = planRowAlignedChunks(file, 6, { from: "csv", [name]: value });
+        await expect(result).rejects.toThrow(RangeError);
+        await expect(result).rejects.toThrow(name);
+      }
+    }
+  });
+
+  it("applies a hard chunk limit even to one oversized row after UTF-8 repair", async () => {
+    const file = Uint8Array.of(0xff, 10);
+    await expect(planRowAlignedChunks(file, 2, { from: "csv", maxChunkBytes: 3 })).rejects.toThrow(
+      "maxChunkBytes",
+    );
+  });
+
   it("loads into a store with a declared layout, in any order", async () => {
     const file = encode('id,note\r\n1,"two\r\nlines"\r\n2\r\n3,漢字\r\n');
     const plan = await planRowAlignedChunks(file, 12, { from: "csv" });
@@ -264,6 +388,32 @@ describe("the plan", () => {
       ["2", ""],
       ["3", "漢字"],
     ]);
+  });
+
+  it.each(["csv", "tsv", "canonical"] as const)(
+    "rejects swapped %s ranges of equal length",
+    async (from) => {
+      const plan = await planRowAlignedChunks(encode("aa\nbb\n"), 3, { from });
+      expect(() => plan.transform(0, encode("bb\n"))).toThrow(TableFormatError);
+      expect(() => plan.transform(1, encode("aa\n"))).toThrow(TableFormatError);
+      expect(plan.transform(1, encode("bb\n"))).toEqual(encode("bb\n"));
+    },
+  );
+
+  it("checks the source even when two inputs convert to identical rows", async () => {
+    const plan = await planRowAlignedChunks(encode("a\r"), 2, { from: "csv" });
+    expect(() => plan.transform(0, encode("a\n"))).toThrow(TableFormatError);
+  });
+
+  it("counts repaired UTF-8 before deciding which rows fit", async () => {
+    const file = Uint8Array.of(97, 10, 0xff, 10, 98, 10);
+    for (const target of [4, 5, 6]) {
+      const plan = await planRowAlignedChunks([file.slice(0, 3), file.slice(3)], target, {
+        from: "csv",
+      });
+      expect(plan.invalidSequences).toBe(1);
+      expect(convert(plan, file)).toEqual(target === 6 ? ["a\n�\n", "b\n"] : ["a\n", "�\n", "b\n"]);
+    }
   });
 
   it("refuses to convert bytes that are not the planned chunk", async () => {

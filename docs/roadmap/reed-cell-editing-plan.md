@@ -262,6 +262,13 @@ Implement the spec in Appendix A. Cell mode is a new feature and does not change
   3. `table` with `validateOnLoad: "eager"`: measure the added load cost (about +46% with a naive implementation) and state it in the release notes
   4. Measure the load time of chunks with column operations to apply on load, and state it in the release notes. Also measure the time the first column operation takes to count the column lengths of the chunks already loaded
   5. Measure the added cost of sustained typing when a `table-change` handler is registered, and state it in the release notes
+- **Results** (7.0.0 against the internal 6.3.0 build, on one machine, 20 columns)
+  1. No workload of `bench/compare` was `SLOWER` once `scanLines` had a function of its own. Before that, loading 10,000 lines was 1.5 times slower, because V8 kept replacing the code of the loop. The runs were not pinned to a core, so the intervals of some workloads are wider than 5%
+  2. Lazy: loading a chunk of 72 KB takes 14% to 22% longer (0.05 to 0.1 ms), so the target of no difference is missed. The row count that rule R2 needs is the main part. Typing costs about 20% more (2 to 3 µs a character), with wide variation between runs
+  3. Eager: loading takes 42% to 59% longer
+  4. Loading a chunk with column operations to apply takes 63% to 85% longer. The first column operation costs the same as later ones (65 ms with 40,000 rows loaded)
+  5. A `table-change` handler adds about 8 to 9 µs a character
+  - Inserting a column into 100,000 rows takes about 0.5 s. That is faster than the 3.3 s above, but the target of tens of milliseconds is missed
 - Write the breaking-changes guide `docs/breaking-changes/7.0.0.md`
 
 ### After 7.0.0 (outside reed): the reference layer
@@ -1101,7 +1108,7 @@ So Delta is not used, and only applying, canceling, and transforming row, column
   - No attention lies inside it
   - Then the only anchors that can point inside the chunk are selections, which are mapped through cell coordinates (row, column, offset in cell).
   - Chunks that do not meet the conditions are reverted with internal `APPLY_EDITS`. A chunk reverted with text edits can never be evicted again, but such a chunk is already held by its edits or history. A column operation applied by rebuild may also be reverted with `APPLY_EDITS` (for example, when the chunk was edited later). Rule 4 in §A.11.7 keeps history positions from drifting in every combination.
-- **Checkpoints**: save the following (part of the 7.0.0 format change): the record of column operations (IDs and whether each is canceled), the original column count, each chunk's column lengths (if counted), the row table, and the values of deleted rows and columns (those from the original file and the edited ones). Without the values, `deleteColumn` could not be undone after a restore. On restore, if the column lengths are present, check that they add up to the declared `byteLength`.
+- **Checkpoints**: save the following (part of the 7.0.0 format change): the record of column operations (IDs and whether each is canceled), the original column count, each chunk's column lengths (if counted), the row table, and the values of deleted rows and columns (those from the original file and the edited ones). Without the values, `deleteColumn` could not be undone after a restore. The implementation saves loaded chunks with the bytes of the file and the list of columns they were rewritten for. The values of deleted columns and the column lengths then follow from the bytes, so they are not saved, and the declared `byteLength` is checked as for any chunk.
 - **Export**: `exportTable` reads every chunk in order and writes it out while applying the recorded operations. Unloaded chunks are read through the loader passed to it (§A.2.4). Hidden rows and columns are not written.
 
 #### A.11.7 Undo stack consistency (rules)
@@ -1118,6 +1125,16 @@ One undo stack mixes text entries (ordinary typing) and logical entries (`doc.ta
    - A column operation's entry pins no chunk. Separately from history, a chunk holding an edited value in a hidden row or column is pinned (§A.11.6). Reloading it would mean putting the edited value back, which breaks the premise that an unedited chunk can be restored from the record alone.
    - A text entry pointing exactly at a chunk's start counts as inside that chunk. reed's current check does not count the start as inside. In cell mode, an insert at the start edits the chunk's first row (§A.8.10), so it cannot be replayed without the chunk.
    - Even on the paths that evict by discarding history (`"drop"`, `overLimit`, `EVICT_CHUNKS`), refuse to evict a chunk with inserted rows inside it or a chunk holding an edited value in a hidden row or column, because document contents, not history, would be lost.
+
+The implementation differs from the text above in these points.
+
+- Every history entry of a table store names cells in its selections, text entries included
+- Edited values of hidden rows and columns are kept by block, so a lookup does not scan the whole table
+- Setting a cell to the text it holds records nothing
+- A chunk is rebuilt when its text is unedited and no attention lies in it. History that points inside it does not prevent the rebuild. Undo reaches that entry only after the columns are back, and the bytes with them
+- `table-change` works out `changes` when a listener first reads them. An event store therefore pays nothing for the positions of ordinary typing unless someone wants them
+- The `affectedRanges` of a column operation is one range for the whole text, chunked or not. Every resident row changes, and the resident text is one piece
+- The parts only collaboration needs come with it. These are the `collaboration` option, `applyRemote`, `transform`, the sequence number, reverting an operation by an action, and the rule for zero visible columns. Without collaboration, undo runs in order and cannot reach zero columns that way
 
 Undo/redo has the following exceptions.
 

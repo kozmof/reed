@@ -4,16 +4,34 @@
  * actions whose serialization was previously untested.
  */
 
+import { runInNewContext } from "node:vm";
 import { describe, it, expect } from "vitest";
+import { validateAction, type DocumentAction } from "../../types/actions.js";
 import { DocumentActions, serializeAction, deserializeAction } from "./actions.js";
+import { createDocumentStore } from "./store.js";
 import { byteOffset, attentionID } from "../../types/branded.js";
-import type { DocumentAction } from "../../types/actions.js";
 import type { SelectionRange } from "../../types/state.js";
 import type { NonEmptyReadonlyArray } from "../../types/utils.js";
 
-// =============================================================================
-// Round-trip tests
-// =============================================================================
+describe("chunk byte validation", () => {
+  it("accepts foreign bytes and Reed's read-only views for single and batch loads", () => {
+    const bytes: Uint8Array = runInNewContext("Uint8Array.of(97, 98)");
+    for (const data of [bytes, DocumentActions.loadChunk(0, bytes).data]) {
+      const chunk = { chunkIndex: 0, data };
+      expect(validateAction({ type: "LOAD_CHUNK", ...chunk }).valid).toBe(true);
+      expect(validateAction({ type: "LOAD_CHUNKS", chunks: [chunk] }).valid).toBe(true);
+    }
+  });
+
+  it("rejects other views even with a misleading tag", () => {
+    const data = Object.defineProperty(new Uint16Array(2), Symbol.toStringTag, {
+      value: "Uint8Array",
+    });
+    const chunk = { chunkIndex: 0, data };
+    expect(validateAction({ type: "LOAD_CHUNK", ...chunk }).valid).toBe(false);
+    expect(validateAction({ type: "LOAD_CHUNKS", chunks: [chunk] }).valid).toBe(false);
+  });
+});
 
 describe("serializeAction / deserializeAction", () => {
   describe("round-trips", () => {
@@ -43,6 +61,35 @@ describe("serializeAction / deserializeAction", () => {
       const deserialized = deserializeAction(serializeAction(action));
       expect(deserialized).toEqual(action);
       expect(deserialized.type).toBe(action.type);
+    });
+
+    it("preserves missing timestamps on all edit types", () => {
+      const start = byteOffset(0);
+      const end = byteOffset(1);
+      const actions: DocumentAction[] = [
+        { type: "INSERT", start, text: "x" },
+        { type: "DELETE", start, end },
+        { type: "REPLACE", start, end, text: "x" },
+        { type: "APPLY_EDITS", edits: [{ start, end, text: "x" }] },
+        {
+          type: "APPLY_TABLE_CHANGES",
+          changes: [{ type: "cell-set", row: [0, 0], column: 0, value: "x" }],
+        },
+      ];
+      for (const action of actions) {
+        const restored = deserializeAction(serializeAction(action));
+        expect(restored).toStrictEqual(action);
+        expect(Object.isFrozen(restored)).toBe(true);
+      }
+    });
+
+    it("uses revision time when replaying a timestamp-less edit after a timed edit", () => {
+      const doc = createDocumentStore({ undoGroupTimeout: 10 });
+      doc.dispatch(DocumentActions.insert(byteOffset(0), "a", undefined, 0));
+      const next = doc.dispatch(deserializeAction('{"type":"INSERT","start":1,"text":"b"}'));
+      expect(next.history.undoStack?.top.timestamp).toBe(1);
+      expect(doc.dispatch(DocumentActions.undo()).pieceTable.totalLength).toBe(0);
+      doc.dispose();
     });
 
     it("LOAD_CHUNK preserves Uint8Array data through base64 encoding", () => {

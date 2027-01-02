@@ -3,14 +3,21 @@
  * All state structures are read-only and use structural sharing for efficiency.
  */
 
-import type { ByteOffset, ByteLength, CharOffset, PieceID, ReadonlyUint8Array } from "./branded.js";
+import type {
+  ByteOffset,
+  ByteLength,
+  CharOffset,
+  ChunkIndex,
+  PieceID,
+  ReadonlyUint8Array,
+} from "./branded.js";
 import type { AttentionLayerState } from "./attention.js";
 import type { GrowableBuffer } from "../store/core/growable-buffer.js";
+import type { LoadedNode } from "../store/core/chunk-anchor.js";
+import type { HistoryCellRange, LogicalHistoryChange, TableConfig, TableState } from "./table.js";
 import type { NonEmptyReadonlyArray } from "./utils.js";
-import type {
-  ReconciliationScheduler,
-  ReconciliationSchedulerFactory,
-} from "../store/features/reconciliation-scheduler.js";
+import type { ReconcileOptions } from "./reconciliation.js";
+export type { ReconcileOptions } from "./reconciliation.js";
 export type { NonEmptyReadonlyArray } from "./utils.js";
 export type { ReadTextFn, DeleteBoundaryContext } from "./operations.js";
 
@@ -37,7 +44,7 @@ export type BufferType = "original" | "add" | "chunk";
  */
 export interface ChunkMetadata {
   /** Index of the chunk this metadata describes. */
-  readonly chunkIndex: number;
+  readonly chunkIndex: ChunkIndex;
   /** Total byte length of this chunk. */
   readonly byteLength: number;
   /**
@@ -184,6 +191,18 @@ export interface PieceTableState {
   readonly chunkMap: ReadonlyMap<number, ReadonlyUint8Array>;
   /** Whether the document loads its content as chunks. */
   readonly chunked: boolean;
+  /**
+   * Whether every chunk holds whole lines, as in a store with `table`. Text typed
+   * where chunks are missing then stays with the text after the gap, since it
+   * goes into the line that starts there.
+   */
+  readonly rowAligned: boolean;
+  /**
+   * Lengths of the loaded chunks as if nobody had edited them, in a table whose
+   * columns changed. History positions count from them. Null when every chunk is as
+   * long as its bytes.
+   */
+  readonly baseLengths: LoadedNode | null;
   /**
    * The declared layout, or null when there is none. Holds the file offset at
    * which each chunk starts, followed by the file size, so chunk `i` covers
@@ -496,8 +515,11 @@ export interface HistoryReplaceChange extends HistoryAnchor {
   readonly oldByteLength: ByteLength;
 }
 
-/** An undo/redo change. Narrow on `type` to access `oldText` on 'replace' changes. */
-export type HistoryChange = HistoryInsertChange | HistoryDeleteChange | HistoryReplaceChange;
+/** An undo/redo change of the text. Narrow on `type` to access `oldText` on 'replace' changes. */
+export type HistoryTextChange = HistoryInsertChange | HistoryDeleteChange | HistoryReplaceChange;
+
+/** An undo/redo change. Only a store with `table` records changes other than text. */
+export type HistoryChange = HistoryTextChange | LogicalHistoryChange;
 
 /**
  * A selection range stored in history. `anchor` and `head` are anchored
@@ -515,6 +537,12 @@ export interface HistorySelectionRange {
 /** A selection stored in history, using anchored positions. */
 export interface HistorySelectionState {
   readonly ranges: NonEmptyReadonlyArray<HistorySelectionRange>;
+  readonly primaryIndex: number;
+}
+
+/** A selection in the history of a table. It names cells, which row and column operations move. */
+export interface HistoryCellSelectionState {
+  readonly cells: NonEmptyReadonlyArray<HistoryCellRange>;
   readonly primaryIndex: number;
 }
 
@@ -548,15 +576,16 @@ export type HistoryEvictionPolicy = (typeof HISTORY_EVICTION_POLICIES)[number];
 export interface HistoryEntry {
   /** Changes in this entry (applied as a batch) */
   readonly changes: readonly HistoryChange[];
-  /** Selection before this entry was applied, as anchored positions */
-  readonly selectionBefore: HistorySelectionState;
-  /** Selection after this entry was applied, as anchored positions */
-  readonly selectionAfter: HistorySelectionState;
+  /** Selection before this entry was applied, as anchored positions or cells of a table */
+  readonly selectionBefore: HistorySelectionState | HistoryCellSelectionState;
+  /** Selection after this entry was applied, as anchored positions or cells of a table */
+  readonly selectionAfter: HistorySelectionState | HistoryCellSelectionState;
   /** Timestamp when this entry was created */
   readonly timestamp: number;
   /**
-   * True for an entry recorded with `groupHistory`. Typing never coalesces
-   * into it. Checkpoints do not store it.
+   * True for a transaction with `groupHistory`, an APPLY_EDITS batch or an
+   * APPLY_TABLE_CHANGES action, even for one cell. Typing never coalesces
+   * into a grouped entry. Checkpoints do not store this flag.
    */
   readonly grouped?: boolean;
 }
@@ -574,7 +603,7 @@ export interface HistoryGroup {
    */
   readonly changes: PStack<HistoryChange>;
   /** Selection when the group opened, for its first entry only */
-  readonly selectionBefore: HistorySelectionState | null;
+  readonly selectionBefore: HistorySelectionState | HistoryCellSelectionState | null;
   /** True once a limit or an eviction discarded the entry. Nothing more is recorded. */
   readonly discarded: boolean;
 }
@@ -668,7 +697,7 @@ function pstackBalance<T>(value: T, left: PStack<T>, right: PStack<T>): NonNulla
 /**
  * Join two balanced sequences around `value`, preserving in-order sequence.
  */
-function pstackJoin<T>(left: PStack<T>, value: T, right: PStack<T>): NonNullable<PStack<T>> {
+export function pstackJoin<T>(left: PStack<T>, value: T, right: PStack<T>): NonNullable<PStack<T>> {
   const leftHeight = left?.height ?? 0;
   const rightHeight = right?.height ?? 0;
 
@@ -857,22 +886,13 @@ export interface DocumentState<M extends EvaluationMode = EvaluationMode> {
    * automatically. CREATE_ATTENTION and DELETE_ATTENTION change the set.
    */
   readonly attention: AttentionLayerState;
+  /** Rows and columns of the table, in a store created with `table` only. */
+  readonly table?: TableState;
 }
 
 // =============================================================================
 // Configuration Types
 // =============================================================================
-
-/**
- * Choose either a preset `reconcileMode` or a custom `scheduler` factory or instance.
- * The two options are mutually exclusive.
- */
-type ReconcileModeConfig = { reconcileMode?: "idle" | "sync" | "none"; scheduler?: never };
-type CustomSchedulerConfig = {
-  scheduler: ReconciliationScheduler | ReconciliationSchedulerFactory;
-  reconcileMode?: never;
-};
-export type ReconcileOptions = ReconcileModeConfig | CustomSchedulerConfig;
 
 /**
  * Runtime settings for diagnostics and reconciliation scheduling.
@@ -885,7 +905,7 @@ export type DocumentStoreRuntimeConfig = { logger?: ReedLogger } & ReconcileOpti
 
 /**
  * Settings `createDocumentStoreFromCheckpoint` accepts: the runtime settings,
- * plus `historyEvictionPolicy` and `historyMaxBytes`.
+ * plus `historyEvictionPolicy`, `historyMaxBytes` and `table`.
  *
  * `historyEvictionPolicy` replaces the policy stored in the checkpoint. The
  * policy only decides what a later EVICT_CHUNK does, so it can change on
@@ -895,9 +915,12 @@ export type DocumentStoreRuntimeConfig = { logger?: ReedLogger } & ReconcileOpti
  * `historyMaxBytes` replaces the limit stored in the checkpoint. Restored history
  * past it stays until the next edit, which reports what it discards as
  * `history-drop`. Checkpoints of version 1 and 2 store no limit.
+ *
+ * `table` makes the store edit a table, whether or not the store that was saved did.
+ * A checkpoint that holds changes of a table needs it.
  */
 export type DocumentStoreRestoreConfig = DocumentStoreRuntimeConfig &
-  Pick<DocumentStoreConfigBase, "historyEvictionPolicy" | "historyMaxBytes">;
+  Pick<DocumentStoreConfigBase, "historyEvictionPolicy" | "historyMaxBytes" | "table">;
 
 export interface ReedLogger {
   warn?(message: string, ...args: readonly unknown[]): void;
@@ -918,12 +941,12 @@ export interface DocumentStoreConfigBase {
    * the store, and gives no other warnings.
    */
   logger?: ReedLogger;
-  /** Maximum history entries (default: 1000). Set 0 to record no history. */
+  /** Maximum history entries, a non-negative safe integer (default 1000). Set 0 to record no history. */
   historyLimit?: number;
   /**
    * Maximum estimated size of the undo history in bytes (default: no limit).
-   * Counts the UTF-8 text of each change plus a fixed amount per change and per
-   * entry.
+   * Counts UTF-8 text plus estimated overhead per change, entry and placement
+   * delta in a row or column operation.
    *
    * An edit that takes history past the limit discards the oldest entries
    * whole, including its own entry when that alone is too large. A store with
@@ -941,6 +964,16 @@ export interface DocumentStoreConfigBase {
    * for chunks of one size.
    */
   chunked?: boolean;
+  /**
+   * Edit the document as a table (default: off). The text must be in the canonical
+   * form, which `planRowAlignedChunks` makes from CSV and TSV. The store then has
+   * `table` functions that change rows, columns and cells, and other edits have to
+   * stay inside one cell.
+   *
+   * With `chunked`, pass `totalFileSize` and declare every chunk, its line count,
+   * and the number of columns before the first load.
+   */
+  table?: TableConfig;
   /** File encoding. Reed currently supports UTF-8 only. */
   encoding?: "utf-8";
   /** Line ending style (default: 'lf') */
@@ -964,12 +997,13 @@ export interface DocumentStoreConfigBase {
   /**
    * Total file size in bytes, declared before chunk loading begins.
    * Must be a non-negative safe integer. The lengths of a declared layout must
-   * add up to it. Zero or omitted means the total size is unknown.
+   * add up to it. Zero or omitted means the total size is unknown, except that zero
+   * with `table` is an empty file.
    */
   totalFileSize?: number;
   /**
    * Maximum number of disjoint dirty line ranges before `mergeDirtyRanges`
-   * marks the index for a full rebuild (default: 32).
+   * marks the index for a full rebuild. Must be a positive safe integer (default 32).
    *
    * Increase the threshold to defer O(n) rebuilds while retaining more ranges.
    * Decrease it to trigger rebuilds sooner.

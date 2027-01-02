@@ -62,6 +62,8 @@ type ByteArrayCallback<R> = (value: number, index: number, array: ReadonlyUint8A
 export interface ReadonlyUint8Array extends Omit<
   Readonly<Uint8Array>,
   | "set"
+  | "setFromBase64"
+  | "setFromHex"
   | "fill"
   | "copyWithin"
   | "reverse"
@@ -154,6 +156,20 @@ export type LineNumber = Branded<number, "LineNumber">;
  */
 export type ColumnNumber = Branded<number, "ColumnNumber">;
 
+// These APIs also accept plain numbers. The optional brand catches swapped
+// coordinates when callers opt in, without changing existing numeric calls.
+declare const indexKind: unique symbol;
+type Index<K extends string> = number & { readonly [indexKind]?: K };
+
+/** Zero-based row among the rows currently in memory. */
+export type TableRowIndex = Index<"TableRow">;
+/** Zero-based row in the whole table, including unloaded rows. */
+export type TableFileRowIndex = Index<"TableFileRow">;
+/** Zero-based column among the visible columns of a table. */
+export type TableColumnIndex = Index<"TableColumn">;
+/** Zero-based chunk in the source file. */
+export type ChunkIndex = Index<"Chunk">;
+
 // =============================================================================
 // Identity Types
 // =============================================================================
@@ -173,6 +189,31 @@ export type AttentionID = Branded<string, "AttentionID">;
 // =============================================================================
 // Constructor Functions
 // =============================================================================
+
+export function tableRowIndex(value: number): TableRowIndex {
+  if (!isValidOffset(value)) throw new RangeError(`tableRowIndex: invalid index ${value}`);
+  return value;
+}
+
+export function tableFileRowIndex(value: number): TableFileRowIndex {
+  if (!isValidOffset(value)) throw new RangeError(`tableFileRowIndex: invalid index ${value}`);
+  return value;
+}
+
+export function tableColumnIndex(value: number): TableColumnIndex {
+  if (!isValidOffset(value)) throw new RangeError(`tableColumnIndex: invalid index ${value}`);
+  return value;
+}
+
+/** Loading index i stores i + 1 as nextExpectedChunk in the checkpoint. */
+export function isValidChunkIndex(value: unknown): value is number {
+  return typeof value === "number" && isValidOffset(value) && value < Number.MAX_SAFE_INTEGER;
+}
+
+export function chunkIndex(value: number): ChunkIndex {
+  if (!isValidChunkIndex(value)) throw new RangeError(`chunkIndex: invalid index ${value}`);
+  return value;
+}
 
 /**
  * Create a ByteOffset from a number.
@@ -314,11 +355,10 @@ export function diffCharOffset(a: CharOffset, b: CharOffset): number {
 }
 
 /**
- * Increment a LineNumber.
- * Preserves the brand type.
+ * Increment a LineNumber. Throws RangeError if the result exceeds the safe integer range.
  */
 export function nextLine(line: LineNumber): LineNumber {
-  return (line + 1) as LineNumber;
+  return lineNumber(line + 1);
 }
 
 /**

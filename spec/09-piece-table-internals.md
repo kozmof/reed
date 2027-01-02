@@ -104,6 +104,8 @@ costs O(log S + m).
 
 ### 2.3 Snapshot isolation and reads
 
+Public `rawSubarray(start, end)` reads return a writable copy. Internal piece readers use `readAddBuffer` to borrow a view of a single segment.
+
 Every snapshot retains its own length and visible byte ranges. Tail ownership
 allows writes only beyond the bytes visible to earlier snapshots. Branching
 preserves logical offsets and does not expose another branch's appended content.

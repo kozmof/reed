@@ -4,7 +4,7 @@
  * Main entry point with public API namespaces and supporting exports:
  *
  * - `store.*`     — store lifecycle, actions, type guards, and unsafe low-level helpers
- * - `query.*`     — O(1) and tree-height-bounded read operations
+ * - `query.*`     — indexed lookups and range reads, including lazy index construction
  * - `scan.*`      — O(n) operations (full document traversals)
  * - `events.*`    — event emitter and document event factories
  * - `rendering.*` — viewport calculations and position/line-column conversion
@@ -51,6 +51,8 @@ export type {
   HistorySelectionState,
   HistoryEvictionPolicy,
   HistoryChange,
+  HistoryTextChange,
+  HistoryCellSelectionState,
   HistoryEntry,
   HistoryGroup,
   HistoryState,
@@ -84,7 +86,11 @@ export type {
   CheckpointHistory,
   CheckpointHistoryEntry,
   CheckpointHistoryChange,
+  CheckpointCellPosition,
+  CheckpointCellSelection,
   CheckpointHistorySelection,
+  CheckpointLogicalChange,
+  CheckpointTable,
   CheckpointMetadata,
   CheckpointAttention,
   CheckpointAttentionLayer,
@@ -99,6 +105,7 @@ export type {
   DeleteAction,
   ReplaceAction,
   ApplyEditsAction,
+  ApplyTableChangesAction,
   SetSelectionAction,
   UndoAction,
   RedoAction,
@@ -112,6 +119,7 @@ export type {
   LoadChunksAction,
   ChunkLoad,
   EvictChunkAction,
+  EvictChunksAction,
   DeclareChunkMetadataAction,
   DocumentAction,
   DocumentActionType,
@@ -125,6 +133,10 @@ export type {
   DocumentStore,
   TransactionControl,
   TransactionOptions,
+  TableApi,
+  TableStore,
+  InsertRowOptions,
+  InsertColumnOptions,
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
   ReadonlyDocumentStore,
@@ -138,6 +150,10 @@ export type {
   CharOffset,
   LineNumber,
   ColumnNumber,
+  TableRowIndex,
+  TableFileRowIndex,
+  TableColumnIndex,
+  ChunkIndex,
 } from "./types/index.js";
 
 // Piece table types
@@ -148,10 +164,46 @@ export type { ChunkLoader, ChunkManagerConfig, ChunkManager } from "./store/inde
 export { createChunkManager } from "./store/index.js";
 
 // Streaming document loader types
-export type { StreamingDocumentLoaderConfig, StreamingDocumentLoader } from "./store/index.js";
+export type {
+  StreamingDocumentLoaderConfig,
+  StreamingDocumentLoader,
+  ViewportLoadStatus,
+} from "./store/index.js";
 export { createStreamingDocumentLoader, planFixedChunks } from "./store/index.js";
 
 // Tables
+export type {
+  TableConfig,
+  ColumnRef,
+  RowRef,
+  RowRange,
+  TableColumn,
+  RowSegment,
+  TableOperation,
+  HiddenRow,
+  HiddenCell,
+  HiddenValues,
+  RowInsertChange,
+  RowDeleteChange,
+  ColumnInsertChange,
+  ColumnDeleteChange,
+  CellSetChange,
+  TableEdit,
+  RevertChange,
+  CellEditChange,
+  TableChange,
+  KeyDeltas,
+  HistoryTableOperation,
+  HistoryCellSet,
+  LogicalHistoryChange,
+  CellPosition,
+  HistoryCellRange,
+  RowLocation,
+  ColumnLocation,
+  OperationTargets,
+  ChunkColumns,
+  TableState,
+} from "./types/index.js";
 export type {
   CellCount,
   CellLocation,
@@ -163,6 +215,7 @@ export type {
   VisibleRow,
 } from "./store/index.js";
 export type {
+  ExportTableOptions,
   PlanRowAlignedChunksOptions,
   RowAlignedPlan,
   TableSource,
@@ -173,6 +226,7 @@ export {
   CELL_ESCAPE,
   decodeCell,
   encodeCell,
+  exportTable,
   planRowAlignedChunks,
   TableFormatError,
 } from "./store/index.js";
@@ -196,6 +250,7 @@ export type {
   StoreEventMap,
   StoreEventEmitter,
   ContentChangeEvent,
+  TableChangeEvent,
   SelectionChangeEvent,
   HistoryChangeEvent,
   HistoryDropEvent,

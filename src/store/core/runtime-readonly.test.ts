@@ -40,6 +40,17 @@ describe("asReadonlyUint8Array", () => {
     expect(() => (ro as Uint8Array).sort()).toThrow(TypeError);
   });
 
+  it.each([
+    ["setFromHex", "ff"],
+    ["setFromBase64", "/w=="],
+  ])("blocks %s on runtimes with typed array decoders", (method, value) => {
+    const raw = new Uint8Array([1]);
+    if (!(method in raw)) return;
+    const bytes = asReadonlyUint8Array(raw);
+    expect(() => Reflect.get(bytes, method)(value)).toThrow(TypeError);
+    expect(raw[0]).toBe(1);
+  });
+
   it("should throw on property assignment", () => {
     const raw = new Uint8Array([1, 2, 3]);
     const ro = asReadonlyUint8Array(raw);
@@ -69,6 +80,15 @@ describe("asReadonlyUint8Array", () => {
     const ro = asReadonlyUint8Array(raw);
     const buf = ro.buffer;
     expect(buf.byteLength).toBe(3);
+  });
+
+  it("can reconstruct nested subarrays from their isolated buffer and offset", () => {
+    const raw = new Uint8Array([1, 2, 3, 4, 5]);
+    const view = asReadonlyUint8Array(raw.subarray(1)).subarray(1, 3);
+    const copy = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    expect([...copy]).toEqual([3, 4]);
+    copy.fill(0);
+    expect([...view]).toEqual([3, 4]);
   });
 
   it("valueOf should return the proxy itself", () => {

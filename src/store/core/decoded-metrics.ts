@@ -21,8 +21,15 @@ const subtrees = new WeakMap<PieceNode, DecodedSummary>();
 
 /** WHATWG replacement semantics, preserving U+FEFF as document content. */
 export function decodedCharLength(bytes: Uint8Array, start = 0, end = bytes.length): number {
+  return scanDecodedPrefix(bytes, start, end, Infinity).char;
+}
+
+/** Stop after at least target UTF-16 units or at end, keeping the original byte
+ * position even when the decoder replaces an incomplete or invalid sequence. */
+export function scanDecodedPrefix(bytes: Uint8Array, start: number, end: number, target: number) {
   let chars = 0;
-  for (let i = start; i < end; ) {
+  let i = start;
+  while (i < end && chars < target) {
     const first = bytes[i++]!;
     let needed =
       first >= 0xc2 && first <= 0xdf
@@ -47,7 +54,7 @@ export function decodedCharLength(bytes: Uint8Array, start = 0, end = bytes.leng
     }
     chars += needed === 0 && width === 3 ? 2 : 1;
   }
-  return chars;
+  return { byte: i, char: chars };
 }
 function smallJoin(a: Uint8Array, b: Uint8Array): Uint8Array {
   const bytes = new Uint8Array(a.length + b.length);

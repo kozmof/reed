@@ -70,6 +70,21 @@ function sharedOrigin(events: readonly StoreEvent<AnyDocumentEvent>[]): EventOri
 }
 
 describe("EventOrigin on store events", () => {
+  it("snapshots hand-built edits and retains other directly dispatched actions", () => {
+    const store = createDocumentStoreWithEvents({ content: "abc" });
+    const edit = { start: byteOffset(0), end: byteOffset(1), text: "x" };
+    const action = { type: "APPLY_EDITS", edits: [edit] } as const;
+    const origin = sharedOrigin(eventsOf(store, action));
+    expect(origin.action).not.toBe(action);
+    expect(Object.isFrozen(origin.action)).toBe(true);
+    edit.text = "later";
+    expect(origin.action).toMatchObject({ edits: [{ text: "x" }] });
+
+    const selection = { type: "SET_SELECTION", ranges: caret(2) } as const;
+    expect(sharedOrigin(eventsOf(store, selection)).action).toBe(selection);
+    store.dispose();
+  });
+
   it("lists every event type the action emits, in delivery order", () => {
     const store = createDocumentStoreWithEvents({ content: "hello world" });
     store.dispatch(DocumentActions.setSelection(caret(5)));
@@ -484,6 +499,25 @@ describe("EventOrigin on store events", () => {
 });
 
 describe("EventOrigin.transactionId", () => {
+  it("commits large nested event buffers in order", () => {
+    const store = createDocumentStoreWithEvents();
+    let delivered = 0;
+    let ordered = true;
+    store.addEventListener("save", ({ state }) => {
+      if (state.metadata.lastSaved !== ++delivered) ordered = false;
+    });
+    store.beginTransaction();
+    store.dispatch(DocumentActions.markSaved(1));
+    store.beginTransaction();
+    for (let i = 2; i <= 150_001; i++) store.dispatch(DocumentActions.markSaved(i));
+    store.commitTransaction();
+    expect(delivered).toBe(0);
+    store.dispatch(DocumentActions.markSaved(150_002));
+    store.commitTransaction();
+    expect(delivered).toBe(150_002);
+    expect(ordered).toBe(true);
+  }, 20_000);
+
   it("is shared by every action in one batch, with a separate origin per action", () => {
     const store = createDocumentStoreWithEvents({ content: "hello" });
     const events = record(store);

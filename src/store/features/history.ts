@@ -6,14 +6,22 @@
 
 import type {
   DocumentState,
-  HistoryChange,
   HistoryEntry,
   HistoryState,
+  HistoryTextChange,
 } from "../../types/state.js";
 import { pstackSize, pstackPush, pstackPop } from "../../types/state.js";
+import { TableFormatError } from "../core/cell-format.js";
 import { withState } from "../core/state.js";
 import { applyChange, applyInverseChange, StaleHistoryChangeError } from "./edit.js";
-import { keepSameSelection, resolveSelection } from "./history-anchor.js";
+import { keepSameSelection } from "./history-anchor.js";
+import {
+  isTableEntry,
+  replayCellText,
+  replayTableEntry,
+  type ReplayedEntry,
+} from "./table-history.js";
+import { restoreSelection } from "./table-selection.js";
 
 /**
  * Check if undo is available.
@@ -69,28 +77,40 @@ export function isHistoryEmpty(state: DocumentState | HistoryState): boolean {
 // Undo / Redo Operations
 // =============================================================================
 
+const replayTextChange = (state: DocumentState, change: HistoryTextChange, direction: 1 | -1) =>
+  (direction < 0 ? applyInverseChange : applyChange)(state, change);
+
 /**
- * Apply an entry's changes, or return null when one of them no longer resolves
- * inside the document. Valid history always replays; a stale entry can only
- * come from a gap in the eviction guards or a hand-built state.
+ * Undo (`direction` -1) or redo (1) an entry's changes, or return null when one of
+ * them no longer resolves inside the document. Valid history always replays. A
+ * stale entry can only come from a gap in the eviction guards or a hand-built state.
+ *
+ * In a table that checks rows lazily, a chunk can also load with a row that is not
+ * valid after the entry was recorded. An entry that has to read or change that row is
+ * stale too. Otherwise each undo would throw, and the entry would never go.
  */
 function replayEntry(
   state: DocumentState,
   entry: HistoryEntry,
-  apply: (state: DocumentState, change: HistoryChange) => DocumentState,
-  reverse: boolean,
-): DocumentState | null {
-  const { changes } = entry;
-  let next = state;
+  direction: 1 | -1,
+): ReplayedEntry | null {
   try {
-    for (let n = 0; n < changes.length; n++) {
-      next = apply(next, changes[reverse ? changes.length - 1 - n : n]!);
+    if (state.table !== undefined && isTableEntry(entry)) {
+      return replayTableEntry(state, entry, direction);
     }
+    const changes = entry.changes as readonly HistoryTextChange[];
+    const replay = state.table === undefined ? replayTextChange : replayCellText;
+    let next = state;
+    if (direction < 0) {
+      for (let i = changes.length - 1; i >= 0; i--) next = replay(next, changes[i]!, direction);
+    } else {
+      for (const change of changes) next = replay(next, change, direction);
+    }
+    return { state: next, entry };
   } catch (error) {
-    if (error instanceof StaleHistoryChangeError) return null;
+    if (error instanceof StaleHistoryChangeError || error instanceof TableFormatError) return null;
     throw error;
   }
-  return next;
 }
 
 /**
@@ -98,10 +118,14 @@ function replayEntry(
  * redo and `state` is the input. `"applied"` means the top entry replayed.
  * `"dropped"` means it no longer replayed and was discarded together with the
  * entries that depend on it, so only history changed.
+ *
+ * `passedOver` holds the entries of a table that had nothing left to revert. They were
+ * discarded on the way to the one that was applied.
  */
 export interface HistoryStepResult {
   readonly outcome: "empty" | "applied" | "dropped";
   readonly state: DocumentState;
+  readonly passedOver?: readonly HistoryEntry[];
 }
 
 /**
@@ -112,43 +136,15 @@ export interface HistoryStepResult {
  * older undo entry, since each of those applies to the document the dropped
  * one would have left. The document is unchanged and the redo stack is kept.
  *
+ * In a table, an entry whose cells someone else has changed since has nothing left
+ * to undo. It is dropped, and the entry below it is undone instead.
+ *
  * @param state - Current document state
  * @param revision - Next revision number (caller is responsible for incrementing)
  * @returns The step's outcome and resulting state
  */
 export function historyUndo(state: DocumentState, _revision: number): HistoryStepResult {
-  const history = state.history;
-  if (history.undoStack === null) return { outcome: "empty", state };
-
-  const [entry, newUndoStack] = pstackPop(history.undoStack);
-
-  // Apply inverse of each change (in reverse order) with lazy line index updates
-  const replayed = replayEntry(state, entry, applyInverseChange, true);
-  if (replayed === null) {
-    return {
-      outcome: "dropped",
-      state: withState(state, { history: Object.freeze({ ...history, undoStack: null }) }),
-    };
-  }
-
-  let newState = withState(replayed, {
-    history: Object.freeze({
-      ...history,
-      undoStack: newUndoStack,
-      redoStack: pstackPush(history.redoStack, entry),
-    }),
-  });
-
-  // Restore selection
-  newState = withState(newState, {
-    selection: keepSameSelection(
-      state.selection,
-      resolveSelection(newState.pieceTable, entry.selectionBefore),
-    ),
-    metadata: Object.freeze({ ...newState.metadata, isDirty: true }),
-  });
-
-  return { outcome: "applied", state: newState };
+  return stepBack(state, -1);
 }
 
 /**
@@ -164,36 +160,46 @@ export function historyUndo(state: DocumentState, _revision: number): HistorySte
  * @returns The step's outcome and resulting state
  */
 export function historyRedo(state: DocumentState, _revision: number): HistoryStepResult {
-  const history = state.history;
-  if (history.redoStack === null) return { outcome: "empty", state };
+  return stepBack(state, 1);
+}
 
-  const [entry, newRedoStack] = pstackPop(history.redoStack);
+/** Undo (`direction` -1) or redo (1) one entry. */
+function stepBack(state: DocumentState, direction: 1 | -1): HistoryStepResult {
+  const { history } = state;
+  const from = direction < 0 ? "undoStack" : "redoStack";
+  const to = direction < 0 ? "redoStack" : "undoStack";
+  let rest = history[from];
+  if (rest === null) return { outcome: "empty", state };
+  const passedOver: HistoryEntry[] = [];
 
-  // Apply each change with lazy line index updates
-  const replayed = replayEntry(state, entry, applyChange, false);
-  if (replayed === null) {
+  while (rest !== null) {
+    const [top, older]: [HistoryEntry, HistoryState["undoStack"]] = pstackPop(rest);
+    rest = older;
+    const replayed = replayEntry(state, top, direction);
+    if (replayed === null) {
+      rest = null;
+      break;
+    }
+    const { entry } = replayed;
+    if (entry === null) {
+      passedOver.push(top);
+      continue;
+    }
+    const newState = withState(replayed.state, {
+      history: Object.freeze({ ...history, [from]: older, [to]: pstackPush(history[to], entry) }),
+    });
+    const selection = direction < 0 ? entry.selectionBefore : entry.selectionAfter;
     return {
-      outcome: "dropped",
-      state: withState(state, { history: Object.freeze({ ...history, redoStack: null }) }),
+      outcome: "applied",
+      passedOver,
+      state: withState(newState, {
+        selection: keepSameSelection(state.selection, restoreSelection(newState, selection)),
+        metadata: Object.freeze({ ...newState.metadata, isDirty: true }),
+      }),
     };
   }
-
-  let newState = withState(replayed, {
-    history: Object.freeze({
-      ...history,
-      undoStack: pstackPush(history.undoStack, entry),
-      redoStack: newRedoStack,
-    }),
-  });
-
-  // Restore selection
-  newState = withState(newState, {
-    selection: keepSameSelection(
-      state.selection,
-      resolveSelection(newState.pieceTable, entry.selectionAfter),
-    ),
-    metadata: Object.freeze({ ...newState.metadata, isDirty: true }),
-  });
-
-  return { outcome: "applied", state: newState };
+  return {
+    outcome: "dropped",
+    state: withState(state, { history: Object.freeze({ ...history, [from]: rest }) }),
+  };
 }

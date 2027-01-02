@@ -21,19 +21,23 @@ Fully implemented:
 - Reducer handles `LOAD_CHUNK` (byte decode, first-load vs re-load, piece-table insertion, line-index update) and `EVICT_CHUNK` (range finding, add-piece overlap detection, tree pruning, line-index cleanup). `EVICT_CHUNKS` evicts among candidates until a loaded-chunk limit is met, choosing them by history cost in the same transition
 - `createChunkManager(store, loader, config)` runtime sits above the store and coordinates:
   - Async chunk loading via user-supplied `ChunkLoader`
-  - In-flight deduplication (concurrent `ensureLoaded` calls for the same chunk share one fetch)
+  - Checks each request against both the loader's `totalChunkCount` and the declared layout when available. If either excludes a chunk, the manager rejects the request before fetching. Prefetch silently skips that chunk
+  - Concurrent requests for the same chunk share one fetch. With parallel fetching, a direct `ensureLoaded` call can start a chunk queued behind a busy batch worker. The `"queue"` strategy still serializes loader calls
   - LRU eviction (`maxLoadedChunks` cap, and an optional `maxLoadedBytes` cap)
   - Chunk pinning via `setActiveChunks` to prevent hot-chunk eviction
-  - Cooperative cancellation via `cancelPendingOutside` and the loader abort signal
+  - Cooperative cancellation via `cancelPendingOutside` and the loader abort signal, including individual retries after a rejected batch
 - `DECLARE_CHUNK_METADATA` pre-declares per-chunk byte lengths and line counts so `query.getLineCount` reports the expected count across unloaded ranges
-- A direct `LOAD_CHUNK` or `LOAD_CHUNKS` is refused as a whole when a chunk is empty, contradicts the declared file geometry, or the store is not in chunked mode. The state stays the same and the store's `logger` receives a warning. Check `pieceTable.chunkMap` to detect a refused load without a logger. `ChunkManager` checks bytes before dispatch and rejects the load instead
+- `LOAD_CHUNKS` skips resident chunks and considers only the first occurrence of each missing chunk index. Eager table validation follows the same rule.
+- A direct `LOAD_CHUNK` or `LOAD_CHUNKS` is refused as a whole when a chunk to load is empty, contradicts the declared file geometry, or the store is not in chunked mode. The state stays the same and the store's `logger` receives a warning. Check `pieceTable.chunkMap` to detect a refused load without a logger. `ChunkManager` checks bytes before dispatch and rejects the load instead
 - A refused `DECLARE_CHUNK_METADATA` also leaves the state the same and warns through the store's `logger`
 - `query.getResidentLineCount` reports the lines represented by the current line tree
 - `query.getLineCountInfo` returns resident, unloaded, expected, and completion fields together
 - `createStreamingDocumentLoader(store, loader, metadata, config)` wraps the common lifecycle:
-  - declares all chunk metadata on construction
+  - declares all chunk metadata on construction. Create the loader outside a transaction so a rollback cannot remove the declaration. Construction throws before subscribing or declaring metadata if the store reports an open transaction
   - loads visible viewport chunks
   - pins and prefetches a surrounding chunk window
+  - honors the latest viewport even when an eviction listener or an abort handler calls `setViewport` during a viewport change
+  - shares request order across `setViewport` and `setViewportWithStatus`. Both settle on cancellation. Use the latter to distinguish `"superseded"` and `"disposed"` from `"loaded"`
 
 ### 1.3 Chunk lengths
 
@@ -43,7 +47,9 @@ Create the store with `chunked: true` to load chunks. Declaring their lengths is
 - Undeclared chunk — any length loads, up to `totalFileSize` when that is known. Declaring the chunk while it is loaded requires its actual length
 - Declared layout — set once every chunk from 0 is declared and the lengths add up to a known `totalFileSize`, in one `DECLARE_CHUNK_METADATA` or several. The store then knows the chunk count and rejects any other chunk. `pieceTable.chunkOffsets` holds the start of each chunk followed by the file size, and is `null` without a layout
 
-The store refuses a declaration when the lengths add up to more than `totalFileSize`, or when they make up the file with fewer chunks than have already loaded.
+When the file size is known, the declared lengths must leave at least one byte for every missing chunk below the highest declared index. The store refuses a declaration when the lengths exceed `totalFileSize` or make up the file with fewer chunks than have already loaded.
+
+The total line count must remain a safe integer, including the final line. The store checks the current resident and unloaded counts together and also checks the total with all declared chunks unloaded.
 
 `planFixedChunks(totalFileSize, chunkSize)` returns the metadata for a file cut into chunks of one size. It holds no line counts.
 
@@ -64,6 +70,8 @@ The line index numbers only resident lines. `query.toFileLine` and `query.toResi
 `EVICT_CHUNKS` takes `maxLoaded`, a number of chunks, and an optional `maxLoadedBytes`. It evicts until both are met. `ChunkManager` sends its `maxLoadedChunks` and `maxLoadedBytes`.
 
 `maxLoadedBytes` counts each loaded chunk at the length it was loaded with. Text typed or pasted does not count. Eviction cannot free that text, so counting it would evict chunks and discard history without getting under the limit.
+
+A column operation of a table changes the length of the loaded chunks. When that takes them over `maxLoadedBytes`, `ChunkManager` evicts in a later task.
 
 ## 2. History Model
 
@@ -161,7 +169,7 @@ the selection.
 Implemented:
 
 - `UNDO`, `REDO`, `HISTORY_CLEAR`
-- timeout-based coalescing for consecutive edits
+- timeout-based coalescing for consecutive edits. An edit with an earlier timestamp starts a new undo entry, including when the revision replaces a missing timestamp
 - selection restoration on undo and redo
 - the optional edit selection records the pre-edit caret restored by undo
 - an edit moves the selection it receives according to the [selection rules](../docs/breaking-changes/5.0.0.md#selection-after-edits)
@@ -187,7 +195,7 @@ History boundaries:
 
 A transaction begun with `{ groupHistory: true }` records its edits as one undo entry.
 
-- `beginTransaction` and `withTransaction` take the option. An `APPLY_EDITS` action is always recorded as a group of its own, and joins an open one.
+- `beginTransaction` and `withTransaction` take the option. An `APPLY_EDITS` or `APPLY_TABLE_CHANGES` action creates its own group or joins the open one. This includes a single `table.setCell` edit.
 - The group opens with the outermost transaction that asks for it and closes when that transaction ends. Nested transactions join it. Rolling one back removes only its edits from the group.
 - A grouped transaction inside a plain one opens its own group.
 - Undo restores the selection from when the group opened. If the first edit carries a selection, undo restores that one.
@@ -198,10 +206,10 @@ A transaction begun with `{ groupHistory: true }` records its edits as one undo 
 ### 3.2 History limits
 
 - `historyLimit` counts entries. `0` records no history.
-- `historyMaxBytes` counts the estimated size of all entries. It adds the UTF-8 bytes of the text in each change, both texts for a replacement, and fixed amounts for each change and each entry.
+- `historyMaxBytes` counts the estimated size of all entries. It adds the UTF-8 bytes of the text in each change, both texts for a replacement, and fixed amounts for each change and each entry. Row and column operations also count [retained values and shared column defaults](12-tables.md#62-undo) and 64 bytes per placement key and byte delta pair.
 - Both discard whole entries, oldest first. An entry larger than `historyMaxBytes` is discarded at once.
-- Undo and redo move entries between the stacks and do not change the total size.
-- Checkpoints do not store `historyMaxBytes`. Pass it again on restore.
+- Undo and redo move entries between the stacks and do not change the total size. The one exception is a [table](12-tables.md#62-undo) where another user changed cells that the undo or redo takes out of the text. Their text counts from then on, and the next edit applies the limit.
+- Checkpoints store `historyMaxBytes`. Pass another value on restore to replace it.
 
 ## 4. Related Events
 

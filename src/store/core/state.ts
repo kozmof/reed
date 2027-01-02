@@ -1,14 +1,14 @@
-import { prepareBufferMetrics } from "./utf8-metrics.js";
 /**
  * State factory functions for the Reed document editor.
  * Creates initial immutable state structures.
  */
 
+import { assertValidReconcileOptions } from "../../types/reconciliation.js";
+import { prepareBufferMetrics } from "./utf8-metrics.js";
 import type {
   DocumentState,
   DocumentStoreConfig,
   DocumentStoreConfigBase,
-  DocumentStoreRuntimeConfig,
   PieceTableState,
   PieceNode,
   OriginalPieceNode,
@@ -30,6 +30,9 @@ import { byteOffset, byteLength, pieceID } from "../../types/branded.js";
 import type { ByteOffset, ByteLength, PieceID } from "../../types/branded.js";
 import { textEncoder } from "./encoding.js";
 import { emptyAttentionLayerState } from "./attention-state.js";
+import { CR, canonicalFormProblem, LF, TableFormatError } from "./cell-format.js";
+import { EMPTY_FILE_OFFSETS } from "./chunk-layout.js";
+import { countFirstRowCells, createTableState } from "./table-state.js";
 import { GrowableBuffer } from "./growable-buffer.js";
 import {
   asReadonlyMap,
@@ -52,10 +55,8 @@ export function generatePieceID(): PieceID {
  * Default configuration values.
  */
 const DEFAULT_CONFIG: Required<
-  Omit<DocumentStoreConfigBase, "logger" | "historyMaxBytes" | "chunked">
-> & {
-  reconcileMode: "idle" | "sync" | "none";
-} = {
+  Omit<DocumentStoreConfigBase, "logger" | "historyMaxBytes" | "chunked" | "table">
+> = {
   content: "",
   historyLimit: 1000,
   encoding: "utf-8",
@@ -64,7 +65,6 @@ const DEFAULT_CONFIG: Required<
   historyEvictionPolicy: "pin-bounded",
   totalFileSize: 0,
   maxDirtyRanges: 32,
-  reconcileMode: "idle",
   normalizeInsertedLineEndings: false,
 };
 
@@ -82,40 +82,41 @@ export function assertValidHistoryMaxBytes(maxBytes: unknown): void {
   }
 }
 
-export function assertValidDocumentStoreRuntimeConfig(config: DocumentStoreRuntimeConfig): void {
-  if (config.scheduler !== undefined && config.reconcileMode !== undefined) {
-    throw new Error(
-      "DocumentStoreConfig cannot include both 'scheduler' and 'reconcileMode' at the same time",
-    );
+/** Check the `table` option, which a restored store takes too. */
+export function assertValidTableConfig(table: unknown): void {
+  if (table === undefined) return;
+  if (typeof table !== "object" || table === null) {
+    throw new TypeError(`table must be an object: ${String(table)}`);
   }
+  const { validateOnLoad, maxColumns } = table as {
+    validateOnLoad?: unknown;
+    maxColumns?: unknown;
+  };
   if (
-    config.reconcileMode !== undefined &&
-    config.reconcileMode !== "idle" &&
-    config.reconcileMode !== "sync" &&
-    config.reconcileMode !== "none"
+    maxColumns !== undefined &&
+    (typeof maxColumns !== "number" ||
+      !Number.isInteger(maxColumns) ||
+      maxColumns < 1 ||
+      maxColumns > 0xffff_ffff)
   ) {
-    throw new Error(
-      `reconcileMode must be one of 'idle', 'sync', or 'none': ${String(config.reconcileMode)}`,
-    );
+    throw new RangeError("table.maxColumns must be an integer between 1 and 4294967295");
   }
-  if (
-    config.scheduler !== undefined &&
-    typeof config.scheduler !== "function" &&
-    (typeof config.scheduler !== "object" ||
-      config.scheduler === null ||
-      typeof config.scheduler.schedule !== "function" ||
-      typeof config.scheduler.cancel !== "function" ||
-      typeof config.scheduler.runNow !== "function" ||
-      typeof config.scheduler.isRunning !== "boolean")
-  ) {
-    throw new TypeError(
-      "scheduler must be a factory function or an object with schedule, cancel, and runNow methods plus boolean isRunning",
-    );
+  if (validateOnLoad !== undefined && validateOnLoad !== "lazy" && validateOnLoad !== "eager") {
+    throw new Error(`table.validateOnLoad must be 'lazy' or 'eager': ${String(validateOnLoad)}`);
   }
 }
 
 function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
-  assertValidDocumentStoreRuntimeConfig(config);
+  assertValidReconcileOptions(config);
+  assertValidTableConfig(config.table);
+  if (config.table !== undefined) {
+    if (config.normalizeInsertedLineEndings === true) {
+      throw new Error("table cannot be combined with normalizeInsertedLineEndings");
+    }
+    if (config.chunked === true && config.totalFileSize === undefined) {
+      throw new Error("table with chunked: true requires totalFileSize");
+    }
+  }
   if (config.content !== undefined && typeof config.content !== "string") {
     throw new TypeError("content must be a string");
   }
@@ -140,9 +141,9 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   }
   if (
     config.historyLimit !== undefined &&
-    (!Number.isInteger(config.historyLimit) || config.historyLimit < 0)
+    (!Number.isSafeInteger(config.historyLimit) || config.historyLimit < 0)
   ) {
-    throw new Error("historyLimit must be a non-negative integer");
+    throw new Error("historyLimit must be a non-negative safe integer");
   }
   assertValidHistoryMaxBytes(config.historyMaxBytes);
   if (
@@ -154,9 +155,9 @@ function assertValidDocumentStoreConfig(config: DocumentStoreConfig): void {
   assertValidHistoryEvictionPolicy(config.historyEvictionPolicy);
   if (
     config.maxDirtyRanges !== undefined &&
-    (!Number.isInteger(config.maxDirtyRanges) || config.maxDirtyRanges < 1)
+    (!Number.isSafeInteger(config.maxDirtyRanges) || config.maxDirtyRanges < 1)
   ) {
-    throw new Error("maxDirtyRanges must be a positive integer");
+    throw new Error("maxDirtyRanges must be a positive safe integer");
   }
   if (
     config.normalizeInsertedLineEndings !== undefined &&
@@ -251,11 +252,14 @@ export function freezeLineIndexState<M extends EvaluationMode = EvaluationMode>(
 /**
  * Create an empty piece table state.
  * @param chunked - Whether the content loads as chunks.
- * @param totalFileSize - Known total byte length of the file. 0 = unknown.
+ * @param totalFileSize - Known total byte length of the file. 0 = unknown, or an empty
+ * file when `rowAligned`.
+ * @param rowAligned - Whether every chunk holds whole lines, as in a table.
  */
 export function createEmptyPieceTableState(
   chunked: boolean = false,
-  totalFileSize: number = 0,
+  totalFileSize: number = DEFAULT_CONFIG.totalFileSize,
+  rowAligned: boolean = false,
 ): PieceTableState {
   return freezePieceTableState({
     root: null,
@@ -265,7 +269,9 @@ export function createEmptyPieceTableState(
     totalLength: 0,
     chunkMap: new Map<number, ReadonlyUint8Array>(),
     chunked,
-    chunkOffsets: null,
+    rowAligned,
+    baseLengths: null,
+    chunkOffsets: chunked && rowAligned && totalFileSize === 0 ? EMPTY_FILE_OFFSETS : null,
     nextExpectedChunk: 0,
     loadedChunks: new Set<number>(),
     chunkMetadata: new Map<number, ChunkMetadata>(),
@@ -444,7 +450,10 @@ export function createPieceTableState(content: string): PieceTableState {
   return createPieceTableFromBytes(textEncoder.encode(content));
 }
 
-function createPieceTableFromBytes(originalBuffer: Uint8Array): PieceTableState {
+function createPieceTableFromBytes(
+  originalBuffer: Uint8Array,
+  rowAligned = false,
+): PieceTableState {
   prepareBufferMetrics(originalBuffer);
   if (originalBuffer.length === 0) {
     return createEmptyPieceTableState();
@@ -469,6 +478,8 @@ function createPieceTableFromBytes(originalBuffer: Uint8Array): PieceTableState 
     totalLength: originalBuffer.length,
     chunkMap: new Map<number, ReadonlyUint8Array>(),
     chunked: false,
+    rowAligned,
+    baseLengths: null,
     chunkOffsets: null,
     nextExpectedChunk: 0,
     loadedChunks: new Set<number>(),
@@ -482,7 +493,9 @@ function createPieceTableFromBytes(originalBuffer: Uint8Array): PieceTableState 
  * Uses a zero-length sentinel node so root is never null when lineCount >= 1.
  * @param maxDirtyRanges - Sentinel collapse threshold for mergeDirtyRanges (default 32)
  */
-export function createEmptyLineIndexState(maxDirtyRanges: number = 32): LineIndexState {
+export function createEmptyLineIndexState(
+  maxDirtyRanges: number = DEFAULT_CONFIG.maxDirtyRanges,
+): LineIndexState {
   return freezeLineIndexState({
     root: createLineIndexNode(0, 0, "black"),
     lineCount: 1, // Empty document has 1 line
@@ -532,19 +545,25 @@ export function createLineIndexNode(
  * Returns the line index state with all line positions.
  * @param maxDirtyRanges - Sentinel collapse threshold for mergeDirtyRanges (default 32)
  */
-export function createLineIndexState(content: string, maxDirtyRanges: number = 32): LineIndexState {
+export function createLineIndexState(
+  content: string,
+  maxDirtyRanges: number = DEFAULT_CONFIG.maxDirtyRanges,
+): LineIndexState {
   return createLineIndexFromBytes(content, textEncoder.encode(content), maxDirtyRanges);
 }
 
-function createLineIndexFromBytes(
-  content: string,
-  bytes: Uint8Array,
-  maxDirtyRanges: number,
-): LineIndexState {
-  if (content.length === 0) {
-    return createEmptyLineIndexState(maxDirtyRanges);
-  }
+interface ScannedLine {
+  offset: number;
+  length: number;
+  charLength: number;
+}
 
+/**
+ * Find the lines of `content`, whose UTF-8 encoding is `bytes`.
+ * Keep this loop in its own function. V8 can otherwise keep replacing the optimized
+ * code of the caller while the loop runs, which makes loading slower.
+ */
+function scanLines(content: string, bytes: Uint8Array): ScannedLine[] {
   // Scan the UTF-8 bytes for line breaks.
   // Line lengths and offsets must be in bytes, not UTF-16 code units.
   //
@@ -552,7 +571,7 @@ function createLineIndexFromBytes(
   // char-position cursor, avoiding O(L) textDecoder.decode calls.
   // The cursor advances by one UTF-16 code unit for BMP characters and two
   // for code points above U+FFFF.
-  const lineStarts: { offset: number; length: number; charLength: number }[] = [];
+  const lineStarts: ScannedLine[] = [];
   let lineStart = 0;
   let lineCharStart = 0; // UTF-16 code unit index of the current line's start in `content`
   let charI = 0; // UTF-16 code unit index, stays in sync with byte index i
@@ -608,6 +627,20 @@ function createLineIndexFromBytes(
       charLength: content.length - lineCharStart,
     });
   }
+
+  return lineStarts;
+}
+
+function createLineIndexFromBytes(
+  content: string,
+  bytes: Uint8Array,
+  maxDirtyRanges: number,
+): LineIndexState {
+  if (content.length === 0) {
+    return createEmptyLineIndexState(maxDirtyRanges);
+  }
+
+  const lineStarts = scanLines(content, bytes);
 
   // Build balanced tree from line starts
   const root = buildLineIndexTree(lineStarts, 0, lineStarts.length - 1);
@@ -684,9 +717,9 @@ export function createInitialSelectionState(): SelectionState {
  * Create initial history state.
  */
 export function createInitialHistoryState(
-  limit: number = 1000,
-  coalesceTimeout: number = 0,
-  evictionPolicy: HistoryEvictionPolicy = "pin-bounded",
+  limit: number = DEFAULT_CONFIG.historyLimit,
+  coalesceTimeout: number = DEFAULT_CONFIG.undoGroupTimeout,
+  evictionPolicy: HistoryEvictionPolicy = DEFAULT_CONFIG.historyEvictionPolicy,
   maxBytes?: number,
 ): HistoryState {
   return Object.freeze({
@@ -704,6 +737,10 @@ export function createInitialHistoryState(
  */
 export function createInitialMetadata(config: DocumentStoreConfig = {}): DocumentMetadata {
   assertValidDocumentStoreConfig(config);
+  return metadataFromConfig(config);
+}
+
+function metadataFromConfig(config: DocumentStoreConfig): DocumentMetadata {
   return Object.freeze({
     filePath: undefined,
     encoding: config.encoding ?? DEFAULT_CONFIG.encoding,
@@ -723,28 +760,64 @@ export function createInitialMetadata(config: DocumentStoreConfig = {}): Documen
  */
 export function createInitialState(config: DocumentStoreConfig = {}): DocumentState {
   assertValidDocumentStoreConfig(config);
-  const mergedConfig = { ...DEFAULT_CONFIG, ...config };
-  const content = mergedConfig.content;
+  const {
+    content = DEFAULT_CONFIG.content,
+    maxDirtyRanges = DEFAULT_CONFIG.maxDirtyRanges,
+    table,
+  } = config;
   const bytes = textEncoder.encode(content);
+  const rowAligned = table !== undefined;
+  const lineIndex = createLineIndexFromBytes(content, bytes, maxDirtyRanges);
 
   return Object.freeze({
     revision: 0,
     selectionRevision: 0,
     pieceTable:
       content.length > 0
-        ? createPieceTableFromBytes(bytes)
-        : createEmptyPieceTableState(mergedConfig.chunked, mergedConfig.totalFileSize),
-    lineIndex: createLineIndexFromBytes(content, bytes, mergedConfig.maxDirtyRanges),
+        ? createPieceTableFromBytes(bytes, rowAligned)
+        : createEmptyPieceTableState(config.chunked, config.totalFileSize, rowAligned),
+    lineIndex,
     selection: createInitialSelectionState(),
     history: createInitialHistoryState(
-      mergedConfig.historyLimit,
-      mergedConfig.undoGroupTimeout,
-      mergedConfig.historyEvictionPolicy,
-      mergedConfig.historyMaxBytes,
+      config.historyLimit,
+      config.undoGroupTimeout,
+      config.historyEvictionPolicy,
+      config.historyMaxBytes,
     ),
-    metadata: createInitialMetadata(config),
+    metadata: metadataFromConfig(config),
     attention: emptyAttentionLayerState,
+    ...(table !== undefined && {
+      table: createTableFromBytes(
+        bytes,
+        lineIndex.lineCount - 1,
+        config.chunked === true && (config.totalFileSize ?? DEFAULT_CONFIG.totalFileSize) > 0,
+        table.validateOnLoad === "eager",
+        table.maxColumns,
+      ),
+    }),
   });
+}
+
+/** The table record of a document that starts with `bytes`, or has rows to load as chunks. */
+function createTableFromBytes(
+  bytes: Uint8Array,
+  rows: number,
+  chunked: boolean,
+  validate: boolean,
+  maxColumns: number | undefined,
+) {
+  if (chunked) return createTableState(null, 0, maxColumns);
+  if (bytes.length > 0 && bytes[bytes.length - 1] !== LF) {
+    throw new TableFormatError("the content of a table must end with LF");
+  }
+  // A CR is a line break too, so it would add lines that are no rows.
+  if (bytes.includes(CR)) throw new TableFormatError("the content of a table cannot hold a CR");
+  const columns = countFirstRowCells(bytes);
+  const found = validate ? canonicalFormProblem(bytes, columns) : null;
+  if (found !== null) {
+    throw new TableFormatError(`row ${found.row} is not valid: ${found.problem}`);
+  }
+  return createTableState(columns, rows, maxColumns);
 }
 
 /**
@@ -757,6 +830,11 @@ export function withState(state: DocumentState, changes: Partial<DocumentState>)
     nextState.pieceTable = freezePieceTableState(changes.pieceTable);
   }
   if (changes.lineIndex !== undefined) {
+    // Edits can add resident lines after a declaration used the remaining range.
+    const { lineCount, unloadedLineCount } = changes.lineIndex;
+    if (!Number.isSafeInteger(lineCount + unloadedLineCount)) {
+      throw new RangeError("the total line count exceeds the safe integer range");
+    }
     nextState.lineIndex = freezeLineIndexState(changes.lineIndex);
   }
   return Object.freeze(nextState);

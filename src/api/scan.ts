@@ -8,9 +8,9 @@
  * on the amount of text returned.
  *
  * Use `scan.*` for these tasks.
- * - Exporting or serializing the whole document
+ * - Reading resident text, which may omit unloaded chunks
  * - Background analysis (spell-check, word-count, diff)
- * - Test assertions that need the complete document string
+ * - Test assertions that need all resident text
  *
  * @see query — O(1) and tree-height-bounded read operations
  */

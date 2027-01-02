@@ -47,7 +47,10 @@ export function asFittedKey(key: number): FittedKey {
  * tree and which chunks have ever loaded. It holds no text, so keeping it
  * does not keep chunk bytes alive.
  */
-export type KeyLayout = Pick<PieceTableState, "root" | "totalLength" | "nextExpectedChunk">;
+export type KeyLayout = Pick<
+  PieceTableState,
+  "root" | "totalLength" | "nextExpectedChunk" | "rowAligned"
+>;
 
 /** Placement key of the bytes in `piece` (constant across the piece). */
 export function pieceKey(piece: PieceNode): number {
@@ -348,7 +351,7 @@ export function deriveLoadedChunks(
 /** Total original length of the loaded chunks with index <= key. O(log L). */
 export function loadedLengthAtOrBelow(pieceTable: PieceTableState, key: number): number {
   if (key < 0 || pieceTable.chunkMap.size === 0) return 0;
-  return loadedSumAtOrBelow(loadedTree(pieceTable.chunkMap), key);
+  return loadedSumAtOrBelow(loadedChunkLengths(pieceTable), key);
 }
 
 /** Number of loaded chunks with index <= key. O(log L). */
@@ -361,7 +364,13 @@ export function loadedCountAtOrBelow(pieceTable: PieceTableState, key: number): 
  * tree holds only lengths, so keeping it does not keep chunk bytes alive.
  */
 export function loadedChunkLengths(pieceTable: PieceTableState): LoadedNode | null {
-  return pieceTable.chunkMap.size === 0 ? null : loadedTree(pieceTable.chunkMap);
+  if (pieceTable.chunkMap.size === 0) return null;
+  return pieceTable.baseLengths ?? loadedTree(pieceTable.chunkMap);
+}
+
+/** Bytes of the loaded chunks in memory. O(1) after the first call for a chunk map. */
+export function loadedByteLength({ chunkMap }: PieceTableState): number {
+  return loadedTree(chunkMap)?.sum ?? 0;
 }
 
 /**

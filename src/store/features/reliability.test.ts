@@ -9,6 +9,20 @@ function text(store: ReturnType<typeof createDocumentStore>) {
 }
 
 describe("snapshot byte callback isolation", () => {
+  it("isolates raw add-buffer reads across snapshots sharing a tail", () => {
+    const store = createDocumentStore({ reconcileMode: "none" });
+    const first = store.dispatch(actions.insert(byteOffset(0), "abc"));
+    const second = store.dispatch(actions.insert(byteOffset(3), "def"));
+    const bytes = first.pieceTable.addBuffer.rawSubarray(1, 2);
+    expect([...bytes]).toEqual([98]);
+    bytes[0] = 0;
+    new Uint8Array(bytes.buffer).fill(0);
+    expect(getValue(first.pieceTable)).toBe("abc");
+    expect(getValue(second.pieceTable)).toBe("abcdef");
+    expect(store.getSnapshot()).toBe(second);
+    store.dispose();
+  });
+
   it.each([
     "forEach",
     "map",

@@ -13,7 +13,12 @@ import {
   TableFormatError,
   US,
 } from "../core/cell-format.js";
-import { decodeRun, encodedReplacementCount, textEncoder } from "../core/encoding.js";
+import {
+  decodeRun,
+  encodedReplacementCount,
+  isContinuationByte,
+  textEncoder,
+} from "../core/encoding.js";
 
 /** The format of the file a table is read from. */
 export type TableSourceFormat = "csv" | "tsv" | "canonical";
@@ -42,21 +47,22 @@ export interface RowConverterOptions {
   readonly columns?: number;
   /** Source offset of the first byte pushed, 0 by default. */
   readonly start?: number;
-  /**
-   * Called after each row with the source offset where it ends, the number of
-   * bytes converted since the last `take`, and the cells it had before padding.
-   */
-  readonly onRow?: (sourceEnd: number, length: number, cells: number) => void;
+  /** Check the minimum output size of a partial row at each block boundary, including LF. */
+  readonly onPartialRow?: (length: number, cells: number) => void;
+  /** During planning, consume each repaired row immediately, before padding. */
+  readonly onRow?: (sourceEnd: number, length: number, cells: number, invalid: number) => void;
 }
 
 export class RowConverter {
   readonly #canonical: boolean;
   readonly #delimiter: number;
+  readonly #onPartialRow: RowConverterOptions["onPartialRow"];
   readonly #onRow: RowConverterOptions["onRow"];
   /** Cells in each row, or 0 while not known. */
   #columns: number;
   #out = new Uint8Array(1024);
   #length = 0;
+  #nonAscii = false;
   #at = CELL_START;
   /** Source offset of the next byte. */
   #offset: number;
@@ -66,13 +72,14 @@ export class RowConverter {
   /** The most bytes the rest of the block being pushed can write. */
   #pending = 0;
 
-  constructor({ from, columns = 0, start = 0, onRow }: RowConverterOptions) {
+  constructor({ from, columns = 0, start = 0, onRow, onPartialRow }: RowConverterOptions) {
     this.#canonical = from === "canonical";
     this.#delimiter = from === "csv" ? COMMA : TAB;
     this.#columns = columns;
     this.#offset = start;
     this.#rowStart = start;
     this.#onRow = onRow;
+    this.#onPartialRow = onPartialRow;
   }
 
   push(block: Uint8Array): void {
@@ -82,6 +89,9 @@ export class RowConverter {
     if (this.#canonical) this.#pushCanonical(block);
     else this.#pushDelimited(block);
     this.#pending = 0;
+    // Removing CSV quotes has already happened. UTF-8 repair can only
+    // increase this length, and even a pending CR needs one output LF.
+    if (this.#offset > this.#rowStart) this.#onPartialRow?.(this.#length + 1, this.#cells);
   }
 
   /** End the last row, which may lack a line break. Returns whether a quote is still open. */
@@ -95,14 +105,16 @@ export class RowConverter {
     return unclosed;
   }
 
-  /**
-   * Remove the first `length` converted bytes and return them, with each invalid
-   * UTF-8 sequence replaced with U+FFFD. They must end where a row ends.
-   */
-  take(length = this.#length): { readonly bytes: Uint8Array; readonly invalidSequences: number } {
-    const raw = this.#out.slice(0, length);
-    this.#out.copyWithin(0, length, this.#length);
-    this.#length -= length;
+  /** Return the converted chunk, repairing invalid UTF-8 as during planning. */
+  take(): Uint8Array {
+    const { bytes } = this.#converted();
+    this.#length = 0;
+    this.#nonAscii = false;
+    return bytes.buffer === this.#out.buffer ? bytes.slice() : bytes;
+  }
+
+  #converted(): { bytes: Uint8Array; invalidSequences: number } {
+    const raw = this.#out.subarray(0, this.#length);
     const { text, exact } = decodeRun(raw);
     if (exact) return { bytes: raw, invalidSequences: 0 };
     if (this.#canonical) throw new TableFormatError("the table text holds invalid UTF-8");
@@ -141,8 +153,10 @@ export class RowConverter {
       } else if (byte === QUOTE && at === CELL_START) {
         at = QUOTED;
       } else {
-        // Text after a closing quote stays in the cell, as spreadsheets read it.
-        this.#write(byte);
+        // A continuation byte just after a closing quote is always stray.
+        // Mark it with an invalid lead byte so removing the quote cannot join
+        // two broken sequences. The UTF-8 decoder replaces and counts it once.
+        this.#write(at === QUOTE_IN_QUOTED && isContinuationByte(byte) ? 0xff : byte);
         at = PLAIN;
       }
     }
@@ -155,6 +169,7 @@ export class RowConverter {
     let at = this.#at;
     for (let i = 0; i < block.length; i++) {
       const byte = block[i]!;
+      if (byte >= 0x80) this.#nonAscii = true;
       if (at === ESCAPE) {
         if (ESCAPE_LETTERS[byte] === 0) this.#fail("holds DLE outside an escape");
         at = PLAIN;
@@ -172,6 +187,7 @@ export class RowConverter {
 
   /** Write one byte of a value, escaped when it has to be. */
   #write(byte: number): void {
+    if (byte >= 0x80) this.#nonAscii = true;
     const letter = ESCAPE_BYTES[byte]!;
     if (letter !== 0) this.#out[this.#length++] = DLE;
     this.#out[this.#length++] = letter === 0 ? byte : letter;
@@ -190,7 +206,18 @@ export class RowConverter {
     this.#out[this.#length++] = LF;
     this.#cells = 1;
     this.#rowStart = sourceEnd;
-    this.#onRow?.(sourceEnd, this.#length, cells);
+    if (this.#onRow !== undefined) {
+      // LF ends any incomplete sequence, so repairing a row here gives the
+      // same bytes as repairing it together with its neighbors on load.
+      if (this.#nonAscii) {
+        const { bytes, invalidSequences } = this.#converted();
+        this.#onRow(sourceEnd, bytes.length, cells, invalidSequences);
+        this.#nonAscii = false;
+      } else {
+        this.#onRow(sourceEnd, this.#length, cells, 0);
+      }
+      this.#length = 0;
+    }
   }
 
   /** Make room for `extra` bytes besides what the block being pushed can write. */

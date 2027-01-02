@@ -5,9 +5,15 @@
  */
 
 import type { DocumentState, HistoryState, SelectionRange } from "../../types/state.js";
-import { textEditsError, type DocumentAction } from "../../types/actions.js";
+import type { TableEdit } from "../../types/table.js";
+import {
+  textEditsError,
+  type ApplyTableChangesAction,
+  type DocumentAction,
+} from "../../types/actions.js";
 import { byteOffset } from "../../types/branded.js";
 import { withState } from "../core/state.js";
+import { normalizeLineEndings } from "../core/encoding.js";
 import { getText, isUtf8Boundary } from "../core/piece-table.js";
 import {
   validatePosition,
@@ -20,7 +26,9 @@ import {
 import { getRedoCount, getUndoCount, historyUndo, historyRedo } from "./history.js";
 import {
   clearHistory,
+  clearTextHistory,
   describeHistoryLoss,
+  describePassedOver,
   endGroupEntry,
   limitLossOf,
   type HistoryDropReason,
@@ -32,35 +40,17 @@ import {
   selectionRangesWithKeys,
 } from "./history-anchor.js";
 import { createPoint, createAttention, deleteAttention } from "../core/attention.js";
+import { discardHiddenValues } from "./table-changes.js";
+import { applyTableEdits } from "./table-edits.js";
+import { assertCellEdit } from "./table-rules.js";
 import {
   chunkDeclarationRejection,
   chunkLoadRejection,
   declareChunkMetadata,
   evictChunk,
   evictChunks,
-  loadChunk,
   loadChunks,
 } from "./chunk-actions.js";
-
-/**
- * Normalize line endings in `text` to match `lineEnding`.
- * Returns the original string unchanged if it contains no CR or LF characters
- * to avoid regex work on typical short inserts without newlines.
- */
-function normalizeLineEndings(text: string, lineEnding: "lf" | "crlf" | "cr"): string {
-  if (!text.includes("\r") && !text.includes("\n")) return text;
-  // Collapse every CRLF and lone CR to LF in one pass (\r\n is tried before \r),
-  // then convert to the requested style with a second pass when needed.
-  const lf = text.replace(/\r\n|\r/g, "\n");
-  switch (lineEnding) {
-    case "lf":
-      return lf;
-    case "crlf":
-      return lf.replace(/\n/g, "\r\n");
-    case "cr":
-      return lf.replace(/\n/g, "\r");
-  }
-}
 
 function validateBoundaryPosition(state: DocumentState, position: number, what: string) {
   const clamped = validatePosition(position, state.pieceTable.totalLength);
@@ -107,7 +97,7 @@ function setSelection(state: DocumentState, ranges: readonly SelectionRange[]): 
  * A state transition, and the history it discarded without undoing or
  * redoing it, or null. That is history an eviction discarded with the chunks
  * its entries point into, the stale entries an UNDO or REDO dropped instead of
- * replaying one, the stacks APPLY_REMOTE and HISTORY_CLEAR cleared, and what an
+ * replaying one or passed over on the way to one, the stacks APPLY_REMOTE and HISTORY_CLEAR cleared, and what an
  * edit discarded at the history limits (see `withUndoStack`). The
  * event layer reports it as `history-drop`, and the store warns of the history
  * an EVICT_CHUNKS discarded. An entry that changes no bytes leaves the
@@ -123,6 +113,8 @@ export interface DocumentTransition {
   readonly state: DocumentState;
   readonly historyDropped: HistoryLoss | null;
   readonly chunkRejected: string | null;
+  /** Ordered table edits that took effect, independent of history retention. */
+  readonly appliedTableEdits?: readonly TableEdit[];
 }
 
 /** The entries `to` lacks that `from` had, or null when it lacks none. */
@@ -163,7 +155,9 @@ function stepHistory(state: DocumentState, type: "UNDO" | "REDO"): DocumentTrans
   return {
     state: withState(step.state, { revision: nextRevision }),
     historyDropped:
-      step.outcome === "dropped" ? historyLoss(from.history, step.state.history, "stale") : null,
+      step.outcome === "dropped"
+        ? historyLoss(from.history, step.state.history, "stale")
+        : describePassedOver(step.passedOver ?? [], type),
     chunkRejected: null,
   };
 }
@@ -175,8 +169,11 @@ function stepHistory(state: DocumentState, type: "UNDO" | "REDO"): DocumentTrans
 export function reduceDocument(state: DocumentState, action: DocumentAction): DocumentTransition {
   switch (action.type) {
     case "UNDO":
-    case "REDO":
-      return stepHistory(state, action.type);
+    case "REDO": {
+      const transition = stepHistory(state, action.type);
+      const next = discardHiddenValues(state.history, transition.state, 0);
+      return next === transition.state ? transition : { ...transition, state: next };
+    }
     case "EVICT_CHUNK":
     case "EVICT_CHUNKS":
     case "APPLY_REMOTE":
@@ -184,7 +181,12 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
       const next = documentReducer(state, action);
       return {
         state: next,
-        historyDropped: historyLoss(state.history, next.history, DROP_REASONS[action.type]),
+        historyDropped:
+          state.table !== undefined &&
+          action.type === "APPLY_REMOTE" &&
+          next.history !== state.history
+            ? limitLossOf(next.history)
+            : historyLoss(state.history, next.history, DROP_REASONS[action.type]),
         chunkRejected: null,
       };
     }
@@ -207,6 +209,15 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
         chunkRejected: next === state ? chunkDeclarationRejection(state, action) : null,
       };
     }
+    case "APPLY_TABLE_CHANGES": {
+      const { state: next, applied } = applyTableEdits(state, action.changes, action.timestamp);
+      return {
+        state: next,
+        appliedTableEdits: applied,
+        historyDropped: next.history === state.history ? null : limitLossOf(next.history),
+        chunkRejected: null,
+      };
+    }
     default: {
       // An edit clears redo and can trim the oldest undo entry at the entry
       // limit: that is how editing works, not history lost to something else.
@@ -226,10 +237,21 @@ export function reduceDocument(state: DocumentState, action: DocumentAction): Do
  * Handles all document actions and returns new immutable state.
  */
 export function documentReducer(state: DocumentState, action: DocumentAction): DocumentState {
+  if (action.type === "APPLY_TABLE_CHANGES")
+    return applyTableEdits(state, action.changes, action.timestamp).state;
+  const next = reduceAction(state, action);
+  return state.table === undefined ? next : discardHiddenValues(state.history, next, 0);
+}
+
+function reduceAction(
+  state: DocumentState,
+  action: Exclude<DocumentAction, ApplyTableChangesAction>,
+): DocumentState {
   switch (action.type) {
     case "INSERT": {
       const position = validateBoundaryPosition(state, action.start, "INSERT start");
       if (action.text.length === 0) return state;
+      if (state.table !== undefined) assertCellEdit(state, position, position, action.text);
       const insertText = state.metadata.normalizeInsertedLineEndings
         ? normalizeLineEndings(action.text, state.metadata.lineEnding)
         : action.text;
@@ -252,6 +274,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       if (end - start <= 0) return state;
       validateBoundaryPosition(state, start, "DELETE start");
       validateBoundaryPosition(state, end, "DELETE end");
+      if (state.table !== undefined) assertCellEdit(state, start, end, "");
       return applyEdit(state, {
         kind: "delete",
         position: start,
@@ -270,6 +293,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       if (!valid) return state;
       validateBoundaryPosition(state, start, "REPLACE start");
       validateBoundaryPosition(state, end, "REPLACE end");
+      if (state.table !== undefined) assertCellEdit(state, start, end, action.text);
       const replaceText = state.metadata.normalizeInsertedLineEndings
         ? normalizeLineEndings(action.text, state.metadata.lineEnding)
         : action.text;
@@ -288,10 +312,12 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       if (error !== null) throw error;
       const { normalizeInsertedLineEndings, lineEnding } = state.metadata;
       const edits: BatchEdit[] = [];
+      const escapeRun = state.table === undefined ? undefined : { start: 0, end: 0 };
       action.edits.forEach(({ start, end, text }, i) => {
         if (start === end && text.length === 0) return;
         validateBoundaryPosition(state, start, `edits[${i}].start`);
         validateBoundaryPosition(state, end, `edits[${i}].end`);
+        if (escapeRun) assertCellEdit(state, start, end, text, false, escapeRun);
         edits.push({
           start,
           end,
@@ -342,6 +368,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       // selection across its changes, so a change costs only the ranges next
       // to it (see `remoteSelectionTracker`).
       const selection = remoteSelectionTracker(state.selection);
+      const escapeRun = state.table === undefined ? undefined : { start: 0, end: 0 };
       for (const change of action.changes) {
         if (change.type === "insert" && change.text.length > 0) {
           // Normalize line endings on remote inserts the same way local inserts are treated,
@@ -356,6 +383,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
             change.start,
             "APPLY_REMOTE insert start",
           );
+          if (escapeRun) assertCellEdit(newState, position, position, insertText, true, escapeRun);
           // A remote offset cannot say which side of an unloaded chunk it is
           // on. Text inserted at the local cursor goes where the cursor is, as
           // local typing would, which keeps remote text typed into a document
@@ -387,6 +415,7 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
           if (!valid || end - start <= 0) continue;
           validateBoundaryPosition(newState, start, "APPLY_REMOTE delete start");
           validateBoundaryPosition(newState, end, "APPLY_REMOTE delete end");
+          if (escapeRun) assertCellEdit(newState, start, end, "", true, escapeRun);
           didApplyChange = true;
           // Untracked edits keep no history, so only the text is needed. It
           // keeps a leading U+FEFF, which the line index counts.
@@ -407,7 +436,8 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
         newState = withState(newState, { selection: selectionAfter });
       }
       // History positions are not rebased against remote operations, so remote
-      // edits invalidate both stacks.
+      // edits invalidate both stacks. A table keeps the changes that name rows and
+      // columns.
       const metadata = newState.metadata.isDirty
         ? newState.metadata
         : Object.freeze({
@@ -416,7 +446,10 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
           });
       return withState(newState, {
         revision: nextRevision,
-        history: clearHistory(newState.history),
+        history:
+          state.table === undefined
+            ? clearHistory(newState.history)
+            : clearTextHistory(newState.history),
         metadata,
       });
     }
@@ -425,8 +458,6 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
       return declareChunkMetadata(state, action);
 
     case "LOAD_CHUNK":
-      return loadChunk(state, action);
-
     case "LOAD_CHUNKS":
       return loadChunks(state, action);
 

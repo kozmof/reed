@@ -837,6 +837,27 @@ describe("Editor Use Cases", () => {
       expect(getLineStartOffset(eager.lineIndex.root, 2)).toBe(11);
     });
 
+    it("rejects all waiters and reports a scheduler failure during disposal", async () => {
+      const failure = new Error("cancel failed");
+      const cancel = vi.fn(() => {
+        throw failure;
+      });
+      const error = vi.fn();
+      const store = createDocumentStore({
+        content: "line\n".repeat(10),
+        logger: { error },
+        scheduler: { schedule() {}, cancel, runNow() {}, isRunning: false },
+      });
+      store.dispatch(DocumentActions.insert(byteOffset(0), "prefix\n"));
+      expect(store.getSnapshot().lineIndex.rebuildPending).toBe(true);
+      const pending = [store.whenReconciled(), store.whenReconciled()];
+      store.dispose();
+      store.dispose();
+      for (const promise of pending) await expect(promise).rejects.toThrow(/disposed/);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(error).toHaveBeenCalledWith(expect.stringMatching(/scheduler/i), failure);
+    });
+
     it("should reject pending whenReconciled waits on dispose", async () => {
       const store = createDocumentStore({
         content: Array.from({ length: 10 }, (_, i) => `Line ${i}`).join("\n"),
@@ -1267,6 +1288,18 @@ describe("Editor Use Cases", () => {
       store.dispatch(DocumentActions.insert(byteOffset(0), "A"));
 
       expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the original callback in order when its later subscription ends", () => {
+      const store = createDocumentStore({ reconcileMode: "none" });
+      const calls: string[] = [];
+      const first = () => calls.push("A");
+      store.subscribe(first);
+      store.subscribe(() => calls.push("B"));
+      const removeLast = store.subscribe(first);
+      removeLast();
+      store.dispatch(DocumentActions.insert(byteOffset(0), "x"));
+      expect(calls).toEqual(["A", "B"]);
     });
 
     it("should independently unsubscribe duplicate callbacks during notification", () => {

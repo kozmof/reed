@@ -120,6 +120,7 @@ export {
   createEventEmitter,
   createStoreEventEmitter,
   createContentChangeEvent,
+  createTableChangeEvent,
   createSelectionChangeEvent,
   createHistoryChangeEvent,
   createHistoryDropEvent,
@@ -136,6 +137,7 @@ export type {
   StoreEventMap,
   StoreEventEmitter,
   ContentChangeEvent,
+  TableChangeEvent,
   SelectionChangeEvent,
   HistoryChangeEvent,
   HistoryDropEvent,
@@ -190,6 +192,7 @@ export type { ChunkLoader, ChunkManagerConfig, ChunkManager } from "./features/c
 // Chunk planning
 export { planFixedChunks } from "./core/chunk-layout.js";
 export { planRowAlignedChunks } from "./features/row-plan.js";
+export { exportTable, type ExportTableOptions } from "./features/table-export.js";
 export type {
   PlanRowAlignedChunksOptions,
   RowAlignedPlan,
@@ -223,6 +226,7 @@ export { createStreamingDocumentLoader } from "./features/streaming-loader.js";
 export type {
   StreamingDocumentLoaderConfig,
   StreamingDocumentLoader,
+  ViewportLoadStatus,
 } from "./features/streaming-loader.js";
 
 // Reconciliation scheduler

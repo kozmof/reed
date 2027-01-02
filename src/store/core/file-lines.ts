@@ -80,14 +80,14 @@ export function deriveUnloadedLineCounts(
 }
 
 /** Line breaks in the unloaded chunks 0..key, or null when one has no known count. */
-function unloadedLinesThrough(state: DocumentState, key: number): number | null {
+export function unloadedLinesThrough(state: DocumentState, key: number): number | null {
   const counts = lineCountTree(state.lineIndex.unloadedLineCountsByChunk);
   const known = totalAtOrBelow(counts, key, "count") + loadedCountAtOrBelow(state.pieceTable, key);
   return known === key + 1 ? totalAtOrBelow(counts, key, "sum") : null;
 }
 
 /** Whether every chunk with an index in (from, to] is loaded. */
-function chunksLoadedBetween(state: DocumentState, from: number, to: number): boolean {
+export function chunksLoadedBetween(state: DocumentState, from: number, to: number): boolean {
   const { pieceTable } = state;
   return (
     to <= from ||
@@ -117,7 +117,9 @@ function residentByte({ pieceTable }: DocumentState, offset: number): number {
  */
 export function isWholeFileLine(state: DocumentState, start: number, end: number): boolean {
   const { pieceTable } = state;
-  if (!pieceTable.chunked) return true;
+  // In a table every chunk holds whole rows, but the empty line after the last loaded
+  // row can stand for a row of a missing chunk.
+  if (!pieceTable.chunked || (pieceTable.rowAligned && end > start)) return true;
   const { root, totalLength } = pieceTable;
   const endKey = end > start ? byteKey(root, end - 1) : gapKey(root, start, "before");
   // A chunk missing just before the line may end without a line break, and then

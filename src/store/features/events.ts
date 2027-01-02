@@ -8,9 +8,11 @@ import { transformRemoteRanges } from "./remote-ranges.js";
 import type { DocumentState, ReedLogger } from "../../types/state.js";
 import type { ContentChangeAction, DocumentAction } from "../../types/actions.js";
 import { byteOffset, type ByteOffset, type AttentionID } from "../../types/branded.js";
-import { utf8ByteLength } from "../core/encoding.js";
+import { normalizeLineEndings, utf8ByteLength } from "../core/encoding.js";
 import { MAX_OBSERVER_REENTRANT_STEPS, reportCaughtError } from "./diagnostics.js";
 import type { HistoryDropReason, HistoryLoss } from "./history-group.js";
+import type { TableChange } from "../../types/table.js";
+import { tableAffectedRanges } from "./table-events.js";
 
 // =============================================================================
 // Event Types
@@ -46,15 +48,14 @@ export interface EventOrigin {
    */
   readonly id: number;
   /**
-   * The action whose commit produced the event. It is the object passed to
-   * `dispatch`, not a copy, and the origin's freeze does not reach it.
-   * `DocumentActions` creates frozen actions. If you build actions yourself,
-   * do not change one after dispatching it, or events that hold it report the
-   * change. An event keeps the whole action alive, payload included. An
-   * event from `LOAD_CHUNK` or `LOAD_CHUNKS` holds the caller's chunk bytes,
-   * and the document stores its own copy. An event from `APPLY_REMOTE` holds the change set. When you keep
-   * events for a long time, copy out only what you need, such as
-   * `origin.action.type`.
+   * The action whose commit produced the event. Direct `dispatch` copies and
+   * freezes caller-built text, table and remote edits before committing them.
+   * It retains the original object for edits from `DocumentActions` and for
+   * all other action types. Keep those actions and their payloads immutable.
+   *
+   * An event keeps the whole action alive, including any chunk bytes or remote
+   * changes. When keeping events for a long time, copy out only what you need,
+   * such as `origin.action.type`.
    */
   readonly action: DocumentAction;
   /**
@@ -106,14 +107,40 @@ export interface ContentChangeEvent extends DocumentEvent {
   /** Document state after the change */
   readonly nextState: DocumentState;
   /**
-   * Disjoint byte ranges affected by this change, each as [start, end).
-   * For INSERT / DELETE / REPLACE, this is always a single-element array.
+   * Affected byte ranges, each as [start, end). INSERT and REPLACE report
+   * the inserted span in nextState. DELETE reports the removed span in prevState.
    * For APPLY_EDITS, each edit's text after the change is listed in ascending
    * order, as an empty range where an edit only deleted.
-   * For APPLY_REMOTE with non-contiguous changes, each changed sub-range is
-   * listed separately so consumers can skip unaffected regions.
+   * For APPLY_TABLE_CHANGES, each cell or run of rows is listed where it is after
+   * the change, as an empty range for deleted rows. A change to the columns is one
+   * range for the whole text.
+   * APPLY_REMOTE lists one range per effective change in action order.
+   * Each range starts as the inserted span after that change or the removed
+   * span before it. Later changes in the batch adjust both endpoints.
+   * Ranges can overlap, and a deletion can extend beyond nextState.
+   * Use these ranges for invalidation. Check bounds and UTF-8 boundaries
+   * before using them to read text.
    */
   readonly affectedRanges: readonly (readonly [ByteOffset, ByteOffset])[];
+}
+
+/**
+ * Fired in a store with `table` when an action changes its rows, columns or cells:
+ * on table operations, text edits, APPLY_REMOTE, and undo and redo. Loading and
+ * evicting chunks does not fire it, since the table stays the same.
+ */
+export interface TableChangeEvent extends DocumentEvent {
+  readonly type: "table-change";
+  /**
+   * What changed, by the names of rows and columns. Each change applies to the
+   * table that those before it left. Cell assignments that leave the value unchanged
+   * are omitted. The submitted action remains available through the event origin.
+   */
+  readonly changes: readonly TableChange[];
+  /** Whether APPLY_REMOTE made the change. */
+  readonly remote: boolean;
+  readonly prevState: DocumentState;
+  readonly nextState: DocumentState;
 }
 
 /**
@@ -170,11 +197,11 @@ export interface HistoryChangeEvent extends DocumentEvent {
  *   `"pin-bounded"` with `overLimit` or through EVICT_CHUNKS.
  * - UNDO or REDO meets an entry that no longer resolves inside the document:
  *   that entry and the entries behind it on the same stack are dropped.
- * - APPLY_REMOTE clears both stacks, since history is not rebased against
- *   remote edits.
+ * - APPLY_REMOTE removes text changes from both stacks. Table operations and
+ *   cell assignments remain, and only entries removed in full count as dropped.
  * - HISTORY_CLEAR clears both stacks.
  * - An edit takes history past `historyMaxBytes`, or past `historyLimit` when
- *   the entry that discards was recorded with `groupHistory`.
+ *   it discards a grouped entry.
  *
  * Nothing is undone or redone. Dropping history does not move the selection,
  * but the same eviction can: an endpoint inside the evicted chunk collapses to
@@ -190,7 +217,11 @@ export interface HistoryDropEvent extends DocumentEvent {
   readonly redoDropped: number;
   /** Why they were discarded. The store always sets it. */
   readonly reason?: HistoryDropReason;
-  /** Whether any of them was recorded with `groupHistory`. The store always sets it. */
+  /**
+   * Whether any discarded entry was grouped. Transactions with `groupHistory`,
+   * APPLY_EDITS and APPLY_TABLE_CHANGES all group their edits, even a single
+   * cell assignment. Checkpoints omit the flag. The store always sets this field.
+   */
   readonly grouped?: boolean;
   /** Their estimated size, as `historyMaxBytes` counts it. The store always sets it. */
   readonly bytesDropped?: number;
@@ -237,6 +268,7 @@ export interface DirtyChangeEvent extends DocumentEvent {
  */
 export type AnyDocumentEvent =
   | ContentChangeEvent
+  | TableChangeEvent
   | SelectionChangeEvent
   | HistoryChangeEvent
   | HistoryDropEvent
@@ -249,6 +281,7 @@ export type AnyDocumentEvent =
  */
 export interface DocumentEventMap {
   "content-change": ContentChangeEvent;
+  "table-change": TableChangeEvent;
   "selection-change": SelectionChangeEvent;
   "history-change": HistoryChangeEvent;
   "history-drop": HistoryDropEvent;
@@ -430,7 +463,9 @@ export interface ProbedEventEmitter {
 
 /** Create an emitter as `createEventEmitter` does, with a listener check. */
 export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): ProbedEventEmitter {
-  const handlers = new Map<string, Set<EventHandler<AnyDocumentEvent>>>();
+  type Handler = EventHandler<AnyDocumentEvent>;
+  // One delivery per handler. Removing and re-adding it starts a new registration.
+  const handlers = new Map<string, Map<Handler, symbol>>();
   type QueuedEvent = {
     [K in keyof DocumentEventMap]: { readonly type: K; readonly event: DocumentEventMap[K] };
   }[keyof DocumentEventMap];
@@ -459,7 +494,7 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
         const typeHandlers = handlers.get(queued.type);
         if (typeHandlers) {
           // Snapshot handlers to guarantee stable delivery under subscribe/unsubscribe churn.
-          const handlersSnapshot = Array.from(typeHandlers);
+          const handlersSnapshot = Array.from(typeHandlers.keys());
           for (const handler of handlersSnapshot) {
             try {
               handler(queued.event);
@@ -482,21 +517,15 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
     ): Unsubscribe {
       let typeHandlers = handlers.get(type);
       if (!typeHandlers) {
-        typeHandlers = new Set();
+        typeHandlers = new Map();
         handlers.set(type, typeHandlers);
       }
-      typeHandlers.add(handler as EventHandler<AnyDocumentEvent>);
-
-      let active = true;
+      const key = handler as Handler;
+      const registration = typeHandlers.get(key) ?? Symbol();
+      typeHandlers.set(key, registration);
       return () => {
-        if (!active) return;
-        active = false;
-        typeHandlers.delete(handler as EventHandler<AnyDocumentEvent>);
-        // A stale unsubscribe may outlive removeAllListeners() and a later
-        // registration for the same event type. Only remove the map entry when
-        // it still points at the Set this subscription originally joined.
-        if (typeHandlers.size === 0 && handlers.get(type) === typeHandlers) {
-          handlers.delete(type);
+        if (handlers.get(type)?.get(key) === registration) {
+          emitter.removeEventListener(type, handler);
         }
       };
     },
@@ -507,7 +536,7 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
     ): void {
       const typeHandlers = handlers.get(type);
       if (typeHandlers) {
-        typeHandlers.delete(handler as EventHandler<AnyDocumentEvent>);
+        typeHandlers.delete(handler as Handler);
         if (typeHandlers.size === 0) {
           handlers.delete(type);
         }
@@ -523,11 +552,7 @@ export function createProbedEventEmitter(logger?: Pick<ReedLogger, "error">): Pr
       handlers.clear();
     },
   };
-  // Emptied Sets leave the map, but checking sizes does not rely on it.
-  const hasListeners = (): boolean => {
-    for (const typeHandlers of handlers.values()) if (typeHandlers.size > 0) return true;
-    return false;
-  };
+  const hasListeners = (): boolean => handlers.size > 0;
   return { emitter, hasListeners };
 }
 
@@ -572,6 +597,45 @@ export function createContentChangeEvent(
       ? { type: "content-change", timestamp, action, prevState, nextState, affectedRanges }
       : { type: "content-change", timestamp, action, prevState, nextState, affectedRanges, origin },
   );
+}
+
+/**
+ * Create a table change event. `changes` is called when the event's `changes` is
+ * first read.
+ */
+export function createTableChangeEvent(
+  changes: () => readonly TableChange[],
+  remote: boolean,
+  prevState: DocumentState,
+  nextState: DocumentState,
+  origin: EventOrigin,
+): StoreEvent<TableChangeEvent>;
+export function createTableChangeEvent(
+  changes: () => readonly TableChange[],
+  remote: boolean,
+  prevState: DocumentState,
+  nextState: DocumentState,
+  origin?: EventOrigin,
+): TableChangeEvent;
+export function createTableChangeEvent(
+  changes: () => readonly TableChange[],
+  remote: boolean,
+  prevState: DocumentState,
+  nextState: DocumentState,
+  origin?: EventOrigin,
+): TableChangeEvent {
+  let found: readonly TableChange[] | undefined;
+  return Object.freeze({
+    type: "table-change" as const,
+    timestamp: Date.now(),
+    get changes() {
+      return (found ??= changes());
+    },
+    remote,
+    prevState,
+    nextState,
+    ...(origin !== undefined && { origin }),
+  });
 }
 
 /**
@@ -784,19 +848,6 @@ function addOffset(position: number, length: number): ByteOffset {
   return safeByteOffset(position + length);
 }
 
-function normalizeLineEndings(text: string, lineEnding: "lf" | "crlf" | "cr"): string {
-  if (!text.includes("\r") && !text.includes("\n")) return text;
-  const lf = text.replace(/\r\n|\r/g, "\n");
-  switch (lineEnding) {
-    case "lf":
-      return lf;
-    case "crlf":
-      return lf.replace(/\n/g, "\r\n");
-    case "cr":
-      return lf.replace(/\n/g, "\r");
-  }
-}
-
 function insertedTextForState(actionText: string, state: DocumentState): string {
   return state.metadata.normalizeInsertedLineEndings
     ? normalizeLineEndings(actionText, state.metadata.lineEnding)
@@ -806,12 +857,10 @@ function insertedTextForState(actionText: string, state: DocumentState): string 
 /**
  * Determine the affected byte ranges for a document action.
  *
- * Returns one range per independently changed region so consumers can avoid
- * re-rendering unaffected regions. For INSERT / DELETE / REPLACE the result is
- * always a single-element array. For APPLY_EDITS each edit contributes the
- * range its text has after every edit, in ascending order, so an edit that only
- * deletes contributes an empty range. For APPLY_REMOTE with non-contiguous
- * changes, each change contributes its own [start, end) range.
+ * See `ContentChangeEvent.affectedRanges` for the coordinates of each action.
+ * Pass `prevState` to account for clamping and line-ending normalization.
+ * APPLY_TABLE_CHANGES needs `nextState` and uses `prevState` to omit unchanged
+ * cell assignments. Returns [[0, 0]] when no range is available.
  */
 export function getAffectedRanges(
   action: DocumentAction,
@@ -899,6 +948,9 @@ export function getAffectedRanges(
         ([start, end]) => [safeByteOffset(start), safeByteOffset(Math.max(start, end))] as const,
       );
     }
+    case "APPLY_TABLE_CHANGES":
+      if (nextState === undefined) return [[byteOffset(0), byteOffset(0)]];
+      return tableAffectedRanges(action.changes, nextState, prevState);
     default:
       return [[byteOffset(0), byteOffset(0)]];
   }

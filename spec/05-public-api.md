@@ -22,8 +22,12 @@ Additional flat runtime exports:
 - `createChunkManager`
 - `createStreamingDocumentLoader`
 - `planFixedChunks`
-- `planRowAlignedChunks`, `encodeCell`, `decodeCell`, `CELL_DELIMITER`, `CELL_ESCAPE`, and `TableFormatError` (see [tables](12-tables.md))
+- `planRowAlignedChunks`, `exportTable`, `encodeCell`, `decodeCell`, `CELL_DELIMITER`, `CELL_ESCAPE`, and `TableFormatError` (see [tables](12-tables.md))
 - `createReconciliationScheduler`
+
+A store created with the `table` option also has a `table` property, whose functions edit rows, columns and cells (see [tables](12-tables.md#6-table-operations)).
+
+Table and chunk APIs accept plain numbers. Use `position.tableRowIndex`, `position.tableFileRowIndex`, `position.tableColumnIndex` and `position.chunkIndex` to validate nonnegative safe integers and let TypeScript catch swapped indices. Chunk indices must be less than `Number.MAX_SAFE_INTEGER` so the next chunk number also fits in a safe integer. `TableRowIndex` counts resident rows. `TableFileRowIndex` also counts unloaded rows. Table lookups and viewport results preserve these index types.
 
 Not present in current codebase:
 
@@ -51,14 +55,24 @@ Returns `ReconcilableDocumentStore` with:
 - `reconcileNow()` — reconcile and return `DocumentState<'eager'>`
 - `reconcileIfCurrent(snapshot)` — reconcile only if `snapshot` is still current, returning `DocumentState<'eager'> | null`
 - `getEagerSnapshot()` — return current state with eager line-index without incrementing revision
-- `whenReconciled()` — resolve with eager state after background reconciliation completes
+- `whenReconciled()` — resolve with an eager snapshot once the outermost transaction has closed and reconciliation is complete
 - `setViewport(startLine, endLine)`
 - `emergencyReset()`
 - `dispose()`
 
+Each `subscribe` call has its own place in notification order. Its unsubscribe function
+removes only that registration, even when several calls use the same listener.
+
+Close any open transaction before awaiting `whenReconciled()`. For synchronous reads
+of provisional edits, use `getEagerSnapshot()`. Disposal rejects pending requests.
+
+For JavaScript callers, passing `undefined` for an optional configuration field has the
+same effect as omitting it.
+
 Supported config fields (`DocumentStoreConfig`):
 
 - `content`
+- `table` — enables [table editing](12-tables.md#5-table-stores) with optional `maxColumns` and `validateOnLoad`
 - `logger` — optional diagnostics sink. Without a store logger, callback failures are reported through `console.error`. The store warns through it when `EVICT_CHUNKS`, which ChunkManager sends, discards undo or redo history, after the eviction commits. Outside a transaction it warns immediately. Inside a transaction it waits for the outermost commit. Rollback discards the warning. It also warns when it refuses a `LOAD_CHUNK`, `LOAD_CHUNKS` or `DECLARE_CHUNK_METADATA`, at once even inside a transaction. Without it, a refused action gives no warning, and the store gives the warning for an eviction a ChunkManager dispatched to that manager's `logger`, if it has one
 - `historyLimit` — maximum undo entries (default 1000). `0` records no history
 - `historyMaxBytes` — maximum estimated size of the undo history in bytes, none by default (see [history limits](03-loading-and-history.md#32-history-limits))
@@ -68,7 +82,7 @@ Supported config fields (`DocumentStoreConfig`):
 - `undoGroupTimeout`
 - `historyEvictionPolicy` — `'pin'` refuses to evict a chunk that history points inside, `'drop'` evicts it and discards those entries, and `'pin-bounded'` (default) refuses unless `EVICT_CHUNK` has `overLimit: true`, or `EVICT_CHUNKS` (which ChunkManager sends) finds nothing else brings it within its limit
 - `normalizeInsertedLineEndings` — coerce line endings on `INSERT`/`REPLACE` to match `lineEnding`
-- `totalFileSize` — pre-declared file size in bytes, and must be a non-negative safe integer. The lengths of a declared layout must add up to it
+- `totalFileSize` — pre-declared file size in bytes, and must be a non-negative safe integer. The lengths of a declared layout must add up to it. 0 means that the size is not known, except with `table`, where it is an empty file
 - `maxDirtyRanges` — dirty-range count threshold before a full line-index rebuild is triggered
 - `reconcileMode` — `'idle'` (default, uses `requestIdleCallback`) | `'sync'` (same-tick) | `'none'` (manual)
 - `scheduler` — custom `ReconciliationSchedulerFactory` (preferred) or pre-built
@@ -82,6 +96,10 @@ Wraps the base store and adds:
 - `removeEventListener(type, handler)`
 - `events` emitter handle, a `StoreEventEmitter` (see [3.2](#32-event-origin))
 
+Registering the same handler for the same event type twice gives one delivery.
+Either unsubscribe function removes that registration. After removal, registering
+the handler again gives it a new lifetime. Earlier unsubscribe functions have no effect.
+
 ### 2.3 `store.createDocumentStoreFromCheckpoint(checkpoint, config?, restoreOptions?)`
 
 Returns a `ReconcilableDocumentStore` whose state comes from a checkpoint. Throws
@@ -91,7 +109,7 @@ Returns a `ReconcilableDocumentStore` whose state comes from a checkpoint. Throw
 counterpart. Restoring emits no events.
 
 Config is `DocumentStoreRestoreConfig`, which accepts `logger`, either `reconcileMode` or
-`scheduler`, and `historyEvictionPolicy`. Set `historyEvictionPolicy` to override the checkpoint's policy. Version 1 checkpoints
+`scheduler`, `historyEvictionPolicy`, `historyMaxBytes` and `table`. The two history settings override those of the checkpoint. Pass `table` to edit the document [as a table](12-tables.md#51-checkpoints). Version 1 checkpoints
 default to `'pin-bounded'`. Restore reads other state settings from the checkpoint
 and throws if you pass them in the config.
 
@@ -121,10 +139,13 @@ eviction. Use `setActiveChunks` to keep a chunk loaded during a manager eviction
 
 Returns a `StreamingDocumentLoader` with:
 
-- `setViewport(startChunkIndex, endChunkIndex)` — load viewport chunks, pin/prefetch the configured surrounding window
+- `setViewport(startChunkIndex, endChunkIndex)` — load visible chunks and prefetch the surrounding window. Cancellation also resolves the promise with no value
+- `setViewportWithStatus(startChunkIndex, endChunkIndex)` — same operation, returning a `Promise<ViewportLoadStatus>`. A visible load failure rejects. The result is `"loaded"` when the visible chunks are resident at completion, `"superseded"` when a newer request took over, or `"disposed"` when the loader was disposed
 - `dispose()` — release loader resources
 
-Config (`StreamingDocumentLoaderConfig`): `prefetchWindowSize`, `chunkManagerConfig`.
+`StreamingDocumentLoaderConfig` accepts `prefetchWindowSize`, `chunkManagerConfig` and `columns`.
+Construction throws `RangeError` before starting the manager if byte lengths, line counts or
+the table's column count conflict with an existing declaration.
 
 ### 2.6 Flat `createReconciliationScheduler(mode, options)`
 
@@ -137,10 +158,11 @@ Modes: `'idle'`, `'sync'`, `'none'`.
 - `store.withTransaction(store, fn, options?)` — takes the options of `beginTransaction`
 - `store.applyEdits(store, edits)` — apply `{ start, end, text }` edits with one `APPLY_EDITS` action, as one undo entry, and return the new state. Offsets refer to the document before any edit. Throws `RangeError` and changes nothing when edits overlap, are out of order, or reach outside the document
 - `store.isDocumentStore(value)`
-- `store.dispatchValidated(store, value)`
+- `store.dispatchValidated(store, value)` — validate external actions and dispatch an immutable copy so subsequent changes to the input cannot affect events
 - `store.setValue(store, newContent, options?)`
+- [`store.saveText(store, write)`](#31-save-lifecycle) — write a complete plain-text snapshot and report whether the store is clean
 - `store.DocumentActions`
-- `store.serializeAction` / `store.deserializeAction`
+- `store.serializeAction` / `store.deserializeAction` — preserve explicit and omitted edit timestamps. For an omitted timestamp, history uses the revision before the edit
 - `store.unsafe.documentReducer`
 - `store.didEvict(prevState, nextState, chunkIndex)`
 - `store.unsafe.*` state factories, builders, and core mutation helpers
@@ -154,6 +176,7 @@ Import `createChunkManager`, `createStreamingDocumentLoader`, `planFixedChunks`,
 Supported event types:
 
 - `content-change`
+- `table-change`
 - `selection-change`
 - `history-change`
 - `history-drop`
@@ -163,9 +186,11 @@ Supported event types:
 
 Auto-emitted by `store.createDocumentStoreWithEvents`:
 
-- `content-change` (`INSERT/DELETE/REPLACE/APPLY_EDITS/APPLY_REMOTE`).
+- `content-change` (`INSERT/DELETE/REPLACE/APPLY_EDITS/APPLY_TABLE_CHANGES/APPLY_REMOTE`).
   `APPLY_EDITS` fires one event, whose `affectedRanges` holds the range of each
   edit's text after the change. An edit that only deletes has an empty range.
+- `table-change` fires in a store with `table` when an action changes the table (see
+  [tables](12-tables.md#64-events)).
 - `selection-change` fires when an action replaces the selection. This includes
   explicit selection changes and changes caused by edits, undo or redo, chunk
   loads, and chunk evictions. The event's `origin` names the action (see
@@ -174,26 +199,39 @@ Auto-emitted by `store.createDocumentStoreWithEvents`:
 - `history-drop` reports discarded entries in `undoDropped` and `redoDropped`.
   - Eviction emits it when the history policy discards entries.
   - `UNDO` and `REDO` emit it when the next entry fails to resolve. They discard that entry and the rest of its stack.
+  - In a store with `table`, `UNDO` and `REDO` also emit it for entries that have nothing left to revert. They discard those and apply the next one.
   - `APPLY_REMOTE` and `HISTORY_CLEAR` emit it when they clear a non-empty history.
   - An edit emits it when it takes history past `historyMaxBytes`. The counts then include the edit's own entry if that was discarded too.
-  - An edit emits it when `historyLimit` discards an entry recorded with `groupHistory`. Other entries `historyLimit` discards are not reported.
+  - An edit emits it when `historyLimit` discards a grouped entry. Other entries `historyLimit` discards are not reported.
   - `reason` is `'eviction'`, `'stale'`, `'remote'`, `'clear'`, `'byte-limit'`, or `'entry-limit'`.
-  - `grouped` tells whether a discarded entry was recorded with `groupHistory`, and `bytesDropped` is the estimated size of all of them.
+  - `grouped` tells whether any discarded entry was grouped by a transaction with `groupHistory`, `APPLY_EDITS` or `APPLY_TABLE_CHANGES`. A single `table.setCell` counts as grouped. Restored entries lose this flag. `bytesDropped` estimates the size of all discarded entries.
 - `attention-change` (create, delete, or content edits that rewrite stored points)
 - `save` (`MARK_SAVED`)
 - `dirty-change` (when dirty flag changes)
 
 ### 3.1 Save lifecycle
 
-Persist the document, then dispatch `MARK_SAVED` to report success. Reed performs no I/O.
+Use `store.saveText` for asynchronous plain-text saves. The writer must resolve only after persistence succeeds.
 
 ```ts
-import { store, scan } from "@kozmof/reed";
+import { store } from "@kozmof/reed";
 
-await writeFile(path, scan.getValue(doc.getSnapshot().pieceTable));
-doc.dispatch(store.DocumentActions.markSaved());
+const clean = await store.saveText(doc, (text) => writeFile(path, text));
+if (!clean) showUnsavedChanges();
 ```
 
+`saveText` captures the piece table and writes its UTF-8 text, including any leading byte order mark.
+It rejects before writing if a chunked document has no complete declared layout or lacks any chunk.
+Line counts alone cannot establish completeness. `scan.getValue` and `scan.getValueStream` read only resident text.
+The helper also rejects malformed UTF-8, table stores, open transactions and overlapping saves on the same store.
+Use `exportTable` with a chunk loader for partially loaded CSV or TSV files.
+
+A writer failure rejects without changing save metadata. If the piece table changed or a transaction
+is open when the write finishes, the helper returns `false` without reporting a save.
+This includes changes in chunk residency or compaction. Selection and line index updates alone
+do not invalidate the write. Otherwise it dispatches `MARK_SAVED` and returns whether the store is clean.
+
+Low-level callers of `MARK_SAVED` must ensure the saved content is still current before dispatch.
 `MARK_SAVED` clears `metadata.isDirty` and stamps `metadata.lastSaved`.
 `DocumentActions.markSaved()` captures the current time when it creates the
 action.
@@ -226,7 +264,7 @@ from one action share the same frozen origin object.
 - `id` — identifies the action within its store. An action delivered later has
   a larger id. An action that emits no events still uses one, so ids skip
   values. Use them to correlate events, not to count actions.
-- `action` — the action whose commit produced the event, payload included.
+- `action` — the action whose commit produced the event, payload included. Event stores snapshot caller-owned text, remote and table edits before committing them. Actions from Reed's edit factories are already immutable and keep their identity.
 - `types` — every event type the action emits, in delivery order.
 - `transactionId` — the id of the outermost transaction open when the action
   was dispatched, or `null` when none was open. Nested transactions share the
@@ -236,11 +274,13 @@ An action delivers its events in this order. Each fires only when the action
 causes it.
 
 1. `content-change`
-2. `selection-change`
-3. `history-change` or `history-drop`
-4. `attention-change`
-5. `save`
-6. `dirty-change`
+2. `table-change`
+3. `selection-change`
+4. `history-drop`
+5. `history-change`
+6. `attention-change`
+7. `save`
+8. `dirty-change`
 
 The store fixes `types` before it delivers the first event. A handler can
 therefore check for events that arrive after its own, such as the
@@ -269,10 +309,12 @@ doc.addEventListener("selection-change", (e) => {
 });
 ```
 
-Check `origin.types` for what else the action did. Only `INSERT`, `DELETE`,
-`REPLACE`, `APPLY_EDITS`, and `APPLY_REMOTE` list `content-change`. An `UNDO` or `REDO` that
+Check `origin.types` for what else the action did. `INSERT`, `DELETE`,
+`REPLACE`, `APPLY_EDITS`, and `APPLY_REMOTE` list `content-change`, as does
+`APPLY_TABLE_CHANGES` when it changes loaded text. An `UNDO` or `REDO` that
 applies an entry changes the text but lists `history-change` instead. One whose
-entry no longer replays lists `history-drop`.
+entry no longer replays lists `history-drop`. In a store with `table`, one that
+passes over entries on the way to the one it applies lists both.
 
 Semantics:
 
@@ -295,9 +337,9 @@ Semantics:
   holds the caller's chunk bytes, and the document stores its own copy. An
   event from `APPLY_REMOTE` holds the change set. When you keep events for a
   long time, copy out what you need, such as `origin.action.type`.
-- `origin.action` is the object passed to `dispatch`, not a copy. Actions from
-  `DocumentActions` are frozen. Do not change an action you built yourself
-  after dispatching it, or events that hold it report the change.
+- For actions other than text, table and remote edits, direct `dispatch` retains
+  the submitted object as `origin.action`. Keep these actions and their payloads
+  immutable or use `store.dispatchValidated` to validate and freeze a copy.
 - A `DocumentStoreWithEvents` types each event as `StoreEvent`, so `origin`
   is required. This applies to `addEventListener` and to the store's `events`
   emitter. That emitter is a `StoreEventEmitter`, and its `emit` takes only
@@ -390,8 +432,18 @@ Choose the helper for the state you own.
 - `store.setValue(doc, newContent, options?)` updates a live store with notifications, events, and transaction rollback.
 - `diff.setValue(state, newContent, options?)` returns a detached state.
 - Both helpers default to one changed range. Pass `{ strategy: "diff" }` for finer edit ranges.
+- `diff.setValueAuto` is an alias of `diff.setValue`.
+- Both strategies preserve a leading file byte order mark when replacing the decoded value.
+  A U+FEFF at the start of a later chunk remains ordinary text when earlier chunks are missing.
+- The diff strategy accounts for the byte lengths of normalized inserts.
+  On malformed UTF-8 it computes one replacement against the original bytes.
+- When the store normalizes inserted line endings, both strategies keep CRLF pairs together in
+  replacement text. Pass a full `DocumentState` to `diff.computeSetValueActionsFromState` or
+  `diff.computeSetValueActionsFromStateWithDiff` to enable this behavior. Passing a
+  `PieceTableState` assumes the store keeps inserted line endings unchanged.
 
 ## 6. Breaking Changes
 
+- 7.0.0: see the [7.0.0 upgrade guide](../docs/breaking-changes/7.0.0.md).
 - 6.0.0: see the [6.0.0 upgrade guide](../docs/breaking-changes/6.0.0.md).
 - 5.0.0: see the [5.0.0 upgrade guide](../docs/breaking-changes/5.0.0.md).

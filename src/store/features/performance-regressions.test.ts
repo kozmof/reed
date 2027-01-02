@@ -23,6 +23,31 @@ import {
 
 afterEach(() => vi.restoreAllMocks());
 
+it("extends partial declarations without iterating earlier metadata or line counts", () => {
+  let state = createInitialState({ chunked: true, totalFileSize: 512 });
+  const declare = (chunkIndex: number) => {
+    state = documentReducer(
+      state,
+      DocumentActions.declareChunkMetadata([{ chunkIndex, byteLength: 1, lineCount: 1 }]),
+    );
+  };
+  for (let i = 0; i < 256; i++) declare(i);
+  const before = state;
+  const view: ReadonlyMap<number, unknown> = Object.getPrototypeOf(state.pieceTable.chunkMetadata);
+  const iteration = vi.spyOn(view, Symbol.iterator);
+  const values = vi.spyOn(view, "values");
+  const lookups = vi.spyOn(view, "get");
+  for (let i = 256; i < 511; i++) declare(i);
+  expect(iteration).not.toHaveBeenCalled();
+  expect(values).not.toHaveBeenCalled();
+  expect(lookups.mock.calls.length).toBeLessThan(10 * 255);
+  declare(511);
+  expect(before.pieceTable.chunkMetadata.size).toBe(256);
+  expect(before.lineIndex.unloadedLineCountsByChunk.size).toBe(256);
+  expect(state.lineIndex.unloadedLineCount).toBe(512);
+  expect(state.pieceTable.chunkOffsets?.at(-1)).toBe(512);
+});
+
 function nodes(root: LineIndexNode | null, result = new Set<LineIndexNode>()): Set<LineIndexNode> {
   if (root) {
     result.add(root);

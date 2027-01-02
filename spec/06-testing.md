@@ -38,6 +38,7 @@ Functional suites (`pnpm test`):
 - `src/store/core/piece-table.test.ts`: piece-table operations and buffer behavior
 - `src/store/core/line-index.test.ts`: line-index operations and lookups
 - `src/store/features/reconciliation-scheduler.test.ts`: scheduler mode, cancel, and idle reschedule behavior
+- `src/store/features/maintenance-slices.test.ts`: idle work, transaction boundaries, rollback, and disposal of pending reconciliation requests
 - `src/store/features/store.logic.test.ts`: reducer invariants, action validation, store logic
 - `src/store/features/store.usecase.test.ts`: end-to-end workflows and randomized reconciliation checks
 - `src/store/features/chunk-manager.test.ts`: ChunkManager load/evict/LRU/pin behavior
@@ -46,6 +47,12 @@ Functional suites (`pnpm test`):
 - `src/store/features/declared-layout.test.ts`: declared chunk layouts, their checkpoints, `planFixedChunks`, and the byte limit on loaded chunks
 - `src/store/core/cell-format.test.ts`: how cell values are written and read back
 - `src/store/core/cell-index.test.ts`: reading rows and cells, checked against splitting the text
+- `src/store/features/table-changes.test.ts`: row, column and cell operations with undo, compared at random with a table that is always loaded. Set `TABLE_FUZZ_RUNS` to run more seeds
+- `src/store/features/table-events.test.ts`: the events of a table store, and that a layer of values that refer to cells stays right when it follows them
+- `src/store/features/table-checkpoint.test.ts`: checkpoints of tables, opening them with and without `table`, and payloads changed by hand or at random
+- `src/store/features/table-export.test.ts`: CSV and TSV output, compared at random with what `planRowAlignedChunks` reads back
+- `src/store/features/table-rules.test.ts`: which edits and chunks a table store accepts, and typing next to missing chunks
+- `src/store/features/table-model.test.ts`: the undo rules for tables, on a model with random edits, loads and evictions. Set `TABLE_FUZZ_RUNS` to run more
 - `src/store/features/row-plan.test.ts`: reading CSV and TSV into row-aligned chunks, checked against a naive reader
 - `src/store/core/file-lines.test.ts`: conversion between resident and file lines, checked against the rebuilt file
 - `src/store/features/chunk-stress.test.ts`: seeded randomized high-scale streaming stress (load/evict/reload consistency)
@@ -54,7 +61,7 @@ Functional suites (`pnpm test`):
 - `src/store/features/model-based.test.ts`: seeded edit sequences checked against a string model, including mid-sequence checkpoint restore
 - `src/store/core/piece-table-rb.test.ts`: red-black contract of the persistent piece tree — minimal deletion reproducers, deletion shapes, and the height bound
 - `src/store/features/complexity.test.ts`: deterministic complexity gates asserting piece-tree and line-index height against `2*log2(n+1)`
-- `src/index.test.ts`: public entry point namespace wiring
+- `src/index.test.ts`: public entry point namespace wiring and line-ending normalization for both replacement strategies
 
 Performance suite (`pnpm test:perf`):
 

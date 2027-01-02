@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from "vitest";
 import { query } from "../../api/query.js";
-import type { DocumentState } from "../../types/state.js";
+import type { DocumentState, DocumentStoreConfig } from "../../types/state.js";
 import { byteOffset } from "../../types/branded.js";
 import { DocumentActions } from "../features/actions.js";
 import { createDocumentStore } from "../features/store.js";
@@ -16,8 +16,9 @@ import { getValue } from "./piece-table.js";
 const encode = (text: string) => new TextEncoder().encode(text);
 const breaksIn = (text: string) => text.split("\n").length - 1;
 
-function layoutStore(chunks: readonly string[]) {
+function layoutStore(chunks: readonly string[], config: Pick<DocumentStoreConfig, "table"> = {}) {
   const store = createDocumentStore({
+    ...config,
     chunked: true,
     totalFileSize: chunks.reduce((sum, chunk) => sum + chunk.length, 0),
     reconcileMode: "none",
@@ -29,6 +30,7 @@ function layoutStore(chunks: readonly string[]) {
         byteLength: text.length,
         lineCount: breaksIn(text),
       })),
+      config.table && 1,
     ),
   );
   return {
@@ -85,7 +87,9 @@ function checkAgainstWholeFile(state: DocumentState, chunks: readonly string[]):
     const gapInside = to - from !== end - start;
     const closed =
       (end > start && resident[end - 1] === "\n") || to === (inFile[end] ?? file.length);
-    const complete = !gapBefore && !gapInside && closed;
+    // Every chunk of a table holds whole rows.
+    const isRow = state.table !== undefined && end > start;
+    const complete = isRow || (!gapBefore && !gapInside && closed);
     const startLine = fileLineAt(from);
     const endLine = end > start ? fileLineAt(to - 1) : startLine;
     expect(query.toFileLine(state, line)).toEqual({ startLine, endLine, complete });
@@ -177,6 +181,24 @@ describe("file-wide lines", () => {
       expect(query.toFileLine(state, line)).toBeNull();
       expect(query.toResidentLine(state, line)).toBeNull();
     }
+    store.dispose();
+  });
+
+  it("tells rows of a table from the empty line after them", () => {
+    const chunks = ["a\nb\n", "c\nd\n", "e\n"];
+    const { store, load } = layoutStore(chunks, { table: {} });
+    const rowsLoaded = () =>
+      [0, 1, 2, 3, 4].map((row) => query.toResidentLine(store.getSnapshot(), row)?.line);
+    expect(query.toResidentLine(store.getSnapshot(), 0)).toBeNull();
+    checkAgainstWholeFile(load(0), chunks);
+    expect(rowsLoaded()).toEqual([0, 1, undefined, undefined, undefined]);
+    checkAgainstWholeFile(load(2), chunks);
+    expect(rowsLoaded()).toEqual([0, 1, undefined, undefined, 2]);
+    expect(query.toFileLine(store.getSnapshot(), 2)?.complete).toBe(true);
+    checkAgainstWholeFile(load(1), chunks);
+    store.dispatch(DocumentActions.evictChunk(2));
+    checkAgainstWholeFile(store.getSnapshot(), chunks);
+    expect(rowsLoaded()).toEqual([0, 1, 2, 3, undefined]);
     store.dispose();
   });
 

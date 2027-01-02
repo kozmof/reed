@@ -20,12 +20,14 @@ Implemented utilities:
 
 ### 2.1 Viewport range
 
-- `getVisibleLineRange` maps scroll pixels to `[startLine, endLine]`.
+- `getVisibleLineRange` returns inclusive line numbers. It includes partially visible lines and excludes a line that starts exactly at the bottom of the viewport. An empty or nonfinite viewport height gives `[0, -1]` before any overscan.
 - Default overscan is `5` lines.
 
 ### 2.2 Visible lines
 
 - By default, `getVisibleLines` resolves resident line ranges, then reads the contiguous viewport text once.
+- `getVisibleLines` and `getVisibleCells` require safe integers for the starting line and visible line count. Invalid bounds or a nonpositive count return no lines, even with overscan. A negative starting line clips the window at line zero.
+- `getVisibleLines` requires a nonnegative safe integer for overscan. `getVisibleCells` requires a safe integer for the starting column and a nonnegative safe integer for the column count. Invalid values return an empty viewport.
 - Optional `startColumn` and `maxColumns` select a horizontal window in UTF-16 units. Both boundaries snap forward past a split surrogate pair. Returned lines keep full-line offsets and newline metadata, with `contentStartColumn` and `isTruncated` describing the selected content.
 - Long-line conversions decode at most 4096 bytes per read and cache sparse byte/character checkpoints per immutable piece-table snapshot. A first lookup far into a line scans its prefix. Later nearby lookups reuse that work.
 - Returned lines include offsets and `hasNewline` metadata.
@@ -45,6 +47,8 @@ Implemented utilities:
 - A byte position inside a UTF-8 sequence returns `null` for position lookup or throws `RangeError` for selection conversion.
 - In the other direction, a column inside a code point resolves to the end of that character, so `lineColumnToPosition` always returns a code-point boundary. Apply a separate backward snap if the caret should sit before that character.
 - Character and byte selection conversion handles UTF-8 and UTF-16 differences through helper conversions.
+- Chunked reads count a replacement character by the original bytes the decoder consumed. A horizontal window can display individual replacement characters within a malformed run. Caret and selection offsets advance past stray continuation bytes so edits can use the returned positions.
+- A cached block ends at a safe decoder split, including inside long malformed runs. An edit preserves the cached prefix up to the edit. Chunk loads and evictions start a fresh cache for the new piece table. Undo and redo use the same boundary rules when they restore a selection.
 
 ## 3. Complexity Model in Code
 

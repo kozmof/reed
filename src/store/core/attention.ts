@@ -21,6 +21,8 @@ import { IntervalIndex, type Interval } from "./interval-index.js";
  */
 
 import { PersistentMap } from "./persistent-map.js";
+import { partitionPoint } from "./binary-search.js";
+import { pieceKey } from "./chunk-anchor.js";
 import { resolvePieceIdentity } from "./piece-identity-index.js";
 
 import type { PieceNode, PieceTableState } from "../../types/state.js";
@@ -748,6 +750,158 @@ export function migrateDelete(
   const migrated =
     next === null ? state : updateAttentionState(state, next, state.nextID, candidates);
   return $proveCtx($beginCost("O(n log n)"), migrated);
+}
+
+/** The ends of an attention, for a caller that places them itself. A null end is left alone. */
+export interface AttentionEnds {
+  readonly id: AttentionID;
+  readonly start: number | null;
+  readonly end: number | null;
+  /**
+   * Placement keys of the pieces that the ends are on. Where chunks are missing, they
+   * tell which of those are before an end. A null end has key 0, which means nothing.
+   */
+  readonly startKey: number;
+  readonly endKey: number;
+}
+
+/**
+ * The ends of attentions on pieces that `ranges` overlap or touch, with their offsets.
+ * An edit of those ranges keeps every other piece as it is, and the ends on it.
+ *
+ * `ranges` are in ascending order and do not overlap. Visits only the subtrees that a
+ * range touches, so k ranges in m pieces cost O(k log(m/k + 1) log k), plus the
+ * attentions found.
+ */
+export function attentionEndsTouched(
+  state: AttentionLayerState,
+  root: PieceNode | null,
+  ranges: readonly { readonly start: number; readonly end: number }[],
+): readonly AttentionEnds[] {
+  if (state.attentions.size === 0) return [];
+  const idsByPiece = buildAttentionIDsByPiece(state);
+  const pieces = new Map<PieceID, PieceOffsetEntry & { readonly key: number }>();
+  const ids = new Set<AttentionID>();
+  /** The first of the ranges [from, to) that ends at or after `offset`. */
+  const reaching = (offset: number, from: number, to: number) =>
+    from + partitionPoint(to - from, (i) => ranges[from + i]!.end < offset);
+  /** Where those of the ranges [from, to) stop that start at or before `offset`. */
+  const starting = (offset: number, from: number, to: number) =>
+    from + partitionPoint(to - from, (i) => ranges[from + i]!.start <= offset);
+  // Ranges [from, to) are those that touch the subtree at `base`.
+  function visit(node: PieceNode | null, base: number, from: number, to: number): void {
+    if (node === null || from >= to) return;
+    const offset = base + (node.left?.subtreeLength ?? 0);
+    const end = offset + node.length;
+    visit(node.left, base, from, starting(offset, from, to));
+    const found = idsByPiece.get(node.id);
+    if (found !== undefined && reaching(offset, from, to) < starting(end, from, to)) {
+      pieces.set(node.id, { offset, length: node.length, key: pieceKey(node) });
+      for (const id of found.keys()) ids.add(id);
+    }
+    visit(node.right, end, reaching(end, from, to), to);
+  }
+  visit(root, 0, 0, ranges.length);
+  return Array.from(ids, (id) => {
+    const { start, end } = state.attentions.get(id)!;
+    return {
+      id,
+      start: resolvePointWithIndex(pieces, start),
+      end: resolvePointWithIndex(pieces, end),
+      startKey: pieces.get(start.pieceID)?.key ?? 0,
+      endKey: pieces.get(end.pieceID)?.key ?? 0,
+    };
+  });
+}
+
+/**
+ * Placement key of the piece that `point` is on when it resolves to `offset`, or null
+ * when it does not. O(log n), without an identity index.
+ */
+export function keyOfPointAt(
+  root: PieceNode | null,
+  point: AttentionPoint,
+  offset: number | null,
+): number | null {
+  if (offset === null) return null;
+  // The point is on the piece that starts at the offset or on the one before it.
+  for (const position of [offset, offset - 1]) {
+    const location = position < 0 ? null : findPieceAtPosition(root, byteOffset(position));
+    if (
+      location !== null &&
+      location.node.id === point.pieceID &&
+      location.pieceStartOffset + point.boundary === offset
+    ) {
+      return pieceKey(location.node);
+    }
+  }
+  return null;
+}
+
+const isPointAt = (root: PieceNode, point: AttentionPoint, offset: number): boolean =>
+  keyOfPointAt(root, point, offset) !== null;
+
+/** Where the ends of an attention go, and whether each stays with the text after it. */
+export interface PlacedEnds extends AttentionEnds {
+  readonly startFollows: boolean;
+  readonly endFollows: boolean;
+  /** Whether a chunk is missing at each end, so that its side has to be the right one. */
+  readonly startAtGap: boolean;
+  readonly endAtGap: boolean;
+  /** Whether a chunk is missing between ends at one offset. It goes between them. */
+  readonly holdsGap: boolean;
+}
+
+/**
+ * Put ends of attentions at the offsets in `placed`. An end that is there already
+ * keeps its point, unless that is on the wrong side of a missing chunk. Another one stays with the text before the offset unless `placed`
+ * says that it follows, so that text which comes in there later goes after it.
+ *
+ * Ends that meet get one point, also when only one of them is in `placed`, unless they
+ * hold a gap. Text or a chunk that comes in between two points at one offset could put
+ * the end before the start.
+ */
+export function placeAttentionEnds(
+  state: AttentionLayerState,
+  root: PieceNode | null,
+  placed: readonly PlacedEnds[],
+): AttentionLayerState {
+  if (root === null) return state;
+  const place = (
+    point: AttentionPoint,
+    offset: number | null,
+    follows: boolean,
+    atGap: boolean,
+  ) => {
+    if (offset === null) return point;
+    // A chunk goes between pieces, so a point next to it is at the start or end of one.
+    const isOnSide = !atGap || (point.boundary === 0) === follows;
+    if (isOnSide && isPointAt(root, point, offset)) return point;
+    if (follows || offset === 0) return createPoint(root, byteOffset(offset))!;
+    const { node, pieceStartOffset } = findPieceAtPosition(root, byteOffset(offset - 1))!;
+    return freezeAttentionPoint({ pieceID: node.id, boundary: offset - pieceStartOffset });
+  };
+  let next = persistentAttentions(state);
+  const moved: AttentionID[] = [];
+  for (const ends of placed) {
+    const attention = state.attentions.get(ends.id)!;
+    let start = place(attention.start, ends.start, ends.startFollows, ends.startAtGap);
+    let end = place(attention.end, ends.end, ends.endFollows, ends.endAtGap);
+    const at = ends.start ?? ends.end;
+    if (
+      at !== null &&
+      !ends.holdsGap &&
+      start.pieceID !== end.pieceID &&
+      isPointAt(root, start, at) &&
+      isPointAt(root, end, at)
+    ) {
+      start = end = createPoint(root, byteOffset(at))!;
+    }
+    if (start === attention.start && end === attention.end) continue;
+    next = next.with(ends.id, Object.freeze({ ...attention, start, end }));
+    moved.push(ends.id);
+  }
+  return moved.length === 0 ? state : updateAttentionState(state, next, state.nextID, moved);
 }
 
 /**

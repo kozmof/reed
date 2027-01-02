@@ -20,13 +20,16 @@ import type {
 } from "../../types/state.js";
 import { pstackPop, pstackPush, pstackSize, pstackTrimToSize } from "../../types/state.js";
 import { withState } from "../core/state.js";
-import { anchorSelection } from "./history-anchor.js";
+import { utf8ByteLength } from "../core/encoding.js";
 import {
   discardedGroup,
   forEachHistoryChange,
   insertedLength,
   removedLength,
 } from "./history-entry.js";
+
+import { extendEntrySummary, withoutTextChanges } from "./history-anchor.js";
+import { recordSelection } from "./table-selection.js";
 
 type UndoStack = HistoryState["undoStack"];
 
@@ -42,6 +45,10 @@ type UndoStack = HistoryState["undoStack"];
  */
 export const HISTORY_CHANGE_OVERHEAD = 72;
 export const HISTORY_ENTRY_OVERHEAD = 570;
+/** Bytes counted for a replaced cell besides its values: the names of its row and column. */
+export const HISTORY_CELL_OVERHEAD = 256;
+/** Estimated bytes for a frozen pair of numbers and its slot in keyDeltas. */
+const KEY_DELTA_BYTES = 64;
 
 const entrySizes = new WeakMap<HistoryEntry, number>();
 // Stack nodes are shared between successive stacks, so a push measures only
@@ -49,6 +56,12 @@ const entrySizes = new WeakMap<HistoryEntry, number>();
 const stackSizes = new WeakMap<NonNullable<UndoStack>, number>();
 
 function changeSize(change: HistoryChange): number {
+  if (change.type === "operation") {
+    return HISTORY_CHANGE_OVERHEAD + change.keptBytes + KEY_DELTA_BYTES * change.keyDeltas.length;
+  }
+  if (change.type === "cell-set") {
+    return HISTORY_CELL_OVERHEAD + utf8ByteLength(change.before) + utf8ByteLength(change.after);
+  }
   return HISTORY_CHANGE_OVERHEAD + insertedLength(change, 1) + removedLength(change, 1);
 }
 
@@ -105,12 +118,13 @@ function newestWithin(stack: UndoStack, maxBytes: number): number {
 /**
  * Why history entries were discarded:
  * - `"eviction"`: they pointed into a chunk that was evicted.
- * - `"stale"`: UNDO or REDO met an entry that no longer replays.
+ * - `"stale"`: UNDO or REDO met an entry that no longer replays, or that has nothing
+ *   left to revert in a table.
  * - `"remote"`: APPLY_REMOTE cleared history.
  * - `"clear"`: HISTORY_CLEAR cleared it.
  * - `"byte-limit"`: history exceeded `historyMaxBytes`.
  * - `"entry-limit"`: history exceeded `historyLimit`. Reported only when a
- *   discarded entry was recorded with `groupHistory`.
+ *   discarded entry was grouped (see `HistoryEntry.grouped`).
  */
 export type HistoryDropReason =
   | "eviction"
@@ -125,7 +139,7 @@ export interface HistoryLoss {
   readonly undo: number;
   readonly redo: number;
   readonly reason: HistoryDropReason;
-  /** Whether any of them was recorded with `groupHistory`. */
+  /** Whether any discarded entry had `HistoryEntry.grouped` set. */
   readonly grouped: boolean;
   /** Their estimated size, as `historyMaxBytes` counts it. */
   readonly bytes: number;
@@ -165,15 +179,33 @@ export function describeHistoryLoss(
   reason: HistoryDropReason,
 ): HistoryLoss | null {
   if (undo <= 0 && redo <= 0) return null;
-  let grouped = false;
-  let bytes = 0;
-  const count = (entry: HistoryEntry) => {
-    grouped ||= entry.grouped === true;
-    bytes += historyEntrySize(entry);
-  };
-  visitOldest(from.undoStack, undo, count);
-  visitOldest(from.redoStack, redo, count);
-  return { undo: Math.max(0, undo), redo: Math.max(0, redo), reason, grouped, bytes };
+  const entries: HistoryEntry[] = [];
+  visitOldest(from.undoStack, undo, (entry) => entries.push(entry));
+  visitOldest(from.redoStack, redo, (entry) => entries.push(entry));
+  return lossOf(entries, Math.max(0, undo), Math.max(0, redo), reason);
+}
+
+const lossOf = (
+  entries: readonly HistoryEntry[],
+  undo: number,
+  redo: number,
+  reason: HistoryDropReason,
+): HistoryLoss => ({
+  undo,
+  redo,
+  reason,
+  grouped: entries.some((entry) => entry.grouped === true),
+  bytes: entries.reduce((sum, entry) => sum + historyEntrySize(entry), 0),
+});
+
+/** Describe the entries UNDO or REDO passed over on its way to one it applied. */
+export function describePassedOver(
+  entries: readonly HistoryEntry[],
+  type: "UNDO" | "REDO",
+): HistoryLoss | null {
+  if (entries.length === 0) return null;
+  const [undo, redo] = type === "UNDO" ? [entries.length, 0] : [0, entries.length];
+  return lossOf(entries, undo, redo, "stale");
 }
 
 // What the history limits discarded to produce a history state, when that is
@@ -250,7 +282,7 @@ export function openHistoryGroup(state: DocumentState, depth: number): DocumentS
   const group: HistoryGroup = Object.freeze({
     depth,
     changes: null,
-    selectionBefore: anchorSelection(state.pieceTable, state.selection),
+    selectionBefore: recordSelection(state, state.selection),
     discarded: false,
   });
   const opened = withState(state, { history: Object.freeze({ ...state.history, group }) });
@@ -285,6 +317,7 @@ export function endGroupEntry(history: HistoryState): HistoryState {
     grouped: true,
   });
   if (history.maxBytes !== undefined) extendEntrySize(entry, open, []);
+  extendEntrySummary(entry, open, []);
   return Object.freeze({
     ...history,
     undoStack: pstackPush(older, entry),
@@ -300,4 +333,26 @@ export function clearHistory(history: HistoryState): HistoryState {
       ? { ...history, undoStack: null, redoStack: null }
       : { ...history, undoStack: null, redoStack: null, group: freshGroup(group) },
   );
+}
+
+/**
+ * `history` without its text changes, whose positions no longer hold. The changes of
+ * a table stay, and so do the entries that hold any. An open group starts a new
+ * entry. `limitLossOf` tells what was discarded.
+ */
+export function clearTextHistory(history: HistoryState): HistoryState {
+  const ended = endGroupEntry(history);
+  let grouped = false;
+  let bytes = 0;
+  const discard = (entry: HistoryEntry) => {
+    grouped ||= entry.grouped === true;
+    bytes += historyEntrySize(entry);
+  };
+  const undoStack = withoutTextChanges(ended.undoStack, discard);
+  const redoStack = withoutTextChanges(ended.redoStack, discard);
+  const next = Object.freeze({ ...ended, undoStack, redoStack });
+  const undo = pstackSize(ended.undoStack) - pstackSize(undoStack);
+  const redo = pstackSize(ended.redoStack) - pstackSize(redoStack);
+  if (undo + redo > 0) limitLosses.set(next, { undo, redo, reason: "remote", grouped, bytes });
+  return next;
 }

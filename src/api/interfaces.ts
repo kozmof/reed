@@ -29,7 +29,15 @@ import type {
   PieceTableState,
   PieceNode,
 } from "../types/state.js";
-import type { ByteOffset, ByteLength, CharOffset, AttentionID } from "../types/branded.js";
+import type {
+  ByteOffset,
+  ByteLength,
+  CharOffset,
+  AttentionID,
+  TableRowIndex,
+  TableFileRowIndex,
+  TableColumnIndex,
+} from "../types/branded.js";
 import type { LineLocation } from "../store/core/line-index.js";
 import type {
   PieceLocation,
@@ -63,6 +71,13 @@ import type {
   LineHeightConfig,
 } from "../store/features/rendering.js";
 import type { FileLineRange, ResidentLine } from "../store/core/file-lines.js";
+import type {
+  ColumnLocation,
+  ColumnRef,
+  OperationTargets,
+  RowLocation,
+  RowRef,
+} from "../types/table.js";
 
 export type { FileLineRange, ResidentLine };
 
@@ -145,15 +160,21 @@ export interface QueryApi {
   getLineCount(state: DocumentState): number;
   toFileLine(state: DocumentState, residentLine: number): FileLineRange | null;
   toResidentLine(state: DocumentState, fileLine: number): ResidentLine | null;
+  getRowRef(state: DocumentState, row: TableRowIndex): RowRef | null;
+  getColumnRef(state: DocumentState, col: TableColumnIndex): ColumnRef | null;
+  getRowRefAtFileRow(state: DocumentState, fileRow: TableFileRowIndex): RowRef | null;
+  findRow(state: DocumentState, ref: RowRef): RowLocation | null;
+  findColumn(state: DocumentState, ref: ColumnRef): ColumnLocation | null;
+  getOperationTargets(state: DocumentState, id: string): OperationTargets | null;
   getRowCount(state: DocumentState): RowCount;
   getColumnCount(state: DocumentState): number;
-  getCellCount(state: DocumentState, row: number): CellCount | null;
-  getCellRange(state: DocumentState, row: number, col: number): CellRange | null;
+  getCellCount(state: DocumentState, row: TableRowIndex): CellCount | null;
+  getCellRange(state: DocumentState, row: TableRowIndex, col: TableColumnIndex): CellRange | null;
   findCellAtPosition(state: DocumentState, position: ByteOffset): CellLocation | null;
   getCellText(
     state: DocumentState,
-    row: number,
-    col: number,
+    row: TableRowIndex,
+    col: TableColumnIndex,
     options?: CellTextOptions,
   ): string | null;
   getCharStartOffset(state: DocumentState, lineNumber: number): CharOffset;
@@ -174,7 +195,9 @@ export interface QueryApi {
  * See the `@complexity` tags on `scan` for its O(n) operations.
  */
 export interface ScanApi {
+  /** Read resident text only. Use store.saveText for a complete plain-text save. */
   getValue(state: PieceTableState): string;
+  /** Stream resident text only. Missing chunks are skipped. */
   getValueStream(
     state: PieceTableState,
     options?: StreamOptions,

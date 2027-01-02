@@ -31,7 +31,8 @@ unresolved line offsets or pending reconciliation work.
 ### 2.1 What is captured
 
 Everything in `DocumentState`, which is `revision`, `selectionRevision`, `pieceTable`,
-`lineIndex`, `selection`, `history`, `metadata`, and `attention`.
+`lineIndex`, `selection`, `history`, `metadata`, and `attention`. The state of a [table
+store](12-tables.md) also has `table`.
 
 ### 2.2 What is not captured
 
@@ -62,8 +63,8 @@ Version 3 stores `chunked` in place of `chunkSize`, adds `history.maxBytes`, and
 - `UNDO` and `REDO` never apply a change that does not replay by that rule. They drop the entry and the rest of its stack, leave the document unchanged, and emit `history-drop` (see [the public API](05-public-api.md)). A stack restored from version 2 or later replays in full, so this only happens after later loads, evictions, or edits. During version 1 migration, replay keeps the newest valid entries on each stack. It drops the first entry that fails and every older entry.
 - A history selection range is `[anchor, head]` or `[anchor, head, anchorAfterChunk, headAfterChunk]`.
 - A live selection range is `[anchor, head]` byte offsets, or `[anchor, head, anchorAfterChunk, headAfterChunk]` when it stores a placement key (see `SelectionRange.anchorAfterChunk`). `null` stands for a key the range does not store. Every action that changes the document moves the selection with it, so a captured key fits its offset. Restore ignores a key that does not fit, as the live selection does.
-- `history.limit` is a non-negative integer. Reed 6.1 and earlier reject a checkpoint whose limit is `0`.
-- No field records a [declared layout](03-loading-and-history.md#13-chunk-lengths). Restore sets one when `chunkMetadata` covers every chunk from 0 and its lengths add up to `totalFileSize`.
+- `history.limit` is a non-negative integer. Reed 6 and earlier reject a checkpoint whose limit is `0`.
+- No field records a [declared layout](03-loading-and-history.md#13-chunk-lengths). Restore sets one when `chunkMetadata` covers every chunk from 0 and its lengths add up to `totalFileSize`. A table with a `totalFileSize` of 0 has a layout without chunks.
 - Restore checks each chunk's length by the rule `LOAD_CHUNK` applies, so every chunk that loads also restores.
 - `history.maxBytes` is the store's `historyMaxBytes`, omitted when there is none.
 - `history.evictionPolicy` is `'pin'`, `'drop'` or `'pin-bounded'`. Restore treats a missing value as `'pin-bounded'`, the default.
@@ -123,7 +124,33 @@ Byte buffers are base64. Both trees are stored as flat in-order lists. The follo
 }
 ```
 
-### 3.1 Trees are flat, and rebuilt
+### 3.1 Tables
+
+A checkpoint of a table store has a `table` section with every row and column that operations touched, hidden ones included.
+
+- `fileColumns` — columns of the file, or `null` before its chunks are declared
+- `operations` — `[id, reverted]` for each row or column operation
+- `columns` — `[ref, value, deletedBy]` for each column, in order
+- `blocks` — the rows of the blocks that operations changed, as `[first, count, deletedBy]`
+- `hidden` — edited values of rows and columns that are hidden
+- `chunkColumns` — the columns in the text of each loaded chunk that was rewritten
+
+A chunk is saved with the bytes of the file, and restore rewrites it for the columns in `chunkColumns`. What an operation inserted or deleted follows from the rows and columns that name it, so it is not stored twice.
+
+History has two more kinds of change. `["o", id, keyDeltas, keptBytes]` is a row or column operation, and `["c", row, column, before, after, keyDeltas]` is a replaced cell. A history selection of a table is `{ cells, primaryIndex }`, where each end is `[row, column, offset]` or `null` for the end of the text.
+
+Restore checks that
+
+- every operation changes something, and only rows or only columns
+- the rows of the file are all there and in order
+- the text has a line for each row that is loaded and not hidden
+- hidden values belong to hidden rows and columns
+- column defaults, hidden values and both values in a cell history change are valid encoded cells, with no unpaired surrogates
+- each stack replays, with every operation applied on the undo stack and reverted on the redo stack
+
+Undo and redo of a table also check that a text change stays inside one cell. A change that does not is dropped as stale history. `maxLines` limits the rows in `blocks` as well, and `maxBufferBytes` counts the bytes of rewritten chunks.
+
+### 3.2 Trees are flat, and rebuilt
 
 `pieces` is the piece list in document order and `lines` is the line list in document order.
 Restore rebuilds both into balanced Red-Black trees with `buildPieceTree` and
@@ -133,12 +160,15 @@ the deepest nodes red.
 Tree topology is therefore not preserved, and nothing needs it to be. Attention points anchor
 to `PieceID`, which is preserved.
 
+An attention that does not resolve is left out of the checkpoint in either mode. Deleting all
+of the text leaves attentions that way, since no piece remains to anchor them to.
+
 Rebuilding through the node factories means `subtreeLength`, `subtreeAddLength`,
 `subtreeLineCount`, `subtreeByteLength`, and `subtreeCharLength` are all recomputed from the
 children rather than read from the payload. A bulk-loaded tree satisfies invariants 1.1 and 2.1
 by construction, so a payload cannot smuggle in a wrong aggregate.
 
-### 3.2 Derived fields are not stored
+### 3.3 Derived fields are not stored
 
 Two kinds of value are recomputed rather than trusted.
 
@@ -149,7 +179,7 @@ satisfies invariant 2.3 even when the captured tree held a cached offset that ha
 `HistoryChange.byteLength` and `oldByteLength` are recomputed from their strings, so a
 hand-edited payload cannot desynchronize a length from the text it measures. See invariant 4.
 
-### 3.3 Identity allocators
+### 3.4 Identity allocators
 
 `pieceTable.nextPieceID` and `attention.nextID` are captured and validated. Both must exceed
 every numeric identity already in use, otherwise the first edit after restore would reissue a
@@ -172,6 +202,9 @@ than a piece.
 
 `normalized` throws `CHUNKED_NORMALIZE` for a chunked document. Flattening a partially-loaded
 file to text would silently drop its unloaded ranges.
+
+`normalized` throws `TABLE_NORMALIZE` for a table with row or column operations, even undone ones. They
+name rows by their place in the file, which flattening the text would change.
 
 `compact` defaults to true and drops unreferenced add-buffer bytes before capture, trading an
 O(n) compaction pass for a smaller payload. `normalized` discards the add buffer outright and
@@ -207,6 +240,8 @@ string code units. Omitted limits remain unrestricted for backward compatibility
 | `HISTORY_INVALID`        | Bad limit, bad coalesce timeout, a stack deeper than its limit, a history placement key naming a chunk that has not been loaded, or a history change that cannot replay in its document layout |
 | `ATTENTION_DANGLING`     | An attention names an unknown piece or an out-of-range boundary                                                                                                                                |
 | `CHUNKED_NORMALIZE`      | `normalized` capture requested for a chunked document                                                                                                                                          |
+| `TABLE_NORMALIZE`        | `normalized` capture requested for a table with row or column operations                                                                                                                       |
+| `TABLE_REQUIRED`         | The checkpoint holds changes of a table, and the store was created without `table`                                                                                                             |
 | `RESOURCE_LIMIT`         | A configured restore resource limit was exceeded                                                                                                                                               |
 
 Error messages name the failing field by path, for example
@@ -244,23 +279,33 @@ envelope before reading its sections directly. Pass the value to `restore` for
 full validation. Restore entry points accept `unknown` input and check
 line boundaries and UTF-16 lengths against the resident document bytes.
 
-The store entry points accept `DocumentStoreRestoreConfig`, which is `logger` plus
-`reconcileMode` or `scheduler`, and optionally `historyEvictionPolicy` and `historyMaxBytes`. Set `historyEvictionPolicy` to replace
-`history.evictionPolicy` for future evictions. Checkpoints do not store `historyMaxBytes`, so pass it
-again to keep the limit. The next edit applies it to the restored history. Content, history limit, line ending, chunk size, and the other
-state-bearing options come from the checkpoint. Passing one throws rather than being ignored.
+Use `DocumentStoreRestoreConfig` to set `logger` and either `reconcileMode` or `scheduler`.
+Pass `table` to [resume table editing](12-tables.md#51-checkpoints).
+Set `historyEvictionPolicy` to override the saved policy for future evictions.
+
+Version 3 checkpoints preserve `historyMaxBytes` when set. Versions 1 and 2 have no saved byte limit.
+Pass `historyMaxBytes` on restore to set or replace the limit. The next edit applies it to the restored history.
+The checkpoint supplies the content, history entry limit, line ending and chunk layout.
+Passing any of these in the restore configuration throws.
 
 Restoring into an event store emits nothing. The first event a subscriber sees is the one their
 own first dispatch produces.
 
 ## 7. Complexity
 
-| Operation | Cost                                                    |
-| --------- | ------------------------------------------------------- |
-| `create`  | O(n) over pieces, lines, buffer bytes, and history text |
-| `restore` | O(n) validation plus O(n) bulk-load of both trees       |
-| `encode`  | `create` plus `JSON.stringify`                          |
-| `decode`  | `JSON.parse` plus `restore`                             |
+| Operation | Cost                                                            |
+| --------- | --------------------------------------------------------------- |
+| `create`  | O(n) over pieces, lines, buffer bytes, and history text         |
+| `restore` | O(n) bulk-load of both trees plus validation and history replay |
+| `encode`  | `create` plus `JSON.stringify`                                  |
+| `decode`  | `JSON.parse` plus `restore`                                     |
+
+For chunked tables, replay tracks signed length changes by placement key. A text change
+uses O(log P + log K) position lookups for P pieces and K chunks after indexing loaded
+lengths. Each recorded byte delta costs O(log K). Column changes invalidate cached lengths.
+The next text change in a loaded chunk measures that chunk once for the new layout.
+This can scan the columns and their default values, plus the chunk bytes on the first
+read of column totals. Alternating column and text edits can repeat the column work.
 
 Normalized capture builds one piece-offset index and resolves every attention against it. The
 attention step is O(P + A), where P is the piece count and A is the attention count.

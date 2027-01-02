@@ -3,6 +3,7 @@
  * Unit tests for reducer, state factories, action creators, and invariants.
  */
 
+import { getValue } from "../core/piece-table.js";
 import { planFixedChunks } from "../core/chunk-layout.js";
 import { describe, it, expect, vi } from "vitest";
 import {
@@ -14,7 +15,7 @@ import {
   pstackTrimToSize,
   pstackToArray,
 } from "../../types/state.js";
-import type { DocumentStoreConfig } from "../../types/state.js";
+import type { DocumentStoreConfig, HistorySelectionState } from "../../types/state.js";
 import { documentReducer } from "./reducer.js";
 import {
   createInitialState,
@@ -148,7 +149,29 @@ describe("State Factories", () => {
     });
   });
 
-  describe("assertValidDocumentStoreConfig validation throws", () => {
+  describe("document store configuration", () => {
+    it("treats explicit undefined from JavaScript callers like an omitted option", () => {
+      const options = {
+        historyLimit: undefined,
+        undoGroupTimeout: undefined,
+        historyEvictionPolicy: undefined,
+        maxDirtyRanges: undefined,
+        totalFileSize: undefined,
+      };
+      for (const content of [undefined, "a\nb"]) {
+        const doc = createDocumentStore({ ...options, content } as object);
+        const state = doc.getSnapshot();
+        expect(getValue(state.pieceTable)).toBe(content ?? "");
+        expect(state.lineIndex.maxDirtyRanges).toBe(32);
+        expect(state.history).toMatchObject({
+          limit: 1000,
+          coalesceTimeout: 0,
+          evictionPolicy: "pin-bounded",
+        });
+        doc.dispose();
+      }
+    });
+
     it("throws for chunkSize, which 7.0.0 removed", () => {
       for (const chunkSize of [0, 64]) {
         expect(() => createInitialState({ chunkSize } as object)).toThrow("pass chunked: true");
@@ -171,11 +194,14 @@ describe("State Factories", () => {
       );
     });
 
-    it.each([-1, 1.5])("throws for historyLimit %s", (historyLimit) => {
-      expect(() => createInitialState({ historyLimit })).toThrow(
-        "historyLimit must be a non-negative integer",
-      );
-    });
+    it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+      "throws for historyLimit %s",
+      (historyLimit) => {
+        expect(() => createInitialState({ historyLimit })).toThrow(
+          "historyLimit must be a non-negative safe integer",
+        );
+      },
+    );
 
     it.each([0, -1, 1.5, Infinity])("throws for historyMaxBytes %s", (historyMaxBytes) => {
       expect(() => createInitialState({ historyMaxBytes })).toThrow(
@@ -189,11 +215,14 @@ describe("State Factories", () => {
       );
     });
 
-    it("throws for non-positive maxDirtyRanges", () => {
-      expect(() => createInitialState({ maxDirtyRanges: 0 })).toThrow(
-        "maxDirtyRanges must be a positive integer",
-      );
-    });
+    it.each([0, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+      "throws for maxDirtyRanges %s",
+      (maxDirtyRanges) => {
+        expect(() => createInitialState({ maxDirtyRanges })).toThrow(
+          "maxDirtyRanges must be a positive safe integer",
+        );
+      },
+    );
 
     it("throws for an invalid lineEnding", () => {
       // JavaScript consumers can bypass the type and pass an unknown value, which
@@ -210,6 +239,18 @@ describe("State Factories", () => {
         }),
       ).toThrow("reconcileMode must be one of 'idle', 'sync', or 'none'");
     });
+
+    it.each([null, undefined, { schedule() {} }, () => {}])(
+      "rejects an invalid scheduler factory result at construction (%s)",
+      (result) => {
+        const scheduler = () => result;
+        expect(() =>
+          createDocumentStore({
+            scheduler: scheduler as unknown as NonNullable<DocumentStoreConfig["scheduler"]>,
+          }),
+        ).toThrow(/scheduler/i);
+      },
+    );
 
     it("throws for an invalid scheduler object", () => {
       expect(() =>
@@ -562,8 +603,8 @@ describe("Document Reducer", () => {
       );
 
       const entry = pstackPeek(newState.history.undoStack)!;
-      expect(entry.selectionBefore.ranges[0].anchor).toBe(5);
-      expect(entry.selectionBefore.ranges[0].head).toBe(2);
+      expect((entry.selectionBefore as HistorySelectionState).ranges[0].anchor).toBe(5);
+      expect((entry.selectionBefore as HistorySelectionState).ranges[0].head).toBe(2);
     });
 
     it("rejects a forged empty inline selection before changing state", () => {
@@ -1383,6 +1424,43 @@ describe("Type Guards", () => {
     store.dispose();
 
     expect(cancelCount).toBe(1);
+  });
+
+  it("closes a nested history group on disposal without notifying or undoing edits", () => {
+    const store = createDocumentStore({ reconcileMode: "none" });
+    const listener = vi.fn();
+    store.subscribe(listener);
+    store.beginTransaction();
+    store.beginTransaction({ groupHistory: true });
+    store.dispatch(DocumentActions.insert(byteOffset(0), "saved"));
+    store.dispose();
+    expect(store.isInTransaction()).toBe(false);
+    expect(store.getSnapshot().history.group).toBeUndefined();
+    expect(getValue(store.getSnapshot().pieceTable)).toBe("saved");
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!globalThis.gc)("releases nested transaction snapshots on disposal", async () => {
+    const store = createDocumentStore({ reconcileMode: "none", historyLimit: 0 });
+    const begin = () => {
+      store.dispatch(DocumentActions.insert(byteOffset(0), "x"));
+      const saved = new WeakRef(store.getSnapshot());
+      store.beginTransaction();
+      return saved;
+    };
+    const saved = [begin(), begin()];
+    store.dispatch(DocumentActions.insert(byteOffset(0), "y"));
+    const current = store.getSnapshot();
+    store.dispose();
+    // WeakRef keeps its target alive until the current task finishes.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      globalThis.gc!();
+      if (saved.every((ref) => ref.deref() === undefined)) break;
+    }
+    expect(saved.every((ref) => ref.deref() === undefined)).toBe(true);
+    expect(store.getSnapshot()).toBe(current);
+    expect(store.isInTransaction()).toBe(false);
   });
 
   it("should ignore mutation and scheduling APIs after dispose", async () => {

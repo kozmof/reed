@@ -1,7 +1,8 @@
 /** Typed event-emitting wrapper for a document store. */
 import type { DocumentState, DocumentStoreRuntimeConfig } from "../../types/state.js";
-import type { DocumentAction } from "../../types/actions.js";
-import { isTextEditAction } from "../../types/actions.js";
+import { isTextEditAction, type DocumentAction } from "../../types/actions.js";
+import { snapshotEdit } from "./actions.js";
+import { prepareEventsForAction } from "./prepare-events.js";
 import type {
   ReconcilableDocumentStore,
   DocumentStoreWithEvents,
@@ -12,18 +13,7 @@ import { makeBatch } from "./transaction.js";
 import {
   createProbedEventEmitter,
   guardStoreEventEmitter,
-  createContentChangeEvent,
-  createSelectionChangeEvent,
-  createHistoryChangeEvent,
-  createHistoryDropEvent,
-  createAttentionChangeEvent,
-  createDirtyChangeEvent,
-  createSaveEvent,
-  diffChangedAttentionIds,
-  getAffectedRanges,
   type EventHandler,
-  type EventOrigin,
-  type DocumentEventMap,
   type StoreEventMap,
   type StoreEventEmitter,
 } from "./events.js";
@@ -117,8 +107,8 @@ export function withEvents(
   let delivering = false;
   let deliveringDepth = 0;
 
-  function reserveSlot(): DeliverySlot {
-    const slot: DeliverySlot = { depth: delivering ? deliveringDepth + 1 : 0, events: [] };
+  function reserveSlot(events: Array<() => void> = []): DeliverySlot {
+    const slot: DeliverySlot = { depth: delivering ? deliveringDepth + 1 : 0, events };
     deliveryQueue.push(slot);
     return slot;
   }
@@ -178,116 +168,10 @@ export function withEvents(
     }
   }
 
-  /**
-   * Prepare appropriate events based on action type and state changes.
-   *
-   * Event payloads are derived immediately after dispatch rather than while a
-   * transaction is being committed. The buffered functions only emit already
-   * constructed events, so event derivation cannot turn a successful commit
-   * into an apparent failure.
-   */
-  function prepareEventsForAction(
-    action: DocumentAction,
-    prevState: DocumentState,
-    { state: nextState, historyDropped }: DocumentTransition,
-    originId: number,
-    transactionId: number | null,
-  ): Array<() => void> {
-    if (disposed) return [];
-
-    // Every event shares one origin. `prepare` records each event's type in
-    // `types` as it builds the event, so the list cannot disagree with the
-    // events. The origin is frozen shallowly here and `types` once every event
-    // is prepared, before any of them is delivered.
-    const types: Array<keyof DocumentEventMap> = [];
-    const origin: EventOrigin = Object.freeze({ id: originId, action, types, transactionId });
-
-    const events: Array<() => void> = [];
-    function prepare<K extends keyof StoreEventMap>(type: K, event: StoreEventMap[K]): void {
-      types.push(type);
-      events.push(() => {
-        if (!disposed) emitter.emit(type, event);
-      });
-    }
-
-    // Content change events for local text edits and remote content updates.
-    if (isTextEditAction(action) || action.type === "APPLY_REMOTE") {
-      prepare(
-        "content-change",
-        createContentChangeEvent(
-          action,
-          prevState,
-          nextState,
-          getAffectedRanges(action, prevState, nextState),
-          origin,
-        ),
-      );
-    }
-
-    // Selection change events: every action that moves the selection, such as
-    // SET_SELECTION, an edit moving it past the edited text, undo and redo
-    // restoring it, a chunk load shifting it, or an eviction collapsing it.
-    // Selections are immutable and an action that leaves the selection in
-    // place keeps the same object (SET_SELECTION with the current ranges
-    // included), so the reference check is O(1).
-    if (prevState.selection !== nextState.selection) {
-      prepare("selection-change", createSelectionChangeEvent(prevState, nextState, origin));
-    }
-
-    // History events. UNDO and REDO that apply an entry change history; an
-    // action that discards entries without undoing or redoing them drops it
-    // (see `DocumentTransition`): an eviction, an UNDO or REDO that meets an
-    // entry that no longer replays, APPLY_REMOTE, HISTORY_CLEAR, and an edit
-    // past a history limit. The piece
-    // table cannot tell a dropped entry apart from replaying one that changes
-    // no bytes, so the reducer's transition says which it was.
-    if (historyDropped !== null) {
-      prepare("history-drop", createHistoryDropEvent(prevState, nextState, historyDropped, origin));
-    } else if (action.type === "UNDO" || action.type === "REDO") {
-      prepare(
-        "history-change",
-        createHistoryChangeEvent(
-          action.type === "UNDO" ? "undo" : "redo",
-          prevState,
-          nextState,
-          origin,
-        ),
-      );
-    }
-
-    // Emit attention-change when CREATE_ATTENTION, DELETE_ATTENTION, or a
-    // content edit changes the attention layer. Structural sharing makes the
-    // reference check O(1).
-    if (prevState.attention !== nextState.attention) {
-      prepare(
-        "attention-change",
-        createAttentionChangeEvent(
-          prevState,
-          nextState,
-          diffChangedAttentionIds(prevState, nextState),
-          origin,
-        ),
-      );
-    }
-
-    // Emit save only for MARK_SAVED. The event records the caller reporting a
-    // successful save. Reed does not write the document itself.
-    if (action.type === "MARK_SAVED") {
-      prepare("save", createSaveEvent(nextState, origin));
-    }
-
-    // Dirty state change events. Ordered after 'save' so a listener reacting to
-    // 'dirty-change' already sees the save that caused it.
-    if (prevState.metadata.isDirty !== nextState.metadata.isDirty) {
-      prepare(
-        "dirty-change",
-        createDirtyChangeEvent(nextState.metadata.isDirty, nextState, origin),
-      );
-    }
-
-    Object.freeze(types);
-    return events;
-  }
+  // A handler may dispose the store between events from the same action.
+  const emitIfActive: StoreEventEmitter["emit"] = (type, event) => {
+    if (!disposed) emitter.emit(type, event);
+  };
 
   /**
    * Enhanced dispatch that buffers or emits events depending on transaction state.
@@ -295,6 +179,15 @@ export function withEvents(
   function dispatch(action: DocumentAction): DocumentState {
     const prevState = baseStore.getSnapshot();
     if (disposed) return prevState;
+    // Subscribers can mutate caller-owned edits during commit, before we
+    // prepare the event. Commit and lazy event reads must see the same data.
+    if (
+      isTextEditAction(action) ||
+      action.type === "APPLY_TABLE_CHANGES" ||
+      action.type === "APPLY_REMOTE"
+    ) {
+      action = snapshotEdit(action);
+    }
     // Inside a transaction the events join the open level, which the
     // outermost commit's slot delivers. Choose before committing: outside a
     // transaction the commit notifies store listeners, and one that opens a
@@ -325,10 +218,17 @@ export function withEvents(
       // handlers.
       const unheard =
         slot !== undefined && !delivering && deliveryQueue[0] === slot && !hasListeners();
-      if (transition.state !== prevState && !unheard) {
+      if (!disposed && transition.state !== prevState && !unheard) {
         try {
           target.push(
-            ...prepareEventsForAction(action, prevState, transition, originId, transactionId),
+            ...prepareEventsForAction(
+              emitIfActive,
+              action,
+              prevState,
+              transition,
+              originId,
+              transactionId,
+            ),
           );
         } catch (error) {
           // The state transition has already committed. Event metadata is
@@ -357,7 +257,7 @@ export function withEvents(
   function withLevelsDetached(call: () => void): void {
     const open = pendingEventLevels.splice(0);
     call();
-    pendingEventLevels.push(...open);
+    for (const level of open) pendingEventLevels.push(level);
   }
 
   /**
@@ -393,19 +293,24 @@ export function withEvents(
     const { events } = pendingEventLevels.pop()!;
     if (pendingEventLevels.length > 0) {
       withLevelsDetached(() => baseStore.commitTransaction());
-      pendingEventLevels[pendingEventLevels.length - 1]!.events.push(...events);
+      // A transaction may hold more events than a call can take as arguments.
+      const parent = pendingEventLevels[pendingEventLevels.length - 1]!;
+      for (const emit of events) parent.events.push(emit);
       return;
     }
 
-    const slot = reserveSlot();
+    // Transfer the buffer without copying it. A failed commit must emit nothing.
+    reserveSlot(events);
     try {
       committing++;
       try {
         baseStore.commitTransaction();
+      } catch (error) {
+        events.length = 0;
+        throw error;
       } finally {
         committing--;
       }
-      slot.events.push(...events);
     } finally {
       deliver();
     }

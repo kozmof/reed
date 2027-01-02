@@ -44,7 +44,7 @@ Uses the behavior D1 accepted.
 - [x] Bring non-adjacent inserts within +5% of 6.0.0
 - [x] Add the randomized comparison with attention ranges, using the result D1 defines
 - [x] Describe the endpoint behavior in `spec/10-attention.md`
-- [ ] Note the changes to `scan.collectPieces` results and attention ranges in the release notes
+- [x] Note the changes to `scan.collectPieces` results and attention ranges in the release notes
 
 Done when all tests pass, typing 20,000 characters leaves only a few pieces, and no workload reports `SLOWER`.
 
@@ -128,7 +128,8 @@ Release in stages as prereleases. Break each group into smaller tasks when it st
 
 Core changes
 
-- [ ] Rewrite the models for §A.10.5 and §A.11.7 from the rules in the plan, run them, and commit them. The original code is lost
+- [x] Rewrite the model for §A.11.7 from the rules in the plan, run it, and commit it (`test-utils/table-model.ts`). The original code is lost
+- [x] Test the reference layer of §A.10.5 against the implementation instead of a model
 - [x] Add `APPLY_EDITS`, and check edits that span chunk boundaries (§5 item 3)
 - [x] Reimplement `store.applyEdits` on `APPLY_EDITS`
 - [x] Remove `chunkSize`, make `ChunkMetadata.lineCount` optional, and add `planFixedChunks` (§A.8.9)
@@ -139,35 +140,36 @@ Canonical form and conversion
 
 - [x] Add the delimiter constants and the encode and decode functions (§A.2.2)
 - [x] Add `planRowAlignedChunks` (§A.2.4)
-- [ ] Add `exportTable` (§A.2.4), once recorded column operations exist
+- [x] Add `exportTable` (§A.2.4)
 
 Cell index and reads
 
 - [x] Add the `WeakMap` cell index (§A.3)
-- [ ] Check loaded rows when their cell index is built (§A.3.2), in stores with `table`
+- [x] Check loaded rows when their cell index is built (§A.3.2), in stores with `table`
 - [x] Add the `query` and `rendering` read functions for rows and cells (§A.4)
-- [ ] Add the read functions for row and column references, and take the column count from the table record (§A.4)
+- [x] Add the read functions for row and column references, and take the column count from the table record (§A.4)
 
 Cell mode
 
-- [ ] Add the `table` option, its types, and the table record in the state (§A.1.1)
-- [ ] Enforce the canonical form at every entry point (§A.5.4)
-- [ ] Enforce chunk rules R2, R3, and R4 (§A.8.1)
-- [ ] Keep text inserted at an unloaded gap with the following row (§A.8.10)
+- [x] Add the `table` option, its types, and the table record in the state (§A.1.1). `collaboration` comes with collaboration, after 7.0.0
+- [x] Enforce the canonical form at every entry point (§A.5.4). Changes of `APPLY_REMOTE` are checked one by one, not as a whole
+- [x] Enforce chunk rules R2, R3, and R4 (§A.8.1)
+- [x] Keep text inserted at an unloaded gap with the following row (§A.8.10)
+- [x] Check the text of a restored checkpoint with `validateOnLoad: "eager"`
 
 Table operations and history
 
-- [ ] Add row and column references and the row table (§A.11.3, §A.11.6)
-- [ ] Add `APPLY_TABLE_CHANGES` and the `doc.table.*` operations (§A.5.3, §A.11.5)
-- [ ] Record logical history entries and follow the five consistency rules (§A.11.7)
-- [ ] Apply recorded column operations on load, and rebuild unedited chunks (§A.11.6)
-- [ ] Extend the line-node invariant test to rebuilt chunks
-- [ ] Add the `table-change` event (§A.11.8)
+- [x] Add row and column references and the row table (§A.11.3, §A.11.6)
+- [x] Add `APPLY_TABLE_CHANGES` and the `doc.table.*` operations (§A.5.3, §A.11.5)
+- [x] Record logical history entries and follow the five consistency rules (§A.11.7)
+- [x] Apply recorded column operations on load, and rebuild unedited chunks (§A.11.6)
+- [x] Extend the line-node invariant test to rebuilt chunks
+- [x] Add the `table-change` event (§A.11.8)
 
 Checkpoints
 
-- [ ] Save the new state, and convert old checkpoints (§A.8.9, §A.11.6)
-- [ ] Reject restoring recorded operations or logical entries into a store without `table`
+- [x] Save the new state, and convert old checkpoints (§A.8.9, §A.11.6)
+- [x] Reject restoring recorded operations or logical entries into a store without `table`
 
 Collaboration (in a minor release after 7.0.0, by D2)
 
@@ -177,14 +179,16 @@ Collaboration (in a minor release after 7.0.0, by D2)
 
 Release
 
-- [ ] Run the §A.9 tests, including the committed models, against the implementation
-- [ ] Measure the five configurations listed under the 7.0.0 acceptance criteria
-- [ ] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
+- [x] Run the §A.9 tests, including the committed models, against the implementation
+- [x] Measure the five configurations listed under the 7.0.0 acceptance criteria
+- [x] Write `docs/breaking-changes/7.0.0.md`. The 6.x minors are internal, so cover every change since 6.0.0. Besides the 7.0.0 changes, include these
+  - 7.0.0: `HistoryChange` includes the changes of a table, and the selections of a history entry can name cells. `HistoryTextChange` is the old type
   - 6.1.0: `scan.collectPieces` returns fewer pieces, and attention ranges follow D1
   - 7.0.0: `isTextEditAction` and `ContentChangeAction` include `APPLY_EDITS`, which has no `start` property
   - 7.0.0: `chunkSize` is gone from the store config, `PieceTableState` and `getValueStream`. Chunks load without a declaration and are only checked against one, so a `chunkSize` with a `totalFileSize` becomes `planFixedChunks`
   - 7.0.0: `ChunkMetadata.lineCount` is optional, and `isComplete` is false for a declared layout with missing chunks
   - 7.0.0: checkpoints use version 3, which older versions of Reed cannot restore. They also store `historyMaxBytes`
+  - 7.0.0: `CheckpointHistoryEntry` can hold table changes and cell selections, and `CheckpointErrorCode` gained `TABLE_NORMALIZE` and `TABLE_REQUIRED`
   - 6.2.0: a store wrapper must pass on the `beginTransaction` argument, and Reed 6.0 cannot restore a checkpoint with `historyLimit: 0`
   - 6.3.0: Reed 6.0 cannot restore a checkpoint with varying chunk lengths or without `chunkSize`, and `PieceTableState` gained `chunked` and `chunkOffsets`
 

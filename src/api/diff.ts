@@ -18,14 +18,12 @@ export const diff = {
   computeSetValueActionsOptimized,
   computeSetValueActionsFromState,
   computeSetValueActionsFromStateWithDiff,
-  /** Replace the changed region with one REPLACE operation in O(n). Best for interactive edits. */
+  /** Replace one range in O(n) by default, or pass { strategy: "diff" } for finer edits. */
   setValue,
   /** Compute a memory-bounded Myers script in O(n²). Use when finer history matters. */
   setValueWithDiff,
   /**
-   * Set document content with the strategy selected by `options.strategy`.
-   * The default uses `setValue` in O(n). The diff strategy uses
-   * `setValueWithDiff` in O(n²). Prefer this entry point for strategy selection.
+   * Equivalent to `setValue`, retained for existing callers.
    */
   setValueAuto,
 } as const;

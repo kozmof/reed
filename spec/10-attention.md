@@ -108,7 +108,7 @@ Whether a point moves with text inserted at its own offset depends on where piec
 - A point at the start of a piece moves with the text. A range that ends there grows to include it, and a range that starts there does not include it.
 - A point inside a piece, or at the end of the document, stays before the text. A range that ends there does not include it, and a range that starts there does.
 
-Text typed in one go is one piece (see [Typing extends a piece](09-piece-table-internals.md#33-typing-extends-a-piece)), so a point between two of its characters lies inside a piece. Before 6.1.0 each insert made its own piece, and such a point was at the start of one. A range that ended there grew when text was typed at its end. From 6.1.0 it does not.
+Text typed in one go is one piece (see [Typing extends a piece](09-piece-table-internals.md#33-typing-extends-a-piece)), so a point between two of its characters lies inside a piece. Before 7.0.0 each insert made its own piece, and such a point was at the start of one. A range that ended there grew when text was typed at its end. From 7.0.0 it does not.
 
 ### 5.2 Delete (re-anchoring)
 
@@ -164,6 +164,7 @@ attention.getTextForAttention(pt, att, id); // "world"
 ### 8.1 Migration on edits
 
 All content edits re-anchor points through the two `DocumentState` edit wrappers in `edit.ts`.
+Row, column and cell operations of a table then keep each end with its cell (see [Attentions in tables](12-tables.md#65-attentions)).
 Chunk loads keep existing piece identities, so resolved offsets follow the tree automatically.
 Chunk eviction is refused when the target chunk owns an attention endpoint. This prevents a
 loaded reference from becoming dangling after eviction and reload.

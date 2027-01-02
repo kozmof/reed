@@ -29,7 +29,7 @@ import type {
 } from "../../types/checkpoint.js";
 import type { DocumentState } from "../../types/state.js";
 import { pstackSize } from "../../types/state.js";
-import { byteOffset } from "../../types/branded.js";
+import { attentionID, byteOffset } from "../../types/branded.js";
 import { getValue, getText, collectPieces } from "../core/piece-table.js";
 import {
   getLineCountFromIndex,
@@ -117,6 +117,15 @@ function expectSameDocument(restored: DocumentState<"eager">, original: Document
 }
 
 describe("createCheckpoint / restoreCheckpoint", () => {
+  it("round-trips the largest safe history and dirty range limits", () => {
+    const limit = Number.MAX_SAFE_INTEGER;
+    const store = createDocumentStore({ historyLimit: limit, maxDirtyRanges: limit });
+    const restored = decodeCheckpoint(encodeCheckpoint(store.getEagerSnapshot()));
+    expect(restored.history.limit).toBe(limit);
+    expect(restored.lineIndex.maxDirtyRanges).toBe(limit);
+    store.dispose();
+  });
+
   it("round-trips an empty document", () => {
     const store = createDocumentStore();
     const state = store.getEagerSnapshot();
@@ -361,6 +370,27 @@ describe("attention across restore", () => {
     const next = documentReducer(restored, insert(byteOffset(0), ">> "));
     expect(getTextForAttention(next.pieceTable, next.attention, id)).toBe("world");
   });
+
+  it.each(["exact", "normalized"] as const)(
+    "drops an attention that lost its text to an empty document, in %s mode",
+    (mode) => {
+      const roundTrip = (state: DocumentState<"eager">) =>
+        restoreCheckpoint(createCheckpoint(state, { mode }));
+      const store = createDocumentStore({ content: "abc" });
+      store.dispatch(DocumentActions.createAttention(byteOffset(0), byteOffset(2)));
+      store.dispatch(del(byteOffset(0), byteOffset(3)));
+      const emptied = store.getEagerSnapshot();
+      expect(emptied.attention.attentions.size).toBe(1);
+      const { attentions, nextID } = roundTrip(emptied).attention;
+      expect([attentions.size, nextID]).toEqual([0, 1]);
+      // Its piece stays gone when there is text again, and others are kept.
+      store.dispatch(DocumentActions.insert(byteOffset(0), "xyz"));
+      store.dispatch(DocumentActions.createAttention(byteOffset(1), byteOffset(3)));
+      const { pieceTable, attention } = roundTrip(store.getEagerSnapshot());
+      expect([...attention.attentions.keys()]).toEqual(["a1"]);
+      expect(getTextForAttention(pieceTable, attention, attentionID("a1"))).toBe("yz");
+    },
+  );
 
   it("preserves the id allocator so a later attention does not collide", () => {
     const { state, id } = storeWithAttention();
@@ -665,6 +695,11 @@ describe("restoring into a live store", () => {
         reconcileMode: "later" as unknown as "idle",
       }),
     ).toThrow("reconcileMode must be one of 'idle', 'sync', or 'none'");
+    expect(() =>
+      createDocumentStoreWithEventsFromCheckpoint(checkpoint, {
+        scheduler: () => null as never,
+      }),
+    ).toThrow(/scheduler/i);
   });
 
   it("refuses state-bearing configuration instead of ignoring it", () => {
