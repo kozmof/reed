@@ -10,6 +10,7 @@ import { createChunkFetcher } from "./chunk-fetcher.js";
 export interface FetchedChunk {
   readonly chunkIndex: number;
   readonly data: Uint8Array;
+  readonly signal: AbortSignal;
 }
 
 /** No failures, for commits whose every chunk the store kept. */
@@ -88,16 +89,17 @@ export function createChunkRequests(
   async function doFetch(
     chunkIndex: number,
     load: PendingLoad,
-    enqueue?: (chunkIndex: number, data: Uint8Array) => Promise<void>,
+    enqueue?: (chunk: FetchedChunk) => Promise<void>,
   ): Promise<void> {
     const { signal } = load.controller;
     load.started = true;
     try {
       const data = await fetchChunk(chunkIndex, signal);
       if (data !== null && !isDisposed() && !signal.aborted) {
-        if (enqueue) await enqueue(chunkIndex, data);
+        const chunk = { chunkIndex, data, signal };
+        if (enqueue) await enqueue(chunk);
         else {
-          const failures = commitLoads([{ chunkIndex, data }], false, new Set([chunkIndex]));
+          const failures = commitLoads([chunk], false, new Set([chunkIndex]));
           if (failures.has(chunkIndex)) throw failures.get(chunkIndex);
         }
       }
@@ -222,19 +224,16 @@ export function createChunkRequests(
     // waiters resolve.
     let ready: FetchedChunk[] = [];
     let commit: Promise<ReadonlyMap<number, unknown>> | undefined;
-    function enqueue(chunkIndex: number, data: Uint8Array): Promise<void> {
-      ready.push({ chunkIndex, data });
+    function enqueue(chunk: FetchedChunk): Promise<void> {
+      ready.push(chunk);
       commit ??= Promise.resolve().then((): ReadonlyMap<number, unknown> => {
-        const chunks = ready.filter(
-          (chunk) => !loads.get(chunk.chunkIndex)!.controller.signal.aborted,
-        );
+        const chunks = ready;
         ready = [];
         commit = undefined;
-        if (isDisposed() || chunks.length === 0) return NO_FAILURES;
         return commitLoads(chunks, true, NONE);
       });
       return commit.then((failures) => {
-        if (failures.has(chunkIndex)) throw failures.get(chunkIndex);
+        if (failures.has(chunk.chunkIndex)) throw failures.get(chunk.chunkIndex);
       });
     }
 

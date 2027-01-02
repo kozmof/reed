@@ -5,6 +5,28 @@ import { getValue } from "../core/piece-table.js";
 import { DocumentActions } from "./actions.js";
 
 describe("StreamingDocumentLoader", () => {
+  it("rejects construction before a transaction can roll back the chunk declaration", async () => {
+    const store = createDocumentStore({ chunked: true, totalFileSize: 2, table: {} });
+    const source = { loadChunk: async () => new TextEncoder().encode("a\n") };
+    const metadata = [{ chunkIndex: 0, byteLength: 2, lineCount: 1 }];
+    const open = () => createStreamingDocumentLoader(store, source, metadata, { columns: 1 });
+    const subscribe = vi.spyOn(store, "subscribe");
+    store.beginTransaction();
+    const before = store.getSnapshot();
+    expect(open).toThrow(/transaction/);
+    expect(store.getSnapshot()).toBe(before);
+    expect(subscribe).not.toHaveBeenCalled();
+    store.rollbackTransaction();
+    const loader = open();
+    try {
+      await loader.setViewport(0, 0);
+      expect(getValue(store.getSnapshot().pieceTable)).toBe("a\n");
+    } finally {
+      loader.dispose();
+      store.dispose();
+    }
+  });
+
   it("loads a newly visible chunk queued behind a slow prefetch only once", async () => {
     const store = createDocumentStore({ chunked: true });
     let finish!: () => void;

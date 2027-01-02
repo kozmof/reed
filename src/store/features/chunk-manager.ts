@@ -291,11 +291,15 @@ export function createChunkManager(
     batch: boolean,
     protectedChunks: ReadonlySet<number>,
   ): ReadonlyMap<number, unknown> {
+    if (disposed) return NO_FAILURES;
     let failures: Map<number, unknown> | null = null;
     const fail = (chunkIndex: number, error: unknown) => {
       (failures ??= new Map()).set(chunkIndex, error);
     };
     const valid = chunks.filter((chunk) => {
+      // A listener on an earlier retry can cancel this request and start a
+      // new one for the same index. Only the original signal identifies it.
+      if (chunk.signal.aborted) return false;
       try {
         checkLoadedBytes(chunk.chunkIndex, chunk.data);
         return true;

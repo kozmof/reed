@@ -3009,6 +3009,40 @@ describe("ChunkManager with a table", () => {
   const loadedIn = (store: DocumentStore) =>
     [...store.getSnapshot().pieceTable.chunkMap.keys()].sort((a, b) => a - b);
 
+  it.each(["cancel", "dispose"])(
+    "stops retrying canceled chunks on %s during batch recovery",
+    async (mode) => {
+      const { store } = tableStore(4);
+      // Chunk 3 rejects the whole batch. The first individual retry notifies the listener.
+      const manager = createChunkManager(
+        store,
+        makeLoader({
+          0: good[0]!,
+          1: good[1]!,
+          2: good[2]!,
+          3: "b\nx\n",
+        }),
+      );
+      const unsubscribe = store.subscribe(() => {
+        unsubscribe();
+        if (mode === "dispose") manager.dispose();
+        else manager.cancelPendingOutside([0, 2]);
+      });
+      try {
+        await manager.ensureLoadedMany([0, 1, 2, 3]);
+        expect(loadedIn(store)).toEqual(mode === "dispose" ? [0] : [0, 2]);
+        if (mode === "cancel") {
+          await manager.ensureLoaded(1);
+          expect(loadedIn(store)).toEqual([0, 1, 2]);
+        }
+      } finally {
+        unsubscribe();
+        manager.dispose();
+        store.dispose();
+      }
+    },
+  );
+
   it.each([
     ["insertColumn", 0, 0],
     ["deleteColumn", 0, 0],

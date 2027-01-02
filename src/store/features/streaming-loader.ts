@@ -19,6 +19,7 @@ import { isValidChunkMetadata } from "../../types/actions.js";
 import { DocumentActions } from "./actions.js";
 import { createChunkManager, type ChunkLoader, type ChunkManagerConfig } from "./chunk-manager.js";
 import { chunkDeclarationRejection } from "./chunk-actions.js";
+import { transactionStateOf } from "./chunk-ownership.js";
 
 // =============================================================================
 // Public interfaces
@@ -86,7 +87,8 @@ export interface StreamingDocumentLoader {
 
 /**
  * Create a StreamingDocumentLoader that wraps `store` and uses `loader` to
- * fetch chunk bytes.
+ * fetch chunk bytes. Create it outside a transaction so its declaration
+ * cannot be rolled back while the loader is still active.
  *
  * @param store    - The document store to load chunks into.
  * @param loader   - User-supplied chunk fetch implementation.
@@ -117,6 +119,9 @@ export function createStreamingDocumentLoader(
 ): StreamingDocumentLoader {
   if (!store.getSnapshot().pieceTable.chunked) {
     throw new Error("StreamingDocumentLoader requires a store in chunked mode (chunked: true)");
+  }
+  if (transactionStateOf(store) === "open") {
+    throw new Error("createStreamingDocumentLoader: close the open transaction first");
   }
 
   const prefetchWindowSize = config.prefetchWindowSize ?? 2;
